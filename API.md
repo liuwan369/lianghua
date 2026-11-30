@@ -126,7 +126,7 @@
 
 `retry`：一场里再试的单（`lead_order` 的 `stage = retry`，`retry_n` 是第几次）。它们不算漏斗的单数和买到率（漏斗只数每场第一单），盈亏算进 `funnel.pnl_usd`。`shadow` 只读带 `nth` 的 `lead_retry_shadow`（2026-11-30 起）；更早的反向再试记录照样存着，不进这份统计。2026-11-30 去掉了 `rest`、`exit_first`、`switches` 三块（对应的功能删了）；旧的 `rest` 行（挂单补单）和 `exit` 行（反向卖出）仍在 `/api/orders/lead` 里，盈亏照算。
 
-分位数用相邻秩线性插值，没有数据为 null。`skips` 数 `outcome` 为 `skipped`/`stopping` 的信号，入账时按原因归类一次存进 `lead_signals.bucket`（`dashboard/ledger.py` `SKIP_RULES`，对应 `binance-lead.ts` 的中文原因）：`time_window`「不在本场」；`band`「超出 ±」「开盘价未知」「开盘前 60 秒均价未知」；`ask_too_high`「高于上限」「高于最高限价」；`book`「没有当前盘口」「一边没有卖价」「不新鲜」「行情恢复中」；`budget`「预算」「可用余额不足」「daily loss」；`paused`「已暂停新增交易」；`mid_round_start`「中途启动」「错过本场开始」；`already_attempted`「本场已尝试」「本场已买到」「已下单（FAK）」和 2026-11-30 起的「买涨，」「买跌，」「次再试（」；其余 `other`（如「交易所规则暂不可用」「停机中」）。
+分位数用相邻秩线性插值，没有数据为 null。`skips` 数 `outcome` 为 `skipped`/`stopping` 的信号，入账时按原因归类一次存进 `lead_signals.bucket`（`dashboard/ledger.py` `SKIP_RULES`，对应 `binance-lead.ts` 的中文原因）：`time_window`「不在本场」；`band`「超出 ±」「开盘价未知」「开盘前 60 秒均价未知」；`ask_too_high`「高于上限」「高于最高限价」；`book`「没有当前盘口」「一边没有卖价」「不新鲜」「行情恢复中」；`budget`「预算」「可用余额不足」「daily loss」；`paused`「已暂停新增交易」；`mid_round_start`「中途启动」「错过本场开始」；`already_attempted`「本场已尝试」「本场已买到」「已下单（FAK）」和 2026-11-30 起的「买涨，」「买跌，」「次再试（」「再试次数已用完」（被规则拦下的再试信号写成「第 n 次再试：<原因>」，按那条规则归类）；其余 `other`（如「交易所规则暂不可用」「停机中」）。
 
 ### `/api/orders/lead`
 

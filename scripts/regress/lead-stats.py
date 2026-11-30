@@ -315,7 +315,11 @@ class LeadStats(unittest.TestCase):
                                ("买跌，未立即成交，挂在 0.44，到时撤单", "already_attempted"),
                                ("买涨，已买到 10/10 股，持有到结算", "already_attempted"),
                                ("买涨，未成交，已撤", "already_attempted"),
-                               ("第 1 次再试（前 1 单没买到）：买跌，未成交，已撤", "already_attempted")):
+                               ("第 1 次再试（前 1 单没买到）：买跌，未成交，已撤", "already_attempted"),
+                               # A declined retry signal names its own rule (2026-11-30), by that rule.
+                               ("第 1 次再试：卖价 0.70 高于上限 0.65，等下一个信号", "ask_too_high"),
+                               ("第 2 次再试：离开盘线 -5.1 bp，超出 ±4 bp，等下一个信号", "band"),
+                               ("再试次数已用完（最多 2 次），本场不再买", "already_attempted")):
             self.assertEqual(_skip_bucket(reason), bucket, reason)
 
     def test_by_hour_utc8(self):

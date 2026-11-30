@@ -806,8 +806,9 @@ SKIP_BUCKETS = ("already_attempted", "paused", "mid_round_start", "time_window",
                 "other")
 SKIP_RULES = (
     # binance-lead roundReason: an older engine's texts, and since 2026-11-30 the
-    # latest buy's state ("买涨，..."), a retry's prefixed with its place.
-    ("already_attempted", ("本场已尝试", "本场已买到", "已下单（FAK）", "买涨，", "买跌，", "次再试（")),
+    # latest buy's state ("买涨，..."), a retry's prefixed with its place. A
+    # declined retry signal ("第 n 次再试：<rule>") falls to its rule's bucket.
+    ("already_attempted", ("本场已尝试", "本场已买到", "已下单（FAK）", "买涨，", "买跌，", "次再试（", "再试次数已用完")),
     ("paused", ("已暂停新增交易",)),
     ("mid_round_start", ("中途启动", "错过本场开始")),
     ("time_window", ("不在本场",)),

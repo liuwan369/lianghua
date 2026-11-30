@@ -36,11 +36,14 @@
 // 16  journal: lead_order stage "retry" with retry_n and the parent;
 //     lead_retry_shadow at the round's end, once
 // 17  presign covers both tokens (a retry may buy the other side)
+// 18  journal: a retry signal a rule declined says why (lead_signal reason),
+//     not the previous buy's state (live 2026-11-30 22:27:18, account 1);
+//     tries used up says so; the round's own reason is unchanged
 //
 // Run after `npm run build`:  node scripts/regress/retry-after-miss.mjs
 import assert from "node:assert/strict";
 import { createStrategy, normalizeBinanceLeadConfig, presignPrices } from "../../dist/strategies/binance-lead.js";
-import { leadOrderFields, leadRetryShadowFields, createLeadRetryShadowLog } from "../../dist/cli/platform.js";
+import { leadJournalFields, leadOrderFields, leadRetryShadowFields, createLeadRetryShadowLog } from "../../dist/cli/platform.js";
 
 const START = 1_800_000_000, UP = "11".repeat(38), DOWN = "22".repeat(38), ROUND = String(START);
 const market = { id: "0xm", assetId: "btc", roundId: ROUND, name: `btc-updown-5m-${START}`, startsAt: START, endsAt: START + 300,
@@ -539,5 +542,35 @@ for (const [status, filled] of [["FILLED", 10], ["PARTIAL", 4], ["CANCELLED", 0.
 {
   const plan = presignPrices({ ...normalizeBinanceLeadConfig(BASE), retryMax: 1 }, 0.01);
   assert.ok(plan.some(p => p.price === 0.60) && plan.some(p => p.price === 0.49), "limits for any ask up to maxAsk, used on both tokens");
+}
+// 18 the journal names why a retry signal was declined.
+{
+  const h = harness({ retryMax: 1, minEdge: -0.02 });
+  missedUp(h);
+  const before = h.round().reason;
+  const event = { kind: "lead", assetId: "btc", direction: "DOWN", price: bpPrice(-1), refPrice: bpPrice(-1 + 2.02), moveBp: -2.02,
+    venue: "okx", line: "direct", tradeId: 900, tradeTimeMs: (START + 60 - 0.1) * 1000, receivedAtUnix: START + 60, receivedAtMonoMs: 1,
+    openPrice: OPEN, openMean60: OPEN, vol300Bp: 0.5, signals300: 4 };
+  assert.deepEqual(submits(h.s.onEvent(event, { mode: "live", now: START + 60, markets: [market], books: [], estimateFee: () => 0.02,
+    account: { cashUsd: 1000, positions: [], orders: [], quarantinedOrderIds: [], risk: { halted: false, availableUsd: 1000, occupiedUsd: 0 } } })), []);
+  const fields = leadJournalFields(event, h.s.roundAt(event.receivedAtUnix), false, h.s.signalNote(event));
+  assert.equal(fields.outcome, "skipped");
+  assert.match(fields.reason, /^第 1 次再试：优势 -0\.\d+ 低于 -0\.02/, `the retry's own reason: ${fields.reason}`);
+  assert.equal(h.round().reason, before, "the round still shows the previous buy's state");
+  // Another signal (other trade id) has no note: the round's reason.
+  const other = { ...event, tradeId: 901 };
+  assert.equal(h.s.signalNote(other), undefined);
+  assert.equal(leadJournalFields(other, h.s.roundAt(other.receivedAtUnix), false, h.s.signalNote(other)).reason, before);
+}
+{
+  const h = harness({ retryMax: 1 });
+  missedUp(h);
+  const [retry] = submits(h.lead("DOWN", 1));
+  h.update(retry, "OPEN");
+  miss(h, 60, "DOWN", retry);
+  h.at(80); h.book(0.45, 0.56);
+  h.lead("UP", 1);
+  const event = { kind: "lead", venue: "bybit", tradeId: 3 };   // the harness's third signal
+  assert.match(h.s.signalNote(event) ?? "", /再试次数已用完（最多 1 次）/, `tries used up: ${h.s.signalNote(event)}`);
 }
 console.log("retry-after-miss OK");

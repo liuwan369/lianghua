@@ -694,10 +694,12 @@ export const leadSignalParams = (config: Pick<BinanceLeadConfig, "windowMs" | "t
 /** One journal line per lead signal: the signal, the round it fell in, and what
  * the strategy did with it (the order it placed, or the round's reason for not
  * placing), so a live run can be lined up against a replay of the same trades.
- * `round` is read after the strategy handled the signal. */
+ * `round` is read after the strategy handled the signal; `note` is the
+ * strategy's reason for a declined retry signal (signalNote), which the round's
+ * reason does not carry. */
 export function leadJournalFields(event: Extract<TradingEvent, { kind: "lead" }>,
   round: Pick<LeadRound, "marketId" | "roundId" | "status" | "reason" | "stages"> | undefined,
-  stopping: boolean): Record<string, unknown> {
+  stopping: boolean, note?: string): Record<string, unknown> {
   const placed = round?.stages.find(stage => stage.signal.tradeId === event.tradeId && stage.signal.venue === event.venue);
   return { asset_id: event.assetId, direction: event.direction, price: event.price, ref_price: event.refPrice,
     move_bp: event.moveBp, open_price: event.openPrice ?? null, open_mean60: event.openMean60 ?? null,
@@ -707,7 +709,7 @@ export function leadJournalFields(event: Extract<TradingEvent, { kind: "lead" }>
     received_at: event.receivedAtUnix, received_at_mono_ms: event.receivedAtMonoMs,
     market_id: round?.marketId ?? null, round_id: round?.roundId ?? null, round_status: round?.status ?? null,
     outcome: stopping ? "stopping" : placed ? "order_submitted" : round ? "skipped" : "no_round",
-    reason: stopping ? "停机中，不处理信号" : round?.reason ?? null, attempted: (round?.stages.length ?? 0) > 0,
+    reason: stopping ? "停机中，不处理信号" : placed ? round?.reason ?? null : note ?? round?.reason ?? null, attempted: (round?.stages.length ?? 0) > 0,
     client_order_id: placed?.clientOrderId ?? null, token_id: placed?.tokenId ?? null,
     limit_price: placed?.price ?? null, ask_at_signal: placed?.askAtSignal ?? null, shares: placed?.shares ?? null };
 }
@@ -1173,7 +1175,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       // order is on its way.
       const journalLead = (event: Extract<TradingEvent, { kind: "lead" }>, stopping: boolean) => {
         if (!journal) return;
-        const fields = { ...leadJournalFields(event, lead.roundAt(event.receivedAtUnix), stopping), engine_ts: Date.now() / 1000 };
+        const fields = { ...leadJournalFields(event, lead.roundAt(event.receivedAtUnix), stopping, lead.signalNote(event)), engine_ts: Date.now() / 1000 };
         setImmediate(() => journal?.write("lead_signal", fields, `lead:${JSON.stringify([event.assetId, event.venue, event.tradeId])}`));
       };
       const orderLog = leadOrders = createLeadOrderLog(clientOrderId => lead.stageFor(clientOrderId),

@@ -431,6 +431,9 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   private readonly createdStages = new Map<string, LeadStage>();
   /** Rounds whose reason currently shows a pause/risk block. */
   private readonly blockNoted = new Set<string>();
+  /** Why the latest retry signal was declined, for its lead_signal line only
+   * (the round's reason keeps the previous buy's state). Not persisted. */
+  private retryNote?: { venue: string; tradeId: number; text: string };
   /** Strategy clock of the latest event; updateConfig has no context of its own. */
   private lastNow = 0;
   private pendingSave = false;
@@ -480,6 +483,11 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   /** The stage that placed this order and its round, without cloning. Callers must not mutate it. */
   stageFor(clientOrderId: string): Readonly<{ round: Readonly<LeadRound>; stage: Readonly<LeadStage> }> | undefined {
     return this.stagesByClient.get(clientOrderId);
+  }
+  /** Why this retry signal was declined, when it was the latest one judged. */
+  signalNote(event: Pick<LeadEvent, "venue" | "tradeId">): string | undefined {
+    const note = this.retryNote;
+    return note && note.venue === event.venue && note.tradeId === event.tradeId ? note.text : undefined;
   }
   /** The running round's config without cloning the state. Callers must not mutate it. */
   activeRoundConfig(now: number): Readonly<BinanceLeadConfig> | undefined {
@@ -785,6 +793,8 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (context.account.positions.some(position => tokens.has(position.tokenId) && position.shares > EPS)) return { changed: false };
     const nth = round.stages.length;                      // 1 = the first retry
     if (nth > config.retryMax) {
+      if (config.retryMax > 0) this.retryNote = { venue: event.venue, tradeId: event.tradeId,
+        text: `再试次数已用完（最多 ${config.retryMax} 次），本场不再买` };
       if (round.retryShadow) return { changed: false };
       const ask = event.direction === "UP" ? round.latest?.upAsk : round.latest?.downAsk;
       if (!unitPrice(ask)) return { changed: false };
@@ -795,7 +805,10 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     // The previous buy's reason is the round's until this one is placed.
     const before = round.reason;
     const decision = this.decide(round, event, context, knownClients, nth);
-    if (!decision) { round.reason = before; return { changed: false }; }
+    if (!decision) {
+      if (round.reason !== before) this.retryNote = { venue: event.venue, tradeId: event.tradeId, text: `第 ${nth} 次再试：${round.reason}` };
+      round.reason = before; return { changed: false };
+    }
     return { changed: true, decision };
   }
 
