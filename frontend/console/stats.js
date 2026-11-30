@@ -35,63 +35,16 @@
       ${card("如果都买到", fmt.money(m.hypothetical_pnl_if_filled), "按限价成交、扣手续费估算", fmt.tone(m.hypothetical_pnl_if_filled))}
     </div>`;
   };
-  // Rest after a miss: the live rest orders, or with the rest off what the
-  // shadow says a 5 s rest would have filled (queue ignored, so optimistic).
-  const renderRest = (rest, gtc) => {
-    if (!rest) return html`<p class="empty">没有数据</p>`;
-    const live = rest.live || {}, shadow = rest.shadow || {};
-    // entryOrder gtc: one limit order per round, its remainder rests.
-    const gtcCards = gtc?.orders ? html`<div class="cards">
+  // Every buy is a limit order: what bought at once (taker) and what the
+  // resting remainder filled later (maker, no fee).
+  const renderGtc = (gtc) => {
+    if (!gtc) return html`<p class="empty">没有数据</p>`;
+    if (!gtc.orders) return html`<p class="empty">还没有下单</p>`;
+    return html`<div class="cards">
       ${card("限价单", `${fmt.int(gtc.orders)} 单`, `买到 ${fmt.int(gtc.filled)} 单 · ${fmt.pct(gtc.fill_rate)}`)}
       ${card("挂上后才成交", `${fmt.int(gtc.rested_fills)} 单`, "剩余部分挂着时被买走（不收手续费）")}
       ${card("股数", `立即 ${fmt.shares(gtc.taker_shares)} · 挂单 ${fmt.shares(gtc.maker_shares)}`, "立即 = 吃单成交，挂单 = 挂着时成交")}
-    </div>` : "";
-    const liveCards = live.orders ? html`<div class="cards">
-      ${card("挂单补单", `${fmt.int(live.orders)} 单`, `买到 ${fmt.int(live.filled)} 单 · ${fmt.pct(live.fill_rate)}`)}
-      ${card("已结算", `${fmt.int(live.settled)} 单`, `赢 ${fmt.int(live.won)} · 胜率 ${fmt.pct(live.win_rate)}`)}
-      ${card("挂单盈亏", fmt.money(live.pnl_usd), "挂单不收手续费", fmt.tone(live.pnl_usd))}
-    </div>` : "";
-    const shadowCards = shadow.misses ? html`<div class="cards">
-      ${card("模拟：没买到", `${fmt.int(shadow.misses)} 单`, "挂单关着，只记录")}
-      ${card("5 秒内会成交", `${fmt.int(shadow.would_fill)} 单`, `占 ${fmt.pct(shadow.would_fill_rate)}`)}
-      ${card("其中会赢", `${fmt.int(shadow.won)} / ${fmt.int(shadow.settled)} 单`, `胜率 ${fmt.pct(shadow.win_rate)}`)}
-      ${card("模拟盈亏", fmt.money(shadow.pnl_if_filled_usd), "按限价、不排队估算，偏乐观", fmt.tone(shadow.pnl_if_filled_usd))}
-    </div>` : "";
-    if (!liveCards && !shadowCards && !gtcCards) return html`<p class="empty">还没有没买到的单</p>`;
-    return html`${gtcCards}${liveCards}${shadowCards}<p class="note">吃单+补单：吃单没买到后，在同一限价挂只挂单的买单，几秒后撤。限价单：一张单，能成交的立即成交，剩下的挂着，几秒后撤。</p>`;
-  };
-  // Exit on the first reverse signal (exitOnReverse): shadow while off (a sell
-  // at the bid then, against holding to the close), the sells while on.
-  const FIRST_SKIPS = { off: "开关关着", paused: "已暂停", halted: "账户停止交易", market_blocked: "本场等交易所确认", buy_working: "买单还在处理",
-    no_bid: "没有买一价", no_rules: "交易所规则不可用", below_min_size: "持仓不到最小股数",
-    too_late: "等到收盘前 5 秒还没卖", restart: "等卖时引擎重启" };
-  const renderExitFirst = (e) => {
-    if (!e) return html`<p class="empty">没有数据</p>`;
-    if (!e.held_rounds) return html`<p class="empty">还没有持仓的场</p>`;
-    const shadow = e.shadow || {}, live = e.live || {};
-    const skips = Object.entries(e.skips || {}).filter(([key]) => key !== "off");
-    return html`<div class="cards">
-      ${card("买到的场", `${fmt.int(e.held_rounds)} 场`, `出现反向信号 ${fmt.int(e.triggered)} 场 · 占 ${fmt.pct(e.trigger_rate)}`)}
-      ${live.sells ? html`${card("实盘卖出", `${fmt.int(live.filled)} / ${fmt.int(live.sells)} 单`, `卖到 ${fmt.pct(live.fill_rate)} · 收回 ${fmt.money(live.proceeds_usd)}`)}
-        ${card("误卖 / 止损", `${fmt.int(live.mistaken)} / ${fmt.int(live.saved)} 场`, `已出结果 ${fmt.int(live.settled)} 场`)}
-        ${card("实盘比拿到结算", fmt.money(live.net_vs_hold_usd), "正 = 多赚 / 少亏", fmt.tone(live.net_vs_hold_usd))}` : ""}
-      ${shadow.rounds ? html`${card("模拟：会卖出", `${fmt.int(shadow.rounds)} 场`, `误卖 ${fmt.int(shadow.mistaken)} · 止损 ${fmt.int(shadow.saved)}`)}
-        ${card("如果开了", fmt.money(shadow.net_usd), "按买一价卖（扣吃单手续费），比拿到结算", fmt.tone(shadow.net_usd))}` : ""}
-    </div>${skips.length ? html`<p class="note">开着但没卖：${skips.map(([key, n], i) => html`${i ? " · " : ""}${FIRST_SKIPS[key] || key} ${fmt.int(n)} 场`)}</p>` : ""}
-    ${renderByLead(e.by_lead)}
-    <p class="note">买到后第一个反方向信号就按买一价 - 0.08 吃单卖掉持仓，一场只卖一次。开关关着时只记录当时的买一价。</p>`;
-  };
-  // The reverse signal by where BTC stood against the round's open line then
-  // (recorded only, user 2026-11-19): keep the shares when still >= X bp ours?
-  const LEAD_BANDS = { "<0": "落后开盘线", "0-3": "领先 0~3 bp", "3-6": "领先 3~6 bp", ">=6": "领先 ≥6 bp" };
-  const renderByLead = (b) => {
-    if (!b || !b.judged) return "";
-    return html`<h3 class="muted" style="margin:14px 0 6px">反向信号时 BTC 离开盘线（只记录，${fmt.int(b.judged)} 次）</h3>
-      <div class="table-wrap"><table class="t"><thead><tr><th class="l">离开盘线</th><th>次数</th><th>拿着会赢</th><th>卖掉比拿着</th></tr></thead><tbody>
-      ${(b.bands || []).map((r) => html`<tr><td class="l">${LEAD_BANDS[r.band] || r.band}</td><td class="num">${fmt.int(r.n)} 次</td><td class="num">${fmt.pct(r.win_rate)}</td><td class="num ${fmt.tone(r.sell_change_usd)}">${fmt.money(r.sell_change_usd)}</td></tr>`)}
-      ${(b.keep || []).map((r) => html`<tr><td class="l"><b>领先 ≥${fmt.int(r.min_bp)} bp 不卖</b></td><td class="num">${fmt.int(r.kept)} 次</td><td class="num">${fmt.pct(r.kept ? r.kept_won / r.kept : null)}</td><td class="num ${fmt.tone(r.vs_sell_usd)}">比都卖 ${fmt.money(r.vs_sell_usd)}</td></tr>`)}
-      </tbody></table></div>
-      <p class="note">开盘线 = 开盘前 60 秒均价。29 天回测"领先 ≥3~5 bp 不卖"两段都正但不显著，先攒实盘：最后两行为正就是不卖更好。</p>`;
+    </div><p class="note">每一单都是限价单：能成交的立即成交，剩下的挂着，到时撤单。只算每场的第一单。</p>`;
   };
   // Size by edge (edgeSizing): the fair value at the signal less the limit
   // and fee. Shadow while off: each order's result scaled to the shares its
@@ -111,28 +64,6 @@
       ${live.settled ? card("实盘按优势定股", fmt.money(live.pnl_usd), `${fmt.int(live.settled)} 单`, fmt.tone(live.pnl_usd)) : ""}
     </div><p class="note">优势 = 信号时的公允价（离开盘线多远、剩多少秒、前 5 分钟波动）- 限价 - 手续费。模拟按同样的成交价把盈亏换算成 5 / 15 股，偏乐观（大单不一定都能买到）。</p>`;
   };
-  // The two switches side by side (ledger _switches): the same rounds with
-  // neither, size by edge only, exit only, and both; the one that ran is tagged.
-  const VARIANTS = [["none", "都不开"], ["sizing", "只开按优势定股数"], ["exit", "只开反向信号就卖出"], ["both", "两个都开"]];
-  const renderSwitches = (s) => {
-    if (!s) return html`<p class="empty">没有数据</p>`;
-    if (!s.rounds) return html`<p class="empty">还没有可比的场（要买到、已出结果、带优势记录）</p>`;
-    const v = s.variants || {};
-    const best = VARIANTS.map(([key]) => key).filter((key) => num(v[key]?.pnl_usd) !== null)
-      .reduce((a, b) => (a === null || v[b].pnl_usd > v[a].pnl_usd ? b : a), null);
-    return html`<div class="table-wrap"><table class="t"><thead><tr><th class="l">方案</th><th>盈亏</th><th>比都不开</th><th>t</th><th>最大回撤</th><th>赢过都不开</th></tr></thead><tbody>
-      ${VARIANTS.map(([key, name]) => {
-        const row = v[key] || {};
-        return html`<tr class="${key === s.live ? "live-row" : ""}"><td class="l">${name}${key === s.live ? html` <span class="tag">实际在跑</span>` : ""}${key === best ? html` <span class="tag up">最好</span>` : ""}</td>
-          <td class="num ${fmt.tone(row.pnl_usd)}">${fmt.money(row.pnl_usd ?? null)}</td>
-          <td class="num ${fmt.tone(row.vs_none_usd)}">${fmt.money(row.vs_none_usd ?? null)}</td>
-          <td class="num">${num(row.t) === null ? "--" : row.t.toFixed(2)}</td>
-          <td class="num">${fmt.money(row.max_drawdown_usd ?? null)}</td>
-          <td class="num">${row.days_better === null || row.days_better === undefined ? "--" : `${fmt.int(row.days_better)} / ${fmt.int(row.days)} 天`}</td></tr>`;
-      })}
-      </tbody></table></div>
-      <p class="note">同一批 ${fmt.int(s.rounds)} 场（买到、已出结果）${s.skipped ? `，另有 ${fmt.int(s.skipped)} 场缺记录没算` : ""}。实际在跑的那行是真实结果；其余按同样的成交价换算股数（5 / 10 / 15），没开的反向卖按当时的买一价算（偏乐观）。t 过 2 才算靠谱；"赢过都不开"按北京时间每天比。</p>`;
-  };
   // Shadow regime pause (records only): orders whose signal came in a wild
   // market (more than 12 signals, or a 1 s std above 0.89 bp, in 5 min).
   const renderRegime = (g) => {
@@ -146,27 +77,25 @@
       ${card("如果开了暂停", fmt.money(g.net_if_paused_usd), "正 = 少亏，负 = 少赚", fmt.tone(g.net_if_paused_usd))}
     </div><p class="note">只记录不暂停：每单记下信号前 5 分钟的信号数和波动，太乱的单"如果开了暂停就不下"。</p>`;
   };
-  // Retry on a reverse signal after a 0-share miss (retryReverse). Live: what
-  // the retries made. Shadow: the in-range reverse signals with the switch off,
-  // bought at ask + premium and held (fill assumed): an upper bound. Out of
-  // range: the same for the signals the window left out, to check the window.
+  // Retry after a miss (retryMax). Live: what the retries made, by their
+  // place in the round. Shadow (off, or the round's tries used up): the
+  // signal a further try would have taken, bought at ask + premium and held
+  // (fill assumed): an upper bound.
   const renderRetry = (r) => {
     if (!r) return html`<p class="empty">没有数据</p>`;
-    if (!r.judged) return html`<p class="empty">还没有记录（新版本部署后，第一单没买到、又来反方向信号时开始记录）</p>`;
-    const live = r.live || {}, shadow = r.shadow || {}, out = r.out_of_range || {};
-    const paper = (label, g, note) => card(label, `${fmt.int(g?.rounds)} 场`,
-      `胜率 ${fmt.pct(g?.win_rate)} · 买到的话 ${fmt.money(g?.pnl_if_filled_usd)}${note ? ` · ${note}` : ""}`, fmt.tone(g?.pnl_if_filled_usd));
+    const live = r.live || {}, shadow = r.shadow || {};
+    if (!live.sent && !shadow.rounds) return html`<p class="empty">还没有记录（新版本部署后，一单没买到、同一场又来合格信号时开始记录）</p>`;
+    const byN = Object.entries(live.by_n || {});
     return html`<div class="cards">
-      ${card("开关打开时", `再试过 ${fmt.int(live.sent)} 单`, `买到 ${fmt.int(live.filled)} 单 · ${fmt.pct(live.fill_rate)}`)}
+      ${card("再试过", `${fmt.int(live.sent)} 单`, `买到 ${fmt.int(live.filled)} 单 · ${fmt.pct(live.fill_rate)}`)}
       ${card("再试的结果", `赢 ${fmt.int(live.won)} / ${fmt.int(live.settled)} 场`, `胜率 ${fmt.pct(live.win_rate)} · 盈亏 ${fmt.money(live.pnl_usd)}`, fmt.tone(live.pnl_usd))}
-      ${paper(`符合条件 ${fmt.int(shadow.rounds)} 场`, shadow, "开关关着，只记录")}
+      ${card(`模拟 ${fmt.int(shadow.rounds)} 场`, fmt.money(shadow.pnl_if_filled_usd),
+        `没开 ${fmt.int(shadow.off?.rounds)} 场 · 次数用完 ${fmt.int(shadow.limit?.rounds)} 场 · 胜率 ${fmt.pct(shadow.win_rate)}`, fmt.tone(shadow.pnl_if_filled_usd))}
     </div>
-    <div class="cards">
-      ${paper(`离开盘线太远 ${fmt.int(out.too_far?.rounds)} 场`, out.too_far, "不会再试")}
-      ${paper(`已过开盘线 ${fmt.int(out.past_line?.rounds)} 场`, out.past_line, "不会再试")}
-      ${paper(`被别的规则挡掉 ${fmt.int(out.gate?.rounds)} 场`, out.gate, "卖价上限、优势下限等")}
-    </div>
-    <p class="note">第一单一股没买到、已撤，之后来了反方向信号：信号前价格离开盘线够近（还没过线）才再试一次。"买到的话"按信号时卖价 + 限价加价、持有到结算算，假设全部买到，是上限；实际买到率和价格会差一些。下面一行用来检查"离开盘线多近"设得对不对。</p>`;
+    ${byN.length ? html`<div class="table-wrap"><table class="t"><thead><tr><th class="l">第几次再试</th><th>下单</th><th>买到</th><th>赢 / 结算</th><th>胜率</th><th>盈亏</th></tr></thead><tbody>
+      ${byN.map(([n, g]) => html`<tr><td class="l">第 ${n} 次</td><td class="num">${fmt.int(g.sent)}</td><td class="num">${fmt.int(g.filled)} · ${fmt.pct(g.fill_rate)}</td><td class="num">${fmt.int(g.won)} / ${fmt.int(g.settled)}</td><td class="num">${fmt.pct(g.win_rate)}</td><td class="num ${fmt.tone(g.pnl_usd)}">${fmt.money(g.pnl_usd)}</td></tr>`)}
+      </tbody></table></div>` : ""}
+    <p class="note">一单一股没买到、已撤，同一场再来合格信号（不限方向，所有买入规则照用）就再买一次，买到就停。"模拟"按信号时卖价 + 限价加价、持有到结算算，假设全部买到，是上限；实际买到率和价格会差一些。</p>`;
   };
   const renderLate = (late) => {
     if (!late) return html`<p class="empty">没有数据</p>`;
@@ -212,20 +141,18 @@
       </tbody></table></div>`;
   };
   const renderAll = (data) => ({
-    funnel: renderFunnel(data?.funnel), switches: renderSwitches(data?.switches), misses: renderMisses(data?.misses), rest: renderRest(data?.rest, data?.gtc), exitFirst: renderExitFirst(data?.exit_first), edge: renderEdge(data?.edge_sizing), regime: renderRegime(data?.regime), retry: renderRetry(data?.retry_reverse), late: renderLate(data?.late_by_ms),
+    funnel: renderFunnel(data?.funnel), misses: renderMisses(data?.misses), gtc: renderGtc(data?.gtc), edge: renderEdge(data?.edge_sizing), regime: renderRegime(data?.regime), retry: renderRetry(data?.retry), late: renderLate(data?.late_by_ms),
     latency: renderLatency(data?.latency), sources: renderBySource(data?.by_source), skips: renderSkips(data?.skips), hours: renderHours(data?.by_hour),
   });
-  window.PolyStats = Object.freeze({ renderAll, renderFunnel, renderSwitches, renderMisses, renderRest, renderExitFirst, renderEdge, renderRegime, renderRetry, renderLate, renderLatency, renderBySource, renderSkips, renderHours });
+  window.PolyStats = Object.freeze({ renderAll, renderFunnel, renderMisses, renderGtc, renderEdge, renderRegime, renderRetry, renderLate, renderLatency, renderBySource, renderSkips, renderHours });
 
   const section = (key, title, meta = "") => html`<section class="panel"><div class="panel-head"><h2>${title}</h2><span class="panel-meta">${meta}</span></div><div data-part="${key}"></div></section>`;
   const root = P.mount("stats", "统计", "领先策略的漏斗、没买到的单、速度和按来源的结果，全部从账本算。", html`
     <section class="panel"><div class="panel-head"><div class="seg" data-ranges>${RANGES.map(([key, text]) => html`<button type="button" data-range="${key}">${text}</button>`)}</div><span class="panel-meta" data-meta></span></div><p class="error-line" data-error></p></section>
     ${section("funnel", "漏斗", "信号 → 下单 → 买到 → 结算 → 赢")}
-    ${section("switches", "两个开关哪个好", "同一批场次：都不开 / 只开一个 / 两个都开")}
-    <div class="grid2">${section("exitFirst", "反向信号就卖出", "买到后第一个反向信号就卖")}${section("edge", "按优势定股数", "优势大多买，优势小少买")}</div>
+    <div class="grid2">${section("edge", "按优势定股数", "优势大多买，优势小少买")}${section("gtc", "限价单", "立即成交和挂着成交各多少")}</div>
     ${section("misses", "没买到的单")}
-    ${section("rest", "没买到后挂单")}
-    ${section("retry", "没买到后反向再试", "第一单没买到，反方向信号把价格拉回开盘线附近时再买一次")}
+    ${section("retry", "没买到后再试", "一单没买到，同一场再来合格信号就再买，买到就停")}
     ${section("regime", "行情太乱就暂停（模拟）", "信号前 5 分钟太乱就不下，只记录")}
     <div class="grid2">${section("late", "晚了多少毫秒")}${section("latency", "速度分解", "每笔单从交易所成交到收到回复")}</div>
     ${section("sources", "按信号源")}

@@ -136,8 +136,8 @@
     if (!order || num(order.open_value) === null) return html`<p class="muted">开盘线：本场下单后才有记录</p>`;
     return html`<p class="muted">开盘线（${order.open_line === "mean60" ? "开盘前 60 秒均价" : "开盘那一笔"}）${fmt.btc(order.open_value)} · 信号时离开盘线 ${fmt.bp(order.band_bp)}</p>`;
   };
-  // One of the round's orders: the buy, or the exit sell on a reverse signal
-  // (exitOnReverse). Its average comes from its fills when the row has none.
+  // One of the round's orders: a buy (the first, or a retry after a miss), or
+  // an older engine's exit sell. Its average comes from its fills when the row has none.
   const BUY_STATUS = { FILLED: "全部成交", PARTIAL: "部分成交", CANCELLED: "没成交（已撤）", REJECTED: "被拒绝" };
   const SELL_STATUS = { FILLED: "全部卖出", PARTIAL: "部分卖出", CANCELLED: "没卖掉（已撤）", REJECTED: "被拒绝（买价没了）" };
   const orderRow = (o) => {
@@ -146,12 +146,13 @@
     const filledFromFills = fills.reduce((a, f) => a + (num(f.shares) ?? 0), 0);
     const average = num(o.averagePrice ?? o.average_price) ?? (filledFromFills > 0 ? fills.reduce((a, f) => a + (num(f.price) ?? 0) * (num(f.shares) ?? 0), 0) / filledFromFills : null);
     const status = (sell ? SELL_STATUS : BUY_STATUS)[o.status] || ORDER_STATUS[o.status] || o.status || "--";
-    return html`<dt>${sell ? "反向信号卖出" : "买入"}</dt><dd>${status} ${sell ? "卖掉 " : ""}${fmt.shares(o.filledShares ?? o.filled_shares)} / ${fmt.shares(o.shares)} 股 · 限价 ${fmt.price(o.price)}${average === null ? "" : ` · 均价 ${fmt.price(average)}`} · 手续费 ${fmt.usd(o.fee)}${o.error ? ` · ${o.error}` : ""}</dd>`;
+    const retry = /:retry(\d*)$/.exec(String(o.clientOrderId ?? o.client_order_id ?? ""));
+    return html`<dt>${sell ? "反向信号卖出" : retry ? `第 ${retry[1] || 1} 次再试` : "买入"}</dt><dd>${status} ${sell ? "卖掉 " : ""}${fmt.shares(o.filledShares ?? o.filled_shares)} / ${fmt.shares(o.shares)} 股 · 限价 ${fmt.price(o.price)}${average === null ? "" : ` · 均价 ${fmt.price(average)}`} · 手续费 ${fmt.usd(o.fee)}${o.error ? ` · ${o.error}` : ""}</dd>`;
   };
   const renderPosition = (position, orders) => {
     const attempt = position?.attempt;
     if (!attempt) return html`<p class="empty">${P.label(position?.reason) || "本场还没有下单"}</p>`;
-    // Oldest first: the buy, then what was sold.
+    // Oldest first: the first buy, then its retries.
     const list = (Array.isArray(orders?.orders) ? [...orders.orders] : []).sort((a, b) => (num(a.createdAt ?? a.created_at) ?? 0) - (num(b.createdAt ?? b.created_at) ?? 0));
     const pnl = position.outcomePnl || {};
     return html`<dl class="kv">
@@ -168,7 +169,7 @@
     const venues = (c.leadVenues || ALL_VENUES).map((v) => VENUES[v] || v).join("/");
     const band = c.openBandBp > 0 ? `价格离${c.openLine === "mean60" ? "开盘前 60 秒均价" : "开盘那一笔"} ±${c.openBandBp} bp 以内、` : "";
     const edge = typeof c.minEdge === "number" ? `优势 ≥ ${String(c.minEdge).replace("-", "−")}、` : "";
-    return `策略：${venues} 任一家 ${c.windowMs} ms 内涨跌 ≥ ${c.thresholdBp} bp（${c.tokyoRelay ? "爱尔兰直连或东京转发，谁先到用谁" : "只用爱尔兰直连"}），在开盘后第 ${c.fromSec}–${c.toSec} 秒、${band}${edge}信号那边卖价 ≤ ${fmt.price(c.maxAsk)} 时，按卖价 + ${fmt.price(c.limitPremium)} 限价${c.entryOrder === "gtc" ? "单" : " FAK"} 买 ${c.edgeSizing ? `按优势 5/${c.shares}/15` : c.shares} 股；一场最多一笔${c.regimePause ? "，行情太乱就暂停" : ""}；${c.exitOnReverse ? "买到后第一个反向信号就卖出，否则持有到结算" : "持有到结算"}。`;
+    return `策略：${venues} 任一家 ${c.windowMs} ms 内涨跌 ≥ ${c.thresholdBp} bp（${c.tokyoRelay ? "爱尔兰直连或东京转发，谁先到用谁" : "只用爱尔兰直连"}），在开盘后第 ${c.fromSec}–${c.toSec} 秒、${band}${edge}信号那边卖价 ≤ ${fmt.price(c.maxAsk)} 时，按卖价 + ${fmt.price(c.limitPremium)} 限价单买 ${c.edgeSizing ? `按优势 5/${c.shares}/15` : c.shares} 股，没成交的挂 ${c.restAfterMissSec} 秒；${c.retryMax > 0 ? `没买到再等信号，最多再试 ${c.retryMax} 次${c.retrySameDirNoBand ? "（和第一单同方向时不看开盘线）" : ""}，买到就停` : "一场最多一笔"}${c.regimePause ? "，行情太乱就暂停" : ""}；持有到结算。`;
   };
   // 本次第几场: rounds that started at or after the run started (countsTowardRoundLimit).
   const roundNumber = (startedAt, roundStart) => {

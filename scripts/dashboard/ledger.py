@@ -108,8 +108,9 @@ CREATE TABLE IF NOT EXISTS lead_exit_shadows (
  round_start REAL, recv_ts REAL NOT NULL, payload TEXT NOT NULL,
  PRIMARY KEY(run_id,market_id)
 );
--- lead_retry_shadow (cli/platform.ts leadRetryShadowFields): per round with a
--- judged reverse signal after a 0-share miss, where it stood and the retry.
+-- lead_retry_shadow (cli/platform.ts leadRetryShadowFields): per round, the
+-- signal a retry after a miss would have taken with retries off or used up
+-- (before 2026-11-30: the reverse-only retry's judged signal).
 CREATE TABLE IF NOT EXISTS lead_retry_shadows (
  run_id TEXT NOT NULL REFERENCES runs(run_id), market_id TEXT NOT NULL,
  round_start REAL, recv_ts REAL NOT NULL, payload TEXT NOT NULL,
@@ -135,9 +136,10 @@ LEAD_OUTCOMES = frozenset({"order_submitted", "skipped", "no_round", "stopping"}
 LEAD_VENUES = ("bybit", "binance", "okx")
 LEAD_LINES = ("direct", "tokyo")
 # lead_order (cli/platform.ts leadOrderFields): one record per order.
-# Why the exit on the first reverse signal did not sell (strategies/binance-lead.ts decideExit).
-# binance-lead LeadRetryShadow.skip.
-RETRY_SKIPS = frozenset({"off", "too_far", "past_line", "gate"})
+# binance-lead LeadRetryShadow.skip: "off" / "limit" (retry after a miss);
+# the reverse-only retry before 2026-11-30 also wrote too_far / past_line / gate.
+RETRY_SKIPS = frozenset({"off", "limit", "too_far", "past_line", "gate"})
+# Why an older engine's exit on the first reverse signal did not sell (removed 2026-11-30).
 EXIT_SKIPS = frozenset({"off", "paused", "halted", "market_blocked", "buy_working", "no_bid", "no_rules", "below_min_size",
                         "too_late", "restart"})
 LEAD_ORDER_STATUSES = frozenset({"CREATED", "SUBMITTING", "OPEN", "PARTIAL", "FILLED", "CANCELLED", "REJECTED",
@@ -427,15 +429,14 @@ def _strategy_projection(value):
         result = {key: _number(source.get(key)) for key in (
             "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "openBandBp",
             "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
-            "ratchetStepUsd", "ratchetLiftUsd", "retryReverseBp")}
+            "ratchetStepUsd", "ratchetLiftUsd", "restAfterMissSec", "retryMax")}
         venues = source.get("leadVenues")
         result["leadVenues"] = [v for v in venues if v in LEAD_VENUES] if isinstance(venues, list) else None
         result["tokyoRelay"] = source.get("tokyoRelay") if isinstance(source.get("tokyoRelay"), bool) else None
         direct = source.get("directVenues")
         result["directVenues"] = [v for v in direct if v in LEAD_VENUES] if isinstance(direct, list) else None
         result["openLine"] = source.get("openLine") if source.get("openLine") in ("tick", "mean60") else None
-        result["entryOrder"] = source.get("entryOrder") if source.get("entryOrder") in ("fak", "gtc") else None
-        for flag in ("regimePause", "edgeSizing", "exitOnReverse", "retryReverse"):
+        for flag in ("regimePause", "edgeSizing", "retrySameDirNoBand"):
             result[flag] = source.get(flag) if isinstance(source.get(flag), bool) else None
         result["revision"] = _text(str(source["revision"])) if source.get("revision") is not None else None
         return result
@@ -474,7 +475,7 @@ def _strategy_projection(value):
                             **{key: latest.get(key) if isinstance(latest.get(key), bool) else None
                                for key in ("twoSided", "freshOnArrival")},
                             "staleReason": _text(latest.get("staleReason"))} if isinstance(latest, dict) else None
-        # The round's one order (binance-lead places at most one).
+        # The round's buys: its first buy, then its retries after a miss.
         stages = source.get("stages") if isinstance(source.get("stages"), list) else []
         result["stages"] = [{**{key: _text(stage.get(key)) for key in (
             "tokenId", "clientOrderId", "orderId", "status", "error")},
@@ -482,7 +483,7 @@ def _strategy_projection(value):
                                                         "askGoneAtUnix")},
             "direction": stage.get("direction") if stage.get("direction") in ("UP", "DOWN") else None,
             "signal": signal_view(stage.get("signal"))}
-            for stage in stages[:1] if isinstance(stage, dict)]
+            for stage in stages[:4] if isinstance(stage, dict)]
         return result
     rounds = value.get("rounds") if isinstance(value.get("rounds"), list) else []
     result = {"strategyId": STRATEGY_ID, "schemaVersion": 1,
@@ -735,7 +736,7 @@ def _projection(record):
         for field in ("market_id", "round_id", "token_id", "retry_client_order_id", "retry_order_id", "reason"):
             result[field] = _text(record.get(field))
         for field in ("round_start", "at_ms", "sec_since_open", "pre_bp", "ask", "retry_bp", "retry_price",
-                      "retry_shares", "retry_filled", "limit_premium", "config_shares"):
+                      "retry_shares", "retry_filled", "limit_premium", "config_shares", "nth", "retry_max"):
             result[field] = _number(record.get(field))
         for field in ("first_direction", "direction"):
             result[field] = record.get(field) if record.get(field) in ("UP", "DOWN") else None
@@ -759,9 +760,11 @@ def _projection(record):
         result["status"] = record.get("status") if record.get("status") in LEAD_ORDER_STATUSES else None
         result["venue"] = record.get("venue") if record.get("venue") in LEAD_VENUES else None
         result["line"] = record.get("line") if record.get("line") in LEAD_LINES else None
-        # The round's FAK, or the rest order placed after its miss; and what the
-        # round's config did after a miss (live / shadow / off).
+        # The round's first buy ("gtc"), or a retry after a miss ("retry",
+        # retry_n its place). Before 2026-11-30 also the FAK, its rest order and
+        # the exit sell; those records stay readable.
         result["stage"] = record.get("stage") if record.get("stage") in ("rest", "gtc", "exit", "retry") else "fak"
+        result["retry_n"] = _number(record.get("retry_n"))
         # The exit sell is the round's one SELL; every other lead order buys.
         result["order_side"] = "SELL" if result["stage"] == "exit" else "BUY"
         result["edge_sizing"] = record.get("edge_sizing") if isinstance(record.get("edge_sizing"), bool) else None
@@ -802,7 +805,9 @@ LATE_BUCKETS = (("<0", None, 0), ("0-50", 0, 50), ("50-100", 50, 100), ("100-200
 SKIP_BUCKETS = ("already_attempted", "paused", "mid_round_start", "time_window", "band", "ask_too_high", "book", "budget",
                 "other")
 SKIP_RULES = (
-    ("already_attempted", ("本场已尝试", "本场已买到", "已下单（FAK）")),
+    # binance-lead roundReason: an older engine's texts, and since 2026-11-30 the
+    # latest buy's state ("买涨，..."), a retry's prefixed with its place.
+    ("already_attempted", ("本场已尝试", "本场已买到", "已下单（FAK）", "买涨，", "买跌，", "次再试（")),
     ("paused", ("已暂停新增交易",)),
     ("mid_round_start", ("中途启动", "错过本场开始")),
     ("time_window", ("不在本场",)),
@@ -930,170 +935,21 @@ def _apply_exit(buys, sells):
         buy["pnl"] = round(buy["pnl"] - payout + buy["exit_proceeds_usd"], 6)
 
 
-EXIT_KEEP_LEADS = (3, 5)
-EXIT_LEAD_BANDS = (("<0", None, 0.0), ("0-3", 0.0, 3.0), ("3-6", 3.0, 6.0), (">=6", 6.0, None))
-
-
-def _exit_by_lead(done_exits, sells_done, shadow_change):
-    """The first reverse signal by where BTC stood against the round's open
-    line then (first_lead_bp, + = ours; user 2026-11-19, recorded only): what
-    each round's sale changed against holding (the live sell's exit_vs_hold,
-    else the shadow sale at the bid then), and what keeping the shares when
-    the lead is >= X bp would have changed against selling."""
-    sold = {}
-    for o in sells_done:
-        sold[o.get("market_id")] = sold.get(o.get("market_id"), 0.0) + o["exit_vs_hold_usd"]
-    rows = []
-    for item in done_exits:
-        lead = item.get("first_lead_bp")
-        if not item.get("first_triggered") or lead is None:
-            continue
-        if item.get("market_id") in sold:
-            change = sold[item["market_id"]]
-        elif item.get("first_skip") == "off" and item.get("first_bid") is not None and item.get("first_shares"):
-            change = shadow_change(item)
-        else:
-            continue                                   # on, not sold (no bid, too late, ...): nothing to compare
-        rows.append({"lead": lead, "change": change, "won": bool(item["won"])})
-    bands = []
-    for name, lo, hi in EXIT_LEAD_BANDS:
-        g = [r for r in rows if (lo is None or r["lead"] >= lo) and (hi is None or r["lead"] < hi)]
-        bands.append({"band": name, "n": len(g), "won": sum(r["won"] for r in g),
-                      "win_rate": _ratio(sum(r["won"] for r in g), len(g)), "sell_change_usd": _sum(r["change"] for r in g)})
-    keep = []
-    for x in EXIT_KEEP_LEADS:
-        g = [r for r in rows if r["lead"] >= x]
-        keep.append({"min_bp": x, "kept": len(g), "kept_won": sum(r["won"] for r in g),
-                     "vs_sell_usd": None if not g else round(-sum(r["change"] for r in g), 6)})
-    return {"judged": len(rows), "sell_change_usd": _sum(r["change"] for r in rows), "bands": bands, "keep": keep}
-
-
-SWITCH_VARIANTS = ("none", "sizing", "exit", "both")
-
-
-def _switches(every, orders, sells, exits, pnl_of, base_shares=None):
-    """The two switches side by side, on the rounds that held shares with an
-    edge record: each round's result with neither, size by edge only, exit on
-    the first reverse signal only, and both. Per round, `hold` is what holding
-    to the close made at the shares sent and `x` what the exit changed (the
-    live sell's exit_vs_hold, else the shadow sell at the bid then less the
-    taker fee); kb / ks scale the sent shares to the configured size / the
-    edge's pick (same fills, same prices). The configured size of a 5 or 15
-    share order sent with sizing on is the nearest mid-edge order's (its
-    edge_shares is the configured size), else `base_shares`."""
-    exit_by_market = {item.get("market_id"): item for item in exits}
-    sells_by_market = {}
-    for sell in sells:
-        if (sell.get("filled_shares") or 0) > EPS_SHARES:
-            sells_by_market.setdefault(sell.get("market_id"), []).append(sell)
-    filled_by_market = {}
-    for order in every:
-        if (order.get("filled_shares") or 0) > EPS_SHARES:
-            filled_by_market.setdefault(order.get("market_id"), []).append(order)
-    mids = sorted((o.get("recv_ts") or 0, o["edge_shares"]) for o in orders
-                  if o.get("edge") is not None and o.get("edge_shares") and EDGE_LOW <= o["edge"] < EDGE_HIGH)
-
-    def configured(at):
-        before = [shares for t, shares in mids if t <= at]
-        after = [shares for t, shares in mids if t > at]
-        return before[-1] if before else after[0] if after else base_shares
-
-    rounds, skipped = [], 0
-    firsts = {}
-    for order in orders:
-        if order.get("edge") is None or not order.get("edge_shares") or not order.get("shares"):
-            continue
-        market = order.get("market_id")
-        if market not in firsts or (order.get("recv_ts") or 0) < (firsts[market].get("recv_ts") or 0):
-            firsts[market] = order
-    for market, first in firsts.items():
-        buys = filled_by_market.get(market, [])
-        if not buys or any(b.get("outcome") not in ("won", "lost") for b in buys):
-            continue
-        # A retry (retryReverse) bought the other side: this round's outcome and
-        # shares are not the first buy's, so it is not one of the compared rounds.
-        if any(b.get("stage") == "retry" for b in buys):
-            continue
-        record = exit_by_market.get(market)
-        values = [pnl_of(b)[0] for b in buys]
-        live_sells = sells_by_market.get(market, [])
-        if record is None or None in values or any(s.get("exit_vs_hold_usd") is None for s in live_sells):
-            skipped += 1
-            continue
-        actual = sum(values)
-        won = first["outcome"] == "won"
-        if live_sells:
-            x = sum(s["exit_vs_hold_usd"] for s in live_sells)
-            hold = actual - x
-        else:
-            hold, x = actual, 0.0
-            if record.get("first_triggered") and record.get("first_skip") == "off" \
-                    and record.get("first_bid") is not None and record.get("first_shares"):
-                n, b = record["first_shares"], record["first_bid"]
-                x = n * b - TAKER_FEE_RATE * b * (1 - b) * n - (n if won else 0.0)
-        sent, picked = first["shares"], first["edge_shares"]
-        if first.get("edge_sizing") is True:
-            ks = 1.0
-            mid = EDGE_LOW <= first["edge"] < EDGE_HIGH
-            base = sent if mid or abs(sent - picked) > EPS_SHARES else configured(first.get("recv_ts") or 0)
-        else:
-            ks, base = picked / sent, sent
-        if not base:
-            skipped += 1
-            continue
-        kb = base / sent
-        start = first.get("round_start") or first.get("recv_ts") or 0
-        rounds.append({"start": start, "none": hold * kb, "sizing": hold * ks, "exit": (hold + x) * kb, "both": (hold + x) * ks,
-                       "sizing_on": first.get("edge_sizing") is True,
-                       "exit_state": None if not record.get("first_triggered") else "sent" if record.get("first_sent") else record.get("first_skip"),
-                       "sold": bool(live_sells)})
-    rounds.sort(key=lambda r: r["start"])
-    # What actually ran: sizing from the latest round's order, the exit from
-    # the latest reverse signal (a sell or a skip other than "off" = on).
-    live = None
-    if rounds:
-        exit_on = False
-        for r in reversed(rounds):
-            if r["sold"] or r["exit_state"] is not None:
-                exit_on = r["sold"] or r["exit_state"] != "off"
-                break
-        sizing_on = rounds[-1]["sizing_on"]
-        live = "both" if sizing_on and exit_on else "sizing" if sizing_on else "exit" if exit_on else "none"
-    days = {}
-    for r in rounds:
-        days.setdefault(datetime.fromtimestamp(r["start"], RISK_DAY_TZ).date(), []).append(r)
-    variants = {}
-    for key in SWITCH_VARIANTS:
-        run = peak = drawdown = 0.0
-        for r in rounds:
-            run += r[key]
-            peak = max(peak, run)
-            drawdown = min(drawdown, run - peak)
-        diffs = [r[key] - r["none"] for r in rounds]
-        t = None
-        if key != "none" and len(diffs) > 1:
-            mean = sum(diffs) / len(diffs)
-            sd = math.sqrt(sum((d - mean) ** 2 for d in diffs) / (len(diffs) - 1))
-            t = round(mean / (sd / math.sqrt(len(diffs))), 2) if sd > 0 else None
-        variants[key] = {
-            "pnl_usd": round(sum(r[key] for r in rounds), 6) if rounds else None,
-            "vs_none_usd": None if key == "none" or not rounds else round(sum(diffs), 6),
-            "t": t, "max_drawdown_usd": round(drawdown, 6) if rounds else None,
-            "days": len(days),
-            "days_better": None if key == "none" else sum(1 for day in days.values()
-                                                          if sum(r[key] - r["none"] for r in day) > 1e-9)}
-    return {"rounds": len(rounds), "skipped": skipped, "live": live, "variants": variants}
-
-
-def _rest_pnl(order):
-    """What a rest order would have made for a missed order: its shares filled
-    at the limit as a maker (no fee)."""
-    shares, limit = order.get("shares"), order.get("limit_price")
-    if shares is None or limit is None or order.get("would_have_won") is None:
+def _round_attempt(selected):
+    """The round's buy the live page describes: the one that got shares (a
+    retry after a miss may be it), else the latest one tried. Its signal,
+    direction, limit, ask then and fills."""
+    stages = [stage for stage in (selected.get("stages") or []) if isinstance(stage, dict)]
+    if not stages:
         return None
-    filled = order.get("filled_shares") or 0
-    left = shares - filled
-    return left * (1 - limit) if order["would_have_won"] else -left * limit
+    stage = next((st for st in stages if (st.get("filledShares") or 0) > EPS_SHARES), stages[-1])
+    signal = stage.get("signal") if isinstance(stage.get("signal"), dict) else {}
+    return {"direction": stage.get("direction"), "price": stage.get("price"), "askAtSignal": stage.get("askAtSignal"),
+            "shares": stage.get("shares"), "filledShares": stage.get("filledShares"), "status": stage.get("status"),
+            "error": stage.get("error"), "createdAt": stage.get("createdAt"),
+            "moveBp": signal.get("moveBp"), "signalPrice": signal.get("price"), "refPrice": signal.get("refPrice"),
+            "venue": signal.get("venue"), "line": signal.get("line"),
+            "signalAt": signal.get("receivedAtUnix")}
 
 
 def _hypothetical_pnl(order):
@@ -2476,18 +2332,7 @@ class Ledger:
                        "noShares": None, "averagePrice": None, "occupiedUsd": None,
                        "attempt": None, "reason": None, "roundStatus": None, "config": None, "latest": None,
                        "outcomePnl": {"yes": None, "no": None}, "updatedAt": None}
-        def attempt_of(selected):
-            """The round's one order: signal, direction, limit, ask then, fills."""
-            stage = next(iter(selected.get("stages") or []), None)
-            if not isinstance(stage, dict):
-                return None
-            signal = stage.get("signal") if isinstance(stage.get("signal"), dict) else {}
-            return {"direction": stage.get("direction"), "price": stage.get("price"), "askAtSignal": stage.get("askAtSignal"),
-                    "shares": stage.get("shares"), "filledShares": stage.get("filledShares"), "status": stage.get("status"),
-                    "error": stage.get("error"), "createdAt": stage.get("createdAt"),
-                    "moveBp": signal.get("moveBp"), "signalPrice": signal.get("price"), "refPrice": signal.get("refPrice"),
-                    "venue": signal.get("venue"), "line": signal.get("line"),
-                    "signalAt": signal.get("receivedAtUnix")}
+        attempt_of = _round_attempt
         with self._connect() as db:
             run = self._run(db, run_id)
             if not self._has_table(db, "platform_runtime"):
@@ -3082,15 +2927,6 @@ class Ledger:
         if start is not None:
             clause = " AND COALESCE(round_start, recv_ts) >= ?"
             eargs.append(start)
-        exits = {}
-        if self._has_table(db, "lead_exit_shadows"):
-            for row in db.execute(f"SELECT payload FROM lead_exit_shadows WHERE run_id IN ({marks}){clause} ORDER BY recv_ts", eargs):
-                item = json.loads(row["payload"])
-                exits[item.get("market_id")] = item
-        winners = self._winners(db, list(exits))
-        for item in exits.values():
-            win = winners.get(item.get("market_id"))
-            item["won"] = None if win is None or not item.get("token_id") else item["token_id"] == win
         retries = {}
         if self._has_table(db, "lead_retry_shadows"):
             for row in db.execute(f"SELECT payload FROM lead_retry_shadows WHERE run_id IN ({marks}){clause} ORDER BY recv_ts", eargs):
@@ -3101,14 +2937,11 @@ class Ledger:
             win = won_by.get(item.get("market_id"))
             item["won"] = None if win is None or not item.get("token_id") else item["token_id"] == win
         return {"signals": signals, "in_window": in_window, "skips": skips,
-                "orders": self._lead_order_rows(db, run_ids, start), "exits": list(exits.values()),
-                "retries": list(retries.values())}
+                "orders": self._lead_order_rows(db, run_ids, start), "retries": list(retries.values())}
 
-    def lead_stats(self, run_id, *, range="run", official=None, now=None, base_shares=None):
+    def lead_stats(self, run_id, *, range="run", official=None, now=None):
         """GET /api/stats/lead. `official` is {(asset, roundId): {"pnl": ...}}
-        from the venue (official_pnl); a round it covers uses that PnL.
-        `base_shares` is the saved config's shares, the switches comparison's
-        base for a run without a mid-edge order."""
+        from the venue (official_pnl); a round it covers uses that PnL."""
         now = time.time() if now is None else now
         with self._connect() as db:
             run_ids, start = self._lead_scope(db, run_id, range, now)
@@ -3127,17 +2960,17 @@ class Ledger:
                             _LEAD_BASE_CACHE.popitem(last=False)
         signals, in_window, skips = base["signals"], base["in_window"], dict(base["skips"])
         every = [dict(order) for order in base["orders"]]
-        # The exit sell (stage "exit") is not a buy: its proceeds are already
-        # on the round's buy rows, and it is reported on its own.
-        exit_sells = [o for o in every if o.get("stage") == "exit"]
+        # An older engine's exit sell (stage "exit", removed 2026-11-30) is not
+        # a buy: its proceeds are already on the round's buy rows.
         every = [o for o in every if o.get("stage") != "exit"]
-        # The round's FAK is the order every figure below counts; a rest order
-        # placed after its miss (stage "rest") is reported on its own.
+        # The round's first buy is the order every figure below counts. An older
+        # engine's rest after a FAK (stage "rest") was a round's second buy like
+        # a retry: its PnL is the account's, never a round's order.
         orders = [o for o in every if o.get("stage") not in ("rest", "retry")]
         rests = [o for o in every if o.get("stage") == "rest"]
-        # Retry on a reverse signal (retryReverse): never a round's order, so the
-        # switch changes no order count or fill rate; its PnL is the account's
-        # and goes into the funnel's PnL below.
+        # Retries after a miss (retryMax): never a round's first order, so they
+        # change no order count or fill rate; their PnL is the account's and
+        # goes into the funnel's PnL below.
         retried = [o for o in every if o.get("stage") == "retry"]
         runtime = json.loads(runtime_row["payload"]) if runtime_row else {}
         official = official or {}
@@ -3161,7 +2994,7 @@ class Ledger:
         filled = [o for o in orders if (o.get("filled_shares") or 0) > EPS_SHARES]
         settled = [o for o in filled if o["outcome"] in ("won", "lost")]
         won = [o for o in settled if o["outcome"] == "won"]
-        retry_settled = [o for o in retried if (o.get("filled_shares") or 0) > EPS_SHARES and o["outcome"] in ("won", "lost")]
+        retry_settled = [o for o in retried + rests if (o.get("filled_shares") or 0) > EPS_SHARES and o["outcome"] in ("won", "lost")]
         pnl_values = [pnl_of(o) for o in settled + retry_settled]
         sources = {source for value, source in pnl_values if value is not None}
         funnel = {"signals": signals, "signals_in_window": in_window, "orders": len(orders),
@@ -3170,7 +3003,7 @@ class Ledger:
                   "pnl_usd": _sum(value for value, _ in pnl_values),
                   "pnl_source": "official" if sources == {"official"} else "ledger" if sources == {"ledger"}
                   else "mixed" if sources else None,
-                  "fees_usd": _sum(o.get("fee_usd") for o in filled + [r for r in retried if (r.get("filled_shares") or 0) > EPS_SHARES])}
+                  "fees_usd": _sum(o.get("fee_usd") for o in filled + [r for r in retried + rests if (r.get("filled_shares") or 0) > EPS_SHARES])}
         # PnL per settled share: accounts with different share sizes compare on it.
         # The retry's shares with its PnL, so pnl_per_share divides like with like.
         funnel["settled_shares"] = _sum(o.get("filled_shares") for o in settled + retry_settled)
@@ -3185,50 +3018,6 @@ class Ledger:
                   "would_have_won": sum(1 for o in resolved_misses if o["would_have_won"]),
                   "hypothetical_pnl_if_filled": _sum(_hypothetical_pnl(o) for o in resolved_misses)}
 
-        # Rest after a miss. Live: the rest orders and what they made. Shadow:
-        # missed FAKs whose side came back to the limit within the window, and
-        # how those rounds ended (what a rest would have filled; queue ignored).
-        rest_got = [o for o in rests if (o.get("filled_shares") or 0) > EPS_SHARES]
-        rest_done = [o for o in rest_got if o["outcome"] in ("won", "lost")]
-        rest_won = sum(1 for o in rest_done if o["outcome"] == "won")
-        shadowed = [o for o in missed if o.get("rest_mode") == "shadow"]
-        would = [o for o in shadowed if o.get("rest_shadow_fill_ms") is not None]
-        would_done = [o for o in would if o["would_have_won"] is not None]
-        # Held rounds (lead_exit_shadow), with their outcome.
-        exits = [dict(item) for item in base.get("exits", [])]
-        done_exits = [item for item in exits if item["won"] is not None]
-        # Exit on the first reverse signal. Shadow (exitOnReverse off): per held
-        # round, a sell of what it held at the bid then, minus the taker fee,
-        # against holding to the close. Live: the sells sent and what they
-        # changed against holding.
-        first_shadow = [item for item in done_exits if item.get("first_triggered") and item.get("first_skip") == "off"
-                        and item.get("first_bid") is not None and item.get("first_shares")]
-
-        def _first_change(item):
-            n, b = item["first_shares"], item["first_bid"]
-            return n * b - TAKER_FEE_RATE * b * (1 - b) * n - (n if item["won"] else 0.0)
-        first_skips = {}
-        for item in exits:
-            if item.get("first_triggered") and item.get("first_skip"):
-                first_skips[item["first_skip"]] = first_skips.get(item["first_skip"], 0) + 1
-        sells_got = [o for o in exit_sells if (o.get("filled_shares") or 0) > EPS_SHARES]
-        sells_done = [o for o in sells_got if o.get("exit_vs_hold_usd") is not None]
-        exit_first = {"held_rounds": len(exits), "settled": len(done_exits),
-                      "triggered": sum(1 for item in exits if item.get("first_triggered")),
-                      "trigger_rate": _ratio(sum(1 for item in done_exits if item.get("first_triggered")), len(done_exits)),
-                      "skips": first_skips,
-                      "shadow": {"rounds": len(first_shadow),
-                                 "mistaken": sum(1 for item in first_shadow if item["won"]),
-                                 "saved": sum(1 for item in first_shadow if not item["won"]),
-                                 "net_usd": _sum(_first_change(item) for item in first_shadow)},
-                      "live": {"sells": len(exit_sells), "filled": len(sells_got),
-                               "fill_rate": _ratio(len(sells_got), len(exit_sells)),
-                               "settled": len(sells_done),
-                               "mistaken": sum(1 for o in sells_done if o["outcome"] == "won"),
-                               "saved": sum(1 for o in sells_done if o["outcome"] == "lost"),
-                               "proceeds_usd": _sum(o.get("proceeds_usd") for o in sells_got),
-                               "net_vs_hold_usd": _sum(o["exit_vs_hold_usd"] for o in sells_done)},
-                      "by_lead": _exit_by_lead(done_exits, sells_done, _first_change)}
         # Size by edge. Shadow (edgeSizing off): each settled filled order's
         # result scaled to the shares its edge picked (same fill, same price).
         # Live: the orders sized by edge. Tiers: low (edge < EDGE_LOW, 5
@@ -3256,10 +3045,9 @@ class Ledger:
                                   "actual_pnl_usd": _sum(pnl_of(o)[0] for o in shadow_sized),
                                   "sized_pnl_usd": _sum(_scaled(o) for o in shadow_sized)},
                        "live": {"settled": len(live_sized), "pnl_usd": _sum(pnl_of(o)[0] for o in live_sized)}}
-        switches = _switches(every, orders, exit_sells, exits, pnl_of, base_shares)
-        # entryOrder gtc: the round's one GTC. How many rounds used it, how many
-        # bought at all, and how its shares split between the immediate (taker)
-        # fill and what the resting remainder later filled (maker).
+        # The round's first buy is a GTC: how many bought at all, and how their
+        # shares split between the immediate (taker) fill and what the resting
+        # remainder later filled (maker).
         gtc_orders = [o for o in orders if o.get("stage") == "gtc"]
         gtc_filled = [o for o in gtc_orders if (o.get("filled_shares") or 0) > EPS_SHARES]
         gtc_rested = [o for o in gtc_filled if (o.get("maker_shares") or 0) > EPS_SHARES]
@@ -3289,16 +3077,6 @@ class Ledger:
                   "kept_win_rate": _ratio(sum(1 for o in kept_done if o["outcome"] == "won"), len(kept_done)),
                   "kept_pnl_usd": _sum(pnl_of(o)[0] for o in kept_done),
                   "net_if_paused_usd": None if paused_pnl is None else -paused_pnl}
-        rest = {"live": {"orders": len(rests), "filled": len(rest_got), "fill_rate": _ratio(len(rest_got), len(rests)),
-                         "settled": len(rest_done), "won": rest_won, "win_rate": _ratio(rest_won, len(rest_done)),
-                         "pnl_usd": _sum(pnl_of(o)[0] for o in rest_done)},
-                "shadow": {"misses": len(shadowed), "would_fill": len(would),
-                           "would_fill_rate": _ratio(len(would), len(shadowed)),
-                           "settled": len(would_done),
-                           "won": sum(1 for o in would_done if o["would_have_won"]),
-                           "win_rate": _ratio(sum(1 for o in would_done if o["would_have_won"]), len(would_done)),
-                           "pnl_if_filled_usd": _sum(_rest_pnl(o) for o in would_done)}}
-
         late = sorted(o["late_by_ms"] for o in missed if o.get("late_by_ms") is not None)
         histogram = {label: 0 for label, _, _ in LATE_BUCKETS}
         for value in late:
@@ -3358,18 +3136,16 @@ class Ledger:
                     value = pnl_of(order)[0]
                     if value is not None:
                         row["pnl_usd"] = round((row["pnl_usd"] or 0) + value, 6)
-        # Retry on a reverse signal. Live: the retries sent and what they made.
-        # Shadow (switch off): each in-range reverse signal ("off"), bought at
-        # its ask + the premium, held to the close (fill assumed, no fee): an
-        # upper bound. Out of range: the same, per skip, to check the window.
-        judged = [dict(item) for item in base.get("retries", [])]
-        retry_skips = {}
-        for item in judged:
-            if item.get("skip"):
-                retry_skips[item["skip"]] = retry_skips.get(item["skip"], 0) + 1
+        # Retry after a miss. Live: the retries sent and what they made, by
+        # their place (1st retry, 2nd, ...). Shadow (retries off or used up):
+        # the signal a further try would have taken, bought at its ask + the
+        # premium and held to the close (fill assumed, no fee): an upper bound.
+        # An older engine's reverse-only retry wrote shadows without `nth`;
+        # they judged another rule and are left out.
+        judged = [dict(item) for item in base.get("retries", []) if item.get("nth") is not None]
+
         def _paper(item):
-            ask, premium = item.get("ask"), item.get("limit_premium")
-            shares = item.get("retry_shares") or item.get("config_shares")
+            ask, premium, shares = item.get("ask"), item.get("limit_premium"), item.get("config_shares")
             if ask is None or item["won"] is None or premium is None or not shares:
                 return None
             price = ask + premium
@@ -3380,21 +3156,27 @@ class Ledger:
             return {"rounds": len(done), "won": sum(1 for i in done if i["won"]),
                     "win_rate": _ratio(sum(1 for i in done if i["won"]), len(done)),
                     "pnl_if_filled_usd": _sum(_paper(i) for i in done)}
-        retry_got = [o for o in retried if (o.get("filled_shares") or 0) > EPS_SHARES]
-        retry_won = sum(1 for o in retry_settled if o["outcome"] == "won")
-        retry_reverse = {"judged": len(judged), "skips": retry_skips,
-                         "live": {"sent": len(retried), "filled": len(retry_got),
-                                  "fill_rate": _ratio(len(retry_got), len(retried)),
-                                  "settled": len(retry_settled), "won": retry_won,
-                                  "win_rate": _ratio(retry_won, len(retry_settled)),
-                                  "pnl_usd": _sum(pnl_of(o)[0] for o in retry_settled)},
-                         "shadow": _paper_group([i for i in judged if i.get("skip") == "off"]),
-                         "out_of_range": {skip: _paper_group([i for i in judged if i.get("skip") == skip])
-                                          for skip in ("too_far", "past_line", "gate")}}
+
+        def _live_group(rows):
+            got = [o for o in rows if (o.get("filled_shares") or 0) > EPS_SHARES]
+            done = [o for o in got if o["outcome"] in ("won", "lost")]
+            wins = sum(1 for o in done if o["outcome"] == "won")
+            return {"sent": len(rows), "filled": len(got), "fill_rate": _ratio(len(got), len(rows)),
+                    "settled": len(done), "won": wins, "win_rate": _ratio(wins, len(done)),
+                    "shares": _sum(o.get("filled_shares") for o in done),
+                    "pnl_usd": _sum(pnl_of(o)[0] for o in done)}
+        by_n = {}
+        for o in retried:
+            n = int(o.get("retry_n") or 1)
+            by_n.setdefault(n, []).append(o)
+        retry = {"live": {**_live_group(retried), "by_n": {str(n): _live_group(rows) for n, rows in sorted(by_n.items())}},
+                 "shadow": {**_paper_group(judged),
+                            "off": _paper_group([i for i in judged if i.get("skip") == "off"]),
+                            "limit": _paper_group([i for i in judged if i.get("skip") == "limit"])}}
         return {"run_id": run_id, "range": range, "from": start, "to": now, "run_count": len(run_ids),
                 "funnel": funnel, "misses": misses, "late_by_ms": late_by, "latency": latency,
-                "by_source": {"rows": rows, "lines": lines}, "skips": skips, "by_hour": hours, "rest": rest, "gtc": gtc, "regime": regime,
-                "exit_first": exit_first, "edge_sizing": edge_sizing, "switches": switches, "retry_reverse": retry_reverse}
+                "by_source": {"rows": rows, "lines": lines}, "skips": skips, "by_hour": hours, "gtc": gtc, "regime": regime,
+                "edge_sizing": edge_sizing, "retry": retry}
 
     def lead_orders_page(self, run_id, *, range="run", limit=200, before=None, official=None, now=None):
         """GET /api/orders/lead: lead orders newest first, with the round's

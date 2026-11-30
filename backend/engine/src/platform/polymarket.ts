@@ -224,7 +224,7 @@ export function hasProvisionalFills(fills: readonly { status?: string; ts?: numb
 
 /** Recovery found a signed order the venue does not know (404). Repeat exactly
  * the persisted signature, at most twice, while its round is still open. Never
- * a FAK, a post-only order or binance-lead's GTC (entryOrder gtc): each answers
+ * a FAK, a post-only order or binance-lead's GTC buy: each answers
  * a signal that is gone by the time recovery runs, so it stays UNKNOWN until
  * the account read or the user feed gives its terminal state. */
 export function replaysPreparedOrder(

@@ -860,8 +860,8 @@ export class ClobWrapper {
     timeInForce: "GTC" | "FOK" | "FAK", postOnly: boolean, negRisk: boolean) {
     // The signed order is the same for FAK and GTC (createOrder, limit-order
     // amounts); the type and postOnly go in the POST envelope (orderToJsonV2).
-    // A plain GTC (binance-lead entryOrder gtc) posts the FAK's presign; a
-    // post-only order never does (it is the rest after that FAK missed).
+    // A plain GTC (every binance-lead buy) posts the presign signed for the
+    // FAK slot; a post-only order never does.
     const slot = presignKey(tokenId, direction, price, size, timeInForce === "GTC" && !postOnly ? "FAK" : timeInForce, postOnly);
     const hit = this.presigned.get(slot);
     if (!hit) return undefined;

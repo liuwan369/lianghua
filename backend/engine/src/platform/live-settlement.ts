@@ -545,7 +545,7 @@ async function createBackend(): Promise<LiveSettlementBackend> {
     catch (error) { if (error instanceof TransactionReceiptNotFoundError) return undefined; throw error; }
     let credited = 0n;
     // A sale moves the tokens out and pays pUSD in too; the exchange's
-    // OrderFilled marks it (exitOnReverse sells before the close).
+    // OrderFilled marks it (an older engine's exit sold before the close).
     const trade = receiptIsTrade(receipt.logs);
     for (const log of receipt.logs) {
       if (log.address.toLowerCase() !== PUSD.toLowerCase()) continue;

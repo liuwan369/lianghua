@@ -11,8 +11,8 @@ import type { AssetId, CoreState, HardLimits, LeadVenue, MarketBookSnapshot, Mar
 import { PlatformJournal } from "../platform/journal.js";
 import { connectPolymarketPlatform, discoverMarket } from "../platform/polymarket.js";
 import { PlatformStore } from "../platform/store.js";
-import { createStrategy, heldBuy, normalizeBinanceLeadConfig, presignPrices, regimePause, type BinanceLeadConfig, type BinanceLeadState,
-  type BinanceLeadStrategy, type LeadExitOrder, type LeadRound, type LeadStage } from "../strategies/binance-lead.js";
+import { createStrategy, normalizeBinanceLeadConfig, presignPrices, regimePause, retryNumber, type BinanceLeadConfig, type BinanceLeadState,
+  type BinanceLeadStrategy, type LeadRound, type LeadStage } from "../strategies/binance-lead.js";
 
 /** The only built-in strategy; also its key in CoreState.strategyStates. */
 export const STRATEGY_ID = "binance-lead";
@@ -137,9 +137,9 @@ export function statusRuntime(input: {
       tradeTimeMs: stage.signal.tradeTimeMs, receivedAtUnix: stage.signal.receivedAtUnix,
       relayRecvMs: stage.signal.relayRecvMs } });
   const enrich = (round: StatusRound) => {
-    // The exit record and the exit order go to the journal, not to the 2 s status line.
-    const { isRunning: _running, stages, exitFirst: _exitFirst, exit: _exit, ...rest } = round;
-    return { ...rest, stages: stages.slice(0, 1).map(stageView), ...roundOutcome(round, state) };
+    // The retry shadow goes to the journal, not to the 2 s status line.
+    const { isRunning: _running, stages, retryShadow: _shadow, ...rest } = round;
+    return { ...rest, stages: stages.map(stageView), ...roundOutcome(round, state) };
   };
   // runtime_book's side (_book_side): top of book, five levels, the venue clocks.
   // Its token comes from the market's instruments, so the side's own id stays out.
@@ -648,7 +648,7 @@ export function readStrategyConfig(path: string): StrategyConfigFile {
   for (const key of ["roundBudgetUsd", "totalBudgetUsd"]) if (input[key] == null) delete input[key];
   const dailyLossUsd = input.dailyLossUsd == null ? null : positive(input.dailyLossUsd, "dailyLossUsd");
   let config: BinanceLeadConfig;
-  try { config = normalizeBinanceLeadConfig(input as Partial<BinanceLeadConfig>); }
+  try { config = normalizeBinanceLeadConfig(input as Partial<BinanceLeadConfig>, { legacy: true }); }
   catch (error) { throw new CliInputError(`invalid strategy configuration: ${error instanceof Error ? error.message : "rejected"}`); }
   return { config, dailyLossUsd, savedRevision: String(raw.savedRevision ?? input.revision) };
 }
@@ -747,21 +747,14 @@ export function leadOrderFields(round: Readonly<LeadRound> | undefined, stage: R
   const postSentMs = msOf(order?.postSentAt);
   const ackMs = msOf(order?.venueReplyAt ?? order?.httpAckAt);
   const askGoneMs = msOf(stage?.askGoneAtUnix);
-  const rest = stage?.kind === "rest";
-  const gtc = stage?.kind === "gtc";
-  // retryReverse: the buy on a reverse signal after the round's first missed.
+  // A retry after a miss (retryMax): its place among the round's retries.
   const retry = stage?.kind === "retry";
-  // rest_mode: what the round's config did after a miss ("live" placed a rest
-  // order, "shadow" only recorded what one would have filled, "off" neither,
-  // "gtc" the round's one GTC rested what did not match at once).
-  const restMode = !config ? null : gtc ? "gtc"
-    : config.restAfterMissSec > 0 ? "live" : config.restShadow ? "shadow" : "off";
-  // A GTC's shares bought at once (taker, after the taker delay) and while
-  // it rested (maker).
+  // Every buy is a GTC: its shares bought at once (taker, after the taker
+  // delay) and while it rested (maker).
   const sharesBy = (maker: boolean) => filled.filter(fill => fill.isMaker === maker).reduce((total, fill) => total + fill.shares, 0);
   // Shadow regime pause: would this round's signal have been skipped as wild.
   const regime = signal ? regimePause(signal) : { pause: false, reason: null };
-  return { stage: rest ? "rest" : gtc ? "gtc" : retry ? "retry" : "fak", rest_mode: restMode,
+  return { stage: retry ? "retry" : "gtc", retry_n: retry && stage ? retryNumber(stage) : null, rest_mode: stage ? "gtc" : null,
     signals300: signal?.signals300 ?? null, vol300_bp: signal?.vol300Bp ?? null,
     regime_pause: signal && (Number.isFinite(signal.signals300) || Number.isFinite(signal.vol300Bp)) ? regime.pause : null,
     // Size by edge (shadow while edgeSizing is off): the fair value and edge
@@ -769,10 +762,9 @@ export function leadOrderFields(round: Readonly<LeadRound> | undefined, stage: R
     fair: stage?.fair ?? null, edge: stage?.edge ?? null, edge_shares: stage?.edgeShares ?? null,
     edge_sizing: config ? config.edgeSizing : null,
     regime_reason: regime.reason,
-    taker_shares: gtc || (retry && config?.entryOrder === "gtc") ? sharesBy(false) : null,
-    maker_shares: gtc || (retry && config?.entryOrder === "gtc") ? sharesBy(true) : null,
-    parent_client_order_id: (rest || retry) && round ? round.stages[0]?.clientOrderId ?? null : null,
-    rest_shadow_fill_ms: rest ? null : msOf(stage?.restShadowFillAt),
+    taker_shares: stage ? sharesBy(false) : null,
+    maker_shares: stage ? sharesBy(true) : null,
+    parent_client_order_id: retry && round ? round.stages[0]?.clientOrderId ?? null : null,
     client_order_id: order?.clientOrderId ?? stage?.clientOrderId ?? null, order_id: order?.orderId ?? stage?.orderId ?? null,
     market_id: order?.marketId ?? round?.marketId ?? null, round_id: order?.roundId ?? round?.roundId ?? null,
     round_start: round?.startsAt ?? null, direction: stage?.direction ?? null, token_id: order?.tokenId ?? stage?.tokenId ?? null,
@@ -792,68 +784,24 @@ export function leadOrderFields(round: Readonly<LeadRound> | undefined, stage: R
     t_signal_ms: diffMs(signalRecvMs, tradeTimeMs), t_decide_ms: diffMs(decisionMs, signalRecvMs),
     t_post_ms: diffMs(postSentMs, decisionMs), t_ack_ms: diffMs(ackMs, postSentMs), t_total_ms: diffMs(ackMs, tradeTimeMs),
     ask_gone_after_trade_ms: diffMs(askGoneMs, tradeTimeMs),
-    late_by_ms: !rest && shares !== null && orderFilled !== null && orderFilled < shares - 1e-8 ? diffMs(ackMs, askGoneMs) : null };
+    late_by_ms: shares !== null && orderFilled !== null && orderFilled < shares - 1e-8 ? diffMs(ackMs, askGoneMs) : null };
 }
 
-/** The exit sell's `lead_order` (stage "exit", side SELL): what it sold, at
- * what price, and what the sale got back (proceeds less fees). */
-export function leadExitOrderFields(round: Readonly<LeadRound>, exit: Readonly<LeadExitOrder>,
-  order: Readonly<OrderRecord> | undefined, fills: readonly TradeFill[]): Record<string, unknown> {
-  const filled = fills.filter(fill => fill.status !== "FAILED" && fill.shares > 0);
-  const filledShares = filled.reduce((total, fill) => total + fill.shares, 0);
-  const first = round.exitFirst;
-  return { stage: "exit", side: "SELL", rest_mode: null,
-    client_order_id: exit.clientOrderId, order_id: order?.orderId ?? exit.orderId ?? null,
-    market_id: round.marketId, round_id: round.roundId, round_start: round.startsAt,
-    direction: heldBuy(round)?.direction ?? null, token_id: exit.tokenId,
-    status: exit.status === "ABANDONED" ? "ABANDONED" : order?.status ?? exit.status,
-    venue_status: order?.venueStatus ?? null, error: safeErrorMessage(order?.error ?? exit.error) ?? null,
-    sec_since_open: first ? first.at - round.startsAt : null, bid_at_signal: first?.bid ?? null,
-    limit_price: exit.price, shares: exit.shares, filled_shares: order?.filledShares ?? exit.filledShares,
-    avg_fill_price: filledShares > 0 ? filled.reduce((total, fill) => total + fill.price * fill.shares, 0) / filledShares : null,
-    fee_usd: filled.length ? filled.reduce((total, fill) => total + fill.feeUsd, 0) : null,
-    proceeds_usd: filled.length ? filled.reduce((total, fill) => total + fill.price * fill.shares - fill.feeUsd, 0) : null,
-    decision_ms: msOf(exit.createdAt), post_sent_ms: msOf(order?.postSentAt), ack_ms: msOf(order?.venueReplyAt ?? order?.httpAckAt) };
-}
-/** One `lead_exit_shadow` line per round that held shares (key
- * lead_exit_shadow:<marketId>), written at the round's end: the first reverse
- * signal after the fill (exitOnReverse: the bid then, sent or why not) and the
- * exit sell (what it filled). */
-export function leadExitShadowFields(round: Readonly<LeadRound>): Record<string, unknown> | undefined {
-  const stages = round.stages.filter(stage => stage.filledShares > 1e-8);
-  if (!stages.length) return undefined;
-  const shares = stages.reduce((total, stage) => total + stage.filledShares, 0);
-  return { market_id: round.marketId, round_id: round.roundId, round_start: round.startsAt,
-    direction: heldBuy(round)!.direction, token_id: heldBuy(round)!.tokenId, held_shares: shares,
-    first_triggered: round.exitFirst !== undefined, first_ms: msOf(round.exitFirst?.at),
-    first_sec_since_open: round.exitFirst ? round.exitFirst.at - round.startsAt : null,
-    first_bid: round.exitFirst?.bid ?? null, first_shares: round.exitFirst?.shares ?? null,
-    first_sent: round.exitFirst?.sent ?? null, first_skip: round.exitFirst?.skip ?? null,
-    first_lead_bp: round.exitFirst?.leadBp ?? null,
-    exit_status: round.exit?.status ?? null, exit_price: round.exit?.price ?? null,
-    exit_shares: round.exit?.shares ?? null, exit_filled: round.exit?.filledShares ?? null,
-    exit_client_order_id: round.exit?.clientOrderId ?? null, exit_order_id: round.exit?.orderId ?? null };
-}
-/** One `lead_retry_shadow` line per round with a judged reverse signal after
- * a 0-share miss (retryReverse; key lead_retry_shadow:<marketId>), written at
- * the round's end: where the reverse signal stood, the side's ask then, sent
- * or why not, and what the retry got. token_id is the side the retry buys, so
- * the console joins it with the round's winner. */
+/** One `lead_retry_shadow` line per round whose retries were off or used up
+ * when a signal a further try would have taken came (retryMax; key
+ * lead_retry_shadow:<marketId>), written at the round's end: that signal, the
+ * side's ask then and the place it would have had. token_id is the side it
+ * would have bought, so the console joins it with the round's winner. */
 export function leadRetryShadowFields(round: Readonly<LeadRound>): Record<string, unknown> | undefined {
   const record = round.retryShadow;
   if (!record) return undefined;
-  const retry = round.stages.find(stage => stage.kind === "retry");
   return { market_id: round.marketId, round_id: round.roundId, round_start: round.startsAt,
     first_direction: round.stages[0]?.direction ?? null, direction: record.direction,
     token_id: record.direction === "UP" ? round.upTokenId : round.downTokenId,
-    at_ms: msOf(record.at), sec_since_open: record.at - round.startsAt, pre_bp: record.preBp, ask: record.ask,
-    sent: record.sent, skip: record.skip ?? null, reason: record.reason ?? null,
-    retry_bp: round.config.retryReverseBp, retry_on: round.config.retryReverse,
+    at_ms: msOf(record.at), sec_since_open: record.at - round.startsAt, ask: record.ask, nth: record.nth,
+    sent: false, skip: record.skip, retry_max: round.config.retryMax,
     // What a shadow retry is scored at: the ask + this premium, this many shares.
-    limit_premium: round.config.limitPremium, config_shares: round.config.shares,
-    retry_status: retry ? (retry.status === "ABANDONED" ? "ABANDONED" : retry.status) : null,
-    retry_price: retry?.price ?? null, retry_shares: retry?.shares ?? null, retry_filled: retry?.filledShares ?? null,
-    retry_client_order_id: retry?.clientOrderId ?? null, retry_order_id: retry?.orderId ?? null };
+    limit_premium: round.config.limitPremium, config_shares: round.config.shares };
 }
 /** Writes each round's lead_retry_shadow once, when the round has ended; only
  * rounds still open when this run started (as the exit shadow log). */
@@ -871,25 +819,6 @@ export function createLeadRetryShadowLog(rounds: () => readonly Readonly<LeadRou
     },
   };
 }
-export function createLeadExitShadowLog(rounds: () => readonly Readonly<LeadRound>[],
-  write: (fields: Record<string, unknown>, eventId: string) => void, startedAt: number) {
-  const written = new Set<string>();
-  return {
-    observe(now: number): void {
-      for (const round of rounds()) {
-        // Kept rounds include earlier runs' history; this run watched only
-        // rounds still open when it started (live 2026-11-14: a restart wrote
-        // the past hour's held rounds as never triggered).
-        if (written.has(round.marketId) || round.endsAt <= startedAt) continue;
-        if (now < round.endsAt) continue;
-        const fields = leadExitShadowFields(round);
-        if (now >= round.endsAt || fields) written.add(round.marketId);
-        if (fields) write(fields, `lead_exit_shadow:${round.marketId}`);
-      }
-    },
-  };
-}
-
 const LEAD_ORDER_TERMINAL = new Set(["FILLED", "CANCELLED", "REJECTED"]);
 /** Writes `lead_order` once per binance-lead order (key lead_order:<clientOrderId>):
  * when its order reaches FILLED/CANCELLED/REJECTED (after its submit returned)
@@ -899,8 +828,7 @@ const LEAD_ORDER_TERMINAL = new Set(["FILLED", "CANCELLED", "REJECTED"]);
  * observe() runs after the strategy handled the event, so the stage is current. */
 export function createLeadOrderLog(lookup: (clientOrderId: string) =>
   Readonly<{ round: Readonly<LeadRound>; stage: Readonly<LeadStage> }> | undefined,
-write: (fields: Record<string, unknown>, eventId: string) => void,
-exitLookup: (clientOrderId: string) => Readonly<{ round: Readonly<LeadRound>; exit: Readonly<LeadExitOrder> }> | undefined = () => undefined) {
+write: (fields: Record<string, unknown>, eventId: string) => void) {
   const pending = new Map<string, OrderRecord>();
   const fillsByOrder = new Map<string, Map<string, TradeFill>>();
   const written = new Set<string>();
@@ -910,8 +838,6 @@ exitLookup: (clientOrderId: string) => Readonly<{ round: Readonly<LeadRound>; ex
     written.add(clientOrderId);
     const fills = order?.orderId ? [...fillsByOrder.get(order.orderId)?.values() ?? []] : [];
     if (order?.orderId) fillsByOrder.delete(order.orderId);
-    const exit = exitLookup(clientOrderId);
-    if (exit) { write(leadExitOrderFields(exit.round, exit.exit, order, fills), `lead_order:${clientOrderId}`); return; }
     const indexed = lookup(clientOrderId);
     write(leadOrderFields(indexed?.round, indexed?.stage, order, fills), `lead_order:${clientOrderId}`);
   };
@@ -923,9 +849,8 @@ exitLookup: (clientOrderId: string) => Readonly<{ round: Readonly<LeadRound>; ex
         pending.set(order.clientOrderId, order);
       } else if (event.kind === "error" && event.code === "order_not_submitted" && event.clientOrderId
         && !written.has(event.clientOrderId) && !pending.has(event.clientOrderId)) {
-        // The core refused it before an order record existed: the stage (or the exit sell) alone.
-        if (lookup(event.clientOrderId)?.stage.status === "REJECTED"
-          || exitLookup(event.clientOrderId)?.exit.status === "REJECTED") emit(event.clientOrderId);
+        // The core refused it before an order record existed: the stage alone.
+        if (lookup(event.clientOrderId)?.stage.status === "REJECTED") emit(event.clientOrderId);
         return;
       } else if (event.kind === "fill" && pending.size) {
         const fill = event.fill;
@@ -935,9 +860,9 @@ exitLookup: (clientOrderId: string) => Readonly<{ round: Readonly<LeadRound>; ex
         fillsByOrder.set(fill.orderId, fills);
       }
       for (const [clientOrderId, order] of pending) {
-        const indexed = lookup(clientOrderId) ?? exitLookup(clientOrderId);
-        const abandoned = indexed && ("stage" in indexed ? indexed.stage.status : indexed.exit.status) === "ABANDONED";
-        // A FAK's fill can beat its HTTP reply: wait for the reply's update so ack_ms is known.
+        const indexed = lookup(clientOrderId);
+        const abandoned = indexed?.stage.status === "ABANDONED";
+        // A fill can beat the HTTP reply: wait for the reply's update so ack_ms is known.
         const submitDone = order.status === "REJECTED" || order.httpAckAt !== undefined || order.totalLatencyMs !== undefined;
         if ((LEAD_ORDER_TERMINAL.has(order.status) && submitDone) || abandoned
           || (event.kind === "error" && event.code === "order_abandoned" && event.clientOrderId === clientOrderId)
@@ -1252,10 +1177,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         setImmediate(() => journal?.write("lead_signal", fields, `lead:${JSON.stringify([event.assetId, event.venue, event.tradeId])}`));
       };
       const orderLog = leadOrders = createLeadOrderLog(clientOrderId => lead.stageFor(clientOrderId),
-        (fields, eventId) => journal?.write("lead_order", { ...fields, engine_ts: Date.now() / 1000 }, eventId),
-        clientOrderId => lead.exitFor(clientOrderId));
-      const exitLog = createLeadExitShadowLog(() => lead.roundList(),
-        (fields, eventId) => journal?.write("lead_exit_shadow", { ...fields, engine_ts: Date.now() / 1000 }, eventId), Date.now() / 1000);
+        (fields, eventId) => journal?.write("lead_order", { ...fields, engine_ts: Date.now() / 1000 }, eventId));
       const retryLog = createLeadRetryShadowLog(() => lead.roundList(),
         (fields, eventId) => journal?.write("lead_retry_shadow", { ...fields, engine_ts: Date.now() / 1000 }, eventId), Date.now() / 1000);
       const onEvent = lead.onEvent.bind(lead);
@@ -1264,7 +1186,6 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         // Read once the strategy has applied the event to its stage.
         try { orderLog.observe(event, context.now); } catch { /* Observability is outside execution. */ }
         if (event.kind === "lead" || event.kind === "timer") {
-          try { exitLog.observe(context.now); } catch { /* Observability is outside execution. */ }
           try { retryLog.observe(context.now); } catch { /* Observability is outside execution. */ }
         }
         return actions;

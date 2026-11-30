@@ -27,37 +27,46 @@ def default_config() -> dict:
     # the control plane's run settings, which reach the engine as flags.
     return {"assetId": ASSET_ID, "shares": 5, "thresholdBp": 2, "windowMs": 250, "limitPremium": 0.03,
             "fromSec": 15, "toSec": 265, "maxAsk": 0.8, "leadVenues": list(LEAD_VENUES), "tokyoRelay": True,
-            "directVenues": list(LEAD_VENUES), "openBandBp": 0, "openLine": "tick", "restAfterMissSec": 0, "restShadow": True, "entryOrder": "fak", "regimePause": False,
-            "edgeSizing": False, "exitOnReverse": False, "minEdge": None, "retryReverse": False, "retryReverseBp": 3,
+            "directVenues": list(LEAD_VENUES), "openBandBp": 0, "openLine": "tick", "restAfterMissSec": 5, "regimePause": False,
+            "edgeSizing": False, "minEdge": None, "retryMax": 0, "retrySameDirNoBand": False,
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
             "ratchetStepUsd": None, "ratchetLiftUsd": None,
             "durationMinutes": 0, "maxRounds": 0, "mode": "live"}
 
 
-# binance-lead.ts ENTRY_ORDERS.
-ENTRY_ORDERS = ("fak", "gtc")
+# binance-lead.ts RETRY_MAX.
+RETRY_MAX = 3
 
 
 # A published file may predate these fields; it gets their defaults, as the
 # engine's normalizeBinanceLeadConfig does. Any other missing field is damage.
-ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "restShadow", "entryOrder", "regimePause",
-                "edgeSizing", "exitOnReverse", "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
-                "retryReverse", "retryReverseBp")
+ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
+                "edgeSizing", "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
+                "retryMax", "retrySameDirNoBand")
 # Settings the engine dropped (73fd2fd, d2bfb59). The engine ignores them in a
 # saved file, so a stored config carrying them loads without them; a submitted
 # draft with them is still rejected.
 RETIRED_FIELDS = ("makerHoldSec", "leadSource", "midEdge", "midShares", "highEdge", "highShares",
                   "reverseMaxAsk", "reverseToSec",
                   # The 80/40 trailing stop, live 2026-11-25 for ~1 h, replaced by the ratchet.
-                  "profitTrailFromUsd", "profitTrailGivebackUsd")
+                  "profitTrailFromUsd", "profitTrailGivebackUsd",
+                  # 2026-11-30 (binance-lead.ts RETIRED_CONFIG_KEYS): the FAK entry and
+                  # its rest shadow, the exit on a reverse signal, the reverse-only retry.
+                  "entryOrder", "restShadow", "exitOnReverse", "retryReverse", "retryReverseBp")
 
 
 def _stored(config):
-    """A persisted config as the engine reads it: retired settings dropped."""
+    """A persisted config as the engine reads it (normalizeBinanceLeadConfig
+    legacy): retired settings dropped, and an older FAK config's
+    restAfterMissSec 0 (no rest) read as the default hold, since every buy is a
+    GTC now. A submitted draft is not passed through this, so 0 is refused."""
     if not isinstance(config, dict):
         return config
-    return {key: value for key, value in config.items() if key not in RETIRED_FIELDS}
+    result = {key: value for key, value in config.items() if key not in RETIRED_FIELDS}
+    if result.get("restAfterMissSec") == 0 and type(result["restAfterMissSec"]) in (int, float):
+        result["restAfterMissSec"] = default_config()["restAfterMissSec"]
+    return result
 
 
 def validate_config(config: dict) -> dict:
@@ -116,24 +125,19 @@ def validate_config(config: dict) -> dict:
     within("openBandBp", "开盘价范围bp", 0, 1000, low_open=False)
     if result["openLine"] not in OPEN_LINES:
         raise ConfigValidationError("开盘线只能是开盘价或开盘前 60 秒均价")
-    within("restAfterMissSec", "没买到后挂单秒数", 0, 30, low_open=False)
-    if not isinstance(result["restShadow"], bool):
-        raise ConfigValidationError("挂单模拟记录必须是开或关")
-    if result["entryOrder"] not in ENTRY_ORDERS:
-        raise ConfigValidationError("第一单方式只能是吃单+补单（fak）或限价单（gtc）")
+    # Every buy is a GTC whose remainder is cancelled after this; 0 would rest it to the close.
+    within("restAfterMissSec", "挂单秒数", 0, 30)
     if not isinstance(result["regimePause"], bool):
         raise ConfigValidationError("行情太乱就暂停必须是开或关")
     if not isinstance(result["edgeSizing"], bool):
         raise ConfigValidationError("按优势定股数必须是开或关")
-    if not isinstance(result["exitOnReverse"], bool):
-        raise ConfigValidationError("反向信号就卖出必须是开或关")
     if result["minEdge"] is not None:
         within("minEdge", "优势下限", -1, 1, low_open=False)
-    if not isinstance(result["retryReverse"], bool):
-        raise ConfigValidationError("没买到后反向再试必须是开或关")
-    within("retryReverseBp", "反向再试离开盘线 bp", 0, 10)
-    if result["entryOrder"] == "gtc" and not result["restAfterMissSec"] > 0:
-        raise ConfigValidationError("第一单用限价单时，挂单秒数必须大于 0（到时撤掉剩余）")
+    retries = result["retryMax"]
+    if type(retries) is not int or not 0 <= retries <= RETRY_MAX:
+        raise ConfigValidationError(f"没买到后再试次数必须是 0 到 {RETRY_MAX} 的整数（0 = 不再试）")
+    if not isinstance(result["retrySameDirNoBand"], bool):
+        raise ConfigValidationError("再试时同方向不看开盘线必须是开或关")
     for key, label in (("maxQuoteAgeSeconds", "盘口最大年龄"), ("maxQuoteSkewSeconds", "盘口两边时间差")):
         if number(key, label) <= 0:
             raise ConfigValidationError(f"{label}必须是正数")

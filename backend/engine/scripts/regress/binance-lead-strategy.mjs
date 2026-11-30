@@ -54,7 +54,7 @@ const orderRecord = (o, status, filledShares, orderId = "0xorder", at = START + 
   assert.equal(order.tokenId, UP, "UP signal buys the UP token");
   assert.equal(order.price, 0.6, "limit = ask 0.57 + 0.03");
   assert.equal(order.shares, 5);
-  assert.equal(order.timeInForce, "FAK");
+  assert.equal(order.timeInForce, "GTC", "every buy is a GTC (the FAK entry is retired)");
   assert.equal(order.postOnly, false);
   assert.equal(order.direction, "BUY");
   assert.equal(order.clientOrderId, `binance-lead:0xm:1`);
@@ -64,12 +64,12 @@ const orderRecord = (o, status, filledShares, orderId = "0xorder", at = START + 
   assert.equal(stage.signal.direction, "UP");
   assert.equal(stage.signal.receivedAtUnix, START + 21);
   assert.equal(stage.feeReserveUsd, 0.02);
-  // Filled or not, the round is done.
+  // Filled or not, the round is done (retries are off by default).
   on(s, { kind: "order", order: orderRecord(order, "CANCELLED", 0) });
   assert.equal(round(s).stages[0].status, "CANCELLED");
-  assert.equal(round(s).reason, "本场已尝试，未成交");
+  assert.equal(round(s).reason, "买涨，未成交，已撤");
   on(s, book(START + 30, 0.57, 0.45));
-  assert.deepEqual(submits(on(s, lead(START + 31, "DOWN"))), [], "no second attempt after an unfilled FAK");
+  assert.deepEqual(submits(on(s, lead(START + 31, "DOWN"))), [], "no second attempt after an unfilled buy");
   assert.equal(round(s).stages.length, 1);
 }
 // --- DOWN buys the DOWN token at the DOWN ask ---
@@ -337,9 +337,13 @@ const orderRecord = (o, status, filledShares, orderId = "0xorder", at = START + 
     assert.equal(key in restored.config, false, `${key} dropped from the config`);
     assert.equal(key in restored.rounds[0].config, false, `${key} dropped from the round config`);
   }
-  // A maker stage (timed cancel) or a reverse-leg stage number is not restorable.
+  // Every buy is a GTC with a timed cancel; a non-finite one is not restorable,
+  // nor is a reverse-leg stage number.
+  const timed = JSON.parse(JSON.stringify(state));
+  timed.rounds[0].stages[0].cancelAt = START + 30;
+  assert.doesNotThrow(() => createStrategy({}, timed), "a buy's timed cancel restores");
   const maker = JSON.parse(JSON.stringify(state));
-  maker.rounds[0].stages[0].cancelAt = START + 30;
+  maker.rounds[0].stages[0].cancelAt = "soon";
   assert.throws(() => createStrategy({}, maker), /stage/);
   const leg = JSON.parse(JSON.stringify(state));
   leg.rounds[0].stages[0].stage = 2;
@@ -509,7 +513,7 @@ const orderRecord = (o, status, filledShares, orderId = "0xorder", at = START + 
   platform.ingest(signal);
   await platform.idle();
   assert.equal(calls.length, 1, "the lead event reached the strategy and its order the gateway");
-  assert.equal(calls[0].request.timeInForce, "FAK");
+  assert.equal(calls[0].request.timeInForce, "GTC");
   assert.equal(calls[0].request.price, 0.6);
   assert.equal(calls[0].request.strategyId, "binance-lead");
   assert.equal(calls[0].timing?.triggerReceivedAtMonoMs, signal.receivedAtMonoMs, "trigger = the trade's receive time");

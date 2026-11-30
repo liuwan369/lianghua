@@ -8,8 +8,10 @@
 - a published config from before maxAsk / openBandBp / openLine / leadVenues /
   tokyoRelay loads with the engine's defaults for them;
 - a published config that still carries the retired settings (makerHoldSec,
-  leadSource, the edge tiers, the reverse leg) loads without them, as the
-  engine reads it; a draft submitting them is rejected;
+  leadSource, the edge tiers, the reverse leg, and since 2026-11-30 the FAK
+  entry, its rest shadow, the exit on a reverse signal and the reverse-only
+  retry) loads without them, as the engine reads it; a draft submitting them
+  is rejected;
 - only btc is accepted;
 - a reversal config is never loaded: not at the new path (ConfigStoreError,
   never replaced by defaults), not as a draft (ConfigValidationError).
@@ -27,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from dashboard.config import ConfigStoreError, ConfigValidationError  # noqa: E402
 from dashboard.strategy_config import (RETIRED_FIELDS, STRATEGY_ID, StrategyConfigStore,  # noqa: E402
-                                       default_config, validate_config)
+                                       _stored, default_config, validate_config)
 
 RUN_SETTINGS = {"mode", "durationMinutes", "maxRounds", "assetId"}
 DIST = ROOT / "backend" / "engine" / "dist"
@@ -92,8 +94,9 @@ CASES += [("openBandBp", v) for v in (0, 5, 1000, -1, 1001, "5", None)]
 CASES += [("openLine", v) for v in ("tick", "mean60", "close", None)]
 CASES += [(("fromSec", "toSec"), v) for v in ((0, 300), (-1, 265), (265, 265), (270, 265), (15, 301), (0, 0.5), (299, 300))]
 CASES += [("maxQuoteAgeSeconds", v) for v in (0, 0.1, 2, -1)]
-CASES += [("retryReverse", v) for v in (True, False, 1, "on", None)]
-CASES += [("retryReverseBp", v) for v in (0, 0.5, 3, 10, 10.5, -1, "3", None)]
+CASES += [("retryMax", v) for v in (0, 1, 3, 4, -1, 1.5, "1", True, None)]
+CASES += [("retrySameDirNoBand", v) for v in (True, False, 1, "on", None)]
+CASES += [("restAfterMissSec", v) for v in (0, 0.5, 5, 30, 31, -1, None)]
 CASES += [("maxQuoteSkewSeconds", v) for v in (0, 1.5, -1)]
 CASES += [(key, v) for key in ("roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd") for v in (None, 0, -5, 5)]
 CASES += [(("ratchetStepUsd", "ratchetLiftUsd"), v) for v in ((None, None), (20, 10), (20, 20), (20, 30), (20, None), (None, 10), (10, 0))]
@@ -105,7 +108,8 @@ for key, value in CASES:
     else:
         config[key] = value
     configs.append(config)
-    python_ok.append(not rejected(config))
+    # A published file, read as both sides read one (legacy values mapped).
+    python_ok.append(not rejected(_stored(config)))
 with tempfile.TemporaryDirectory() as tmp:
     paths = []
     for index, config in enumerate(configs):
@@ -133,25 +137,23 @@ assert validate_config({**defaults, "maxRounds": 3.0})["maxRounds"] == 3
 # --- the exact field set: no retired field, nothing missing ---
 for extra in ("triggerPrice", "stageShares", "firstTriggerFromSec", "confirmationPrice", *RETIRED_FIELDS):
     assert rejected({**defaults, extra: 0}), f"{extra} is not a binance-lead field"
-ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "restShadow", "entryOrder", "regimePause",
-         "edgeSizing", "exitOnReverse", "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
-         "retryReverse", "retryReverseBp")
+ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
+         "edgeSizing", "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
+         "retryMax", "retrySameDirNoBand")
 for missing in defaults:
     if missing in ADDED:
         continue                     # added after a revision was published: backfilled, below
     assert rejected({k: v for k, v in defaults.items() if k != missing}), f"a config without {missing} must be rejected"
 old = validate_config({k: v for k, v in defaults.items() if k not in ADDED})
-assert old["entryOrder"] == "fak", "an older config keeps the FAK + rest flow"
-# entryOrder: fak | gtc; gtc needs restAfterMissSec > 0 (its remainder is cancelled then).
-assert validate_config({**defaults, "entryOrder": "gtc", "restAfterMissSec": 5})["entryOrder"] == "gtc"
-assert rejected({**defaults, "entryOrder": "gtc", "restAfterMissSec": 0}), "gtc with 0 s rests to the close"
-assert rejected({**defaults, "entryOrder": "ioc"})
+# Every buy is a GTC: its remainder is cancelled restAfterMissSec after it rests.
+assert old["restAfterMissSec"] == 5, "an older config without the hold gets the engine's 5 s"
+assert rejected({**defaults, "restAfterMissSec": 0}), "0 s would rest a GTC to the close"
 assert old["regimePause"] is False, "an older config keeps trading in a wild market"
 assert validate_config({**defaults, "regimePause": True})["regimePause"] is True
 assert rejected({**defaults, "regimePause": "on"})
-# Size by edge and exit on the first reverse signal: off in an older config (only recorded).
-assert old["edgeSizing"] is False and old["exitOnReverse"] is False, "an older config keeps its sizing and holds to the close"
-for field in ("edgeSizing", "exitOnReverse"):
+# Size by edge: off in an older config (only recorded).
+assert old["edgeSizing"] is False, "an older config keeps its sizing"
+for field in ("edgeSizing", "retrySameDirNoBand"):
     assert validate_config({**defaults, field: True})[field] is True, field
     assert rejected({**defaults, field: "on"}), field
     assert rejected({**defaults, field: 1}), field
@@ -160,8 +162,11 @@ assert old["minEdge"] is None, "an older config buys whatever the edge"
 assert validate_config({**defaults, "minEdge": -0.02})["minEdge"] == -0.02
 for bad in ("-0.02", 2, -1.5, True, float("nan")):
     assert rejected({**defaults, "minEdge": bad}), f"minEdge={bad!r}"
-# Retry on a reverse signal (2026-11-27): off in an older config, 3 bp.
-assert old["retryReverse"] is False and old["retryReverseBp"] == 3, "an older config never retries"
+# Retry after a miss (2026-11-30): off in an older config; an integer 0..3.
+assert old["retryMax"] == 0 and old["retrySameDirNoBand"] is False, "an older config never retries"
+assert validate_config({**defaults, "retryMax": 2})["retryMax"] == 2
+for bad in (4, -1, 1.5, "1", True):
+    assert rejected({**defaults, "retryMax": bad}), f"retryMax={bad!r}"
 # Profit ratchet (2026-11-25): both or neither, each positive, lift below step.
 assert old["ratchetStepUsd"] is None and old["ratchetLiftUsd"] is None
 ok = validate_config({**defaults, "ratchetStepUsd": 20, "ratchetLiftUsd": 10})
@@ -211,7 +216,9 @@ with tempfile.TemporaryDirectory() as tmp:
     retired = {**chosen, "makerHoldSec": 0, "leadSource": "bybit-perp", "midEdge": 0.08, "midShares": 0,
                "highEdge": 0.13, "highShares": 0, "reverseMaxAsk": 0, "reverseToSec": 285,
                # A file published during the hour the 80/40 trailing stop was live.
-               "profitTrailFromUsd": 80, "profitTrailGivebackUsd": 40}
+               "profitTrailFromUsd": 80, "profitTrailGivebackUsd": 40,
+               # Every live account's file until 2026-11-30.
+               "entryOrder": "gtc", "restShadow": True, "exitOnReverse": False, "retryReverse": True, "retryReverseBp": 3}
     retired.pop("leadVenues")
     retired.pop("tokyoRelay")
     retired.pop("directVenues")
@@ -223,6 +230,14 @@ with tempfile.TemporaryDirectory() as tmp:
                   "console.log(JSON.stringify(readStrategyConfig(payload)));", str(store.path))
     assert read["config"]["leadVenues"] == loaded["config"]["leadVenues"] and read["config"]["tokyoRelay"] is True
     assert not set(RETIRED_FIELDS) & set(read["config"]), "the engine drops them too"
+    # An older FAK config with no rest stored restAfterMissSec 0: both sides read
+    # it as the default 5 s hold (every buy is a GTC now), never as damage.
+    store.path.write_text(json.dumps(document({**chosen, "restAfterMissSec": 0, "entryOrder": "fak"})), encoding="utf-8")
+    assert StrategyConfigStore(store.path).get()["config"]["restAfterMissSec"] == 5
+    read = engine("const { readStrategyConfig } = await load('cli/platform.js');\n"
+                  "console.log(JSON.stringify(readStrategyConfig(payload)));", str(store.path))
+    assert read["config"]["restAfterMissSec"] == 5
+    assert rejected({**chosen, "restAfterMissSec": 0}), "a new draft with 0 is still refused"
     # --- a reversal document at the new path is damage, never silently replaced ---
     store.path.write_text(json.dumps({"schemaVersion": 1, "strategyId": "btc-reversal", "savedRevision": 22,
                                       "savedAt": "2026-10-20T00:00:00Z", "config": REVERSAL}), encoding="utf-8")

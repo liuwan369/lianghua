@@ -66,7 +66,7 @@
 
 ### `/api/strategy/config`
 
-`strategyId="binance-lead"`、已发布配置 `config`、`savedRevision`、`savedAt`、`draft`、`activeRevision`、`nextRoundRevision`、`activationScope="future_uncreated_round"`。`config` 字段恰好是：`assetId`（只能 `btc`）、`shares`、`thresholdBp`、`windowMs`、`limitPremium`、`fromSec`、`toSec`、`maxAsk`、`leadVenues`（`bybit/binance/okx` 中不重复的至少一个）、`tokyoRelay`（布尔）、`directVenues`（开爱尔兰直连的交易所，`leadVenues` 同样的取值、可以为空 = 只走东京；旧配置补成三家）、`openBandBp`、`openLine`（`tick` 开盘价 / `mean60` 开盘前 60 秒均价）、`restAfterMissSec`（没买到后挂单秒数，0 = 关，[0, 30]）、`restShadow`（布尔，挂单关着时记录模拟）、`regimePause`（布尔，默认 false；行情太乱就暂停：开着时跳过前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 的信号，以及算不出这两个数的信号〔启动不满 5 分钟〕）、`edgeSizing`（布尔，默认 false；按优势定股数 5 / `shares` / 15）、`exitOnReverse`（布尔，默认 false；买到后第一个反向信号就卖出）、`minEdge`（null = 不限，或 [−1, 1] 的数；本场那一单的优势低于它就不下、等下一个信号；算不出优势时也不下）、`retryReverse`（布尔，默认 false；没买到后反向再试：本场第一单 0 成交撤单后，反方向信号出现前的价格离开盘线在 `retryReverseBp` 以内且还没过线，就再买一次反方向，一场最多一次）、`retryReverseBp`（(0, 10]，默认 3）、`entryOrder`（`fak` 吃单 + 没买到再挂单 / `gtc` 第一单就用同限价的普通限价单，剩余挂 `restAfterMissSec` 秒后撤；`gtc` 时 `restAfterMissSec` 必须 > 0）、`maxQuoteAgeSeconds`、`maxQuoteSkewSeconds`、`roundBudgetUsd`、`totalBudgetUsd`、`dailyLossUsd`（后三个可为 null）、`ratchetStepUsd`、`ratchetLiftUsd`（盈利保护，null 或正数，两个都设才生效，`ratchetLiftUsd` 必须小于 `ratchetStepUsd`，且要先设 `dailyLossUsd`：止损线 = `floor(max(当天最高盈亏, 0) / ratchetStepUsd) * ratchetLiftUsd − dailyLossUsd`，跌到它就停新单，停止原因 `daily profit ratchet`，换日归零），和控制面的 `mode`、`durationMinutes`、`maxRounds`。`leadVenues`、`tokyoRelay` 在引擎启动时生效。已发布文件缺 `maxAsk/openBandBp/openLine/leadVenues/tokyoRelay/restAfterMissSec/restShadow/entryOrder/regimePause/edgeSizing/exitOnReverse/minEdge/ratchetStepUsd/ratchetLiftUsd/retryReverse/retryReverseBp` 时按引擎默认值读（0.80/0/tick/三家全开/开/0/开/fak/关/关/关/null/null/null/关/3）；文件里残留的已退役字段（`makerHoldSec`、`leadSource`、分档、反转腿）读时丢弃，和引擎一样。从没发布过时返回默认值、`savedRevision: 0`，此时启动被拒。
+`strategyId="binance-lead"`、已发布配置 `config`、`savedRevision`、`savedAt`、`draft`、`activeRevision`、`nextRoundRevision`、`activationScope="future_uncreated_round"`。`config` 字段恰好是：`assetId`（只能 `btc`）、`shares`、`thresholdBp`、`windowMs`、`limitPremium`、`fromSec`、`toSec`、`maxAsk`、`leadVenues`（`bybit/binance/okx` 中不重复的至少一个）、`tokyoRelay`（布尔）、`directVenues`（开爱尔兰直连的交易所，`leadVenues` 同样的取值、可以为空 = 只走东京；旧配置补成三家）、`openBandBp`、`openLine`（`tick` 开盘价 / `mean60` 开盘前 60 秒均价）、`restAfterMissSec`（限价单没成交的部分挂多少秒后撤，(0, 30]）、`regimePause`（布尔，默认 false；行情太乱就暂停：开着时跳过前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 的信号，以及算不出这两个数的信号〔启动不满 5 分钟〕）、`edgeSizing`（布尔，默认 false；按优势定股数 5 / `shares` / 15）、`minEdge`（null = 不限，或 [−1, 1] 的数；本场那一单的优势低于它就不下、等下一个信号；算不出优势时也不下）、`retryMax`（0~3 的整数，默认 0；没买到后再试：一单 0 成交撤单并对账确认后，同一场下一个通过全部买入规则的信号（不限方向）再买一次，买到就停，最多这么多次）、`retrySameDirNoBand`（布尔，默认 false；只对再试的单，和第一单同方向时不看开盘线范围）、`maxQuoteAgeSeconds`、`maxQuoteSkewSeconds`、`roundBudgetUsd`、`totalBudgetUsd`、`dailyLossUsd`（后三个可为 null）、`ratchetStepUsd`、`ratchetLiftUsd`（盈利保护，null 或正数，两个都设才生效，`ratchetLiftUsd` 必须小于 `ratchetStepUsd`，且要先设 `dailyLossUsd`：止损线 = `floor(max(当天最高盈亏, 0) / ratchetStepUsd) * ratchetLiftUsd − dailyLossUsd`，跌到它就停新单，停止原因 `daily profit ratchet`，换日归零），和控制面的 `mode`、`durationMinutes`、`maxRounds`。`leadVenues`、`tokyoRelay` 在引擎启动时生效。已发布文件缺 `maxAsk/openBandBp/openLine/leadVenues/tokyoRelay/restAfterMissSec/regimePause/edgeSizing/minEdge/ratchetStepUsd/ratchetLiftUsd/retryMax/retrySameDirNoBand` 时按引擎默认值读（0.80/0/tick/三家全开/开/5/关/关/null/null/null/0/关）；文件里残留的已退役字段（`makerHoldSec`、`leadSource`、分档、反转腿、追踪止盈，以及 2026-11-30 去掉的 `entryOrder`、`restShadow`、`exitOnReverse`、`retryReverse`、`retryReverseBp`）读时丢弃，和引擎一样。从没发布过时返回默认值、`savedRevision: 0`，此时启动被拒。
 
 ### `/api/diagnostics/health`
 
@@ -94,7 +94,7 @@
 {range, from, to, run_count, runId,
  funnel: {signals,              // 范围内 lead_signal 条数
           signals_in_window,    // outcome != no_round
-          orders,               // 本场 FAK 条数（挂单补单另算在 rest）
+          orders,               // 每场第一单的条数（再试、旧版本的挂单补单不算）
           filled,               // filled_shares > 0
           fill_rate,            // filled / orders
           settled, won,         // 已成交且已出结果 / 其中赢
@@ -116,15 +116,17 @@
                       tokyo_lead_mean_ms, direct_lead_mean_ms}]},
  skips: {time_window, band, ask_too_high, book, budget, paused, mid_round_start, already_attempted, other},
  by_hour: [24 × {hour, orders, filled, settled, won, pnl_usd}],   // 北京时间小时，按场次开始时间
- switches: {rounds,             // 买到、已出结果、带优势记录和持仓记录（lead_exit_shadow）的场
-            skipped,            // 带优势记录、已出结果但缺盈亏/持仓记录/原股数的场
-            live,               // 实际在跑的：none / sizing / exit / both
-            variants: {none|sizing|exit|both: {pnl_usd, vs_none_usd, t, max_drawdown_usd, days, days_better}}}}
+ gtc: {orders, filled, fill_rate, rested_fills, taker_shares, maker_shares},   // 每场第一单（都是限价单）立即成交和挂着成交
+ edge_sizing: {...}, regime: {...},
+ retry: {live: {sent, filled, fill_rate, settled, won, win_rate, shares, pnl_usd,
+                by_n: {"1"|"2"|"3": 同样的字段}},          // 按第几次再试分
+         shadow: {rounds, won, win_rate, pnl_if_filled_usd,   // 关着或次数用完时会买的信号，按卖价 + 加价、持有到结算、假设全买到
+                  off: {...}, limit: {...}}}}
 ```
 
-`switches`（`ledger.py _switches`）：同一批场次四种算法。每场 hold = 拿到结算的盈亏（按实发股数），x = 反向卖改变的钱（实盘卖单的 `exit_vs_hold_usd`；没开时按反向信号时的买一价 b、股数 n：n×b − 0.07×b×(1−b)×n − 赢则 n）；kb = 原股数 / 实发，ks = 优势选的股数 / 实发；none = hold×kb，sizing = hold×ks，exit = (hold+x)×kb，both = (hold+x)×ks。按优势定股开着时 5/15 股单的原股数取最近一张中间档单的 `edge_shares`，没有就用已保存参数的 `shares`（服务器传 `base_shares`）；超预算退回的单原股数 = 实发。`live`：最新一场的 `edge_sizing`，加上最新一次反向信号卖了或不是因 `off` 没卖 = 反向卖开着。`t` 是每场与 none 之差的 t 值；`max_drawdown_usd` 从 0 起按场次顺序；`days_better` 按北京时间每天比 none 多的天数。
+`retry`：一场里再试的单（`lead_order` 的 `stage = retry`，`retry_n` 是第几次）。它们不算漏斗的单数和买到率（漏斗只数每场第一单），盈亏算进 `funnel.pnl_usd`。`shadow` 只读带 `nth` 的 `lead_retry_shadow`（2026-11-30 起）；更早的反向再试记录照样存着，不进这份统计。2026-11-30 去掉了 `rest`、`exit_first`、`switches` 三块（对应的功能删了）；旧的 `rest` 行（挂单补单）和 `exit` 行（反向卖出）仍在 `/api/orders/lead` 里，盈亏照算。
 
-分位数用相邻秩线性插值，没有数据为 null。`skips` 数 `outcome` 为 `skipped`/`stopping` 的信号，入账时按原因归类一次存进 `lead_signals.bucket`（`dashboard/ledger.py` `SKIP_RULES`，对应 `binance-lead.ts` 的中文原因）：`time_window`「不在本场」；`band`「超出 ±」「开盘价未知」「开盘前 60 秒均价未知」；`ask_too_high`「高于上限」「高于最高限价」；`book`「没有当前盘口」「一边没有卖价」「不新鲜」「行情恢复中」；`budget`「预算」「可用余额不足」「daily loss」；`paused`「已暂停新增交易」；`mid_round_start`「中途启动」「错过本场开始」；`already_attempted`「本场已尝试」「本场已买到」「已下单（FAK）」；其余 `other`（如「交易所规则暂不可用」「停机中」）。
+分位数用相邻秩线性插值，没有数据为 null。`skips` 数 `outcome` 为 `skipped`/`stopping` 的信号，入账时按原因归类一次存进 `lead_signals.bucket`（`dashboard/ledger.py` `SKIP_RULES`，对应 `binance-lead.ts` 的中文原因）：`time_window`「不在本场」；`band`「超出 ±」「开盘价未知」「开盘前 60 秒均价未知」；`ask_too_high`「高于上限」「高于最高限价」；`book`「没有当前盘口」「一边没有卖价」「不新鲜」「行情恢复中」；`budget`「预算」「可用余额不足」「daily loss」；`paused`「已暂停新增交易」；`mid_round_start`「中途启动」「错过本场开始」；`already_attempted`「本场已尝试」「本场已买到」「已下单（FAK）」和 2026-11-30 起的「买涨，」「买跌，」「次再试（」；其余 `other`（如「交易所规则暂不可用」「停机中」）。
 
 ### `/api/orders/lead`
 

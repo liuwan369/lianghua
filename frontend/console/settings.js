@@ -21,8 +21,8 @@
     ["shares", "每场股数", "第一单买多少股；按优势定股数开着时是中间那档", "1", "number"],
     ["limitPremium", "限价加价", "限价 = 信号时卖价 + 这个数", "0.01", "number"],
     ["maxAsk", "卖价上限", "卖价高于这个就不买", "0.01", "number"],
-    ["restAfterMissSec", "挂单秒数", "没立即成交的部分挂多少秒后撤（挂单不收手续费）；吃单方式填 0 = 不挂", "1", "number"],
-    ["retryReverseBp", "反向再试：离开盘线多近（bp）", "反向信号出现前，价格离开盘线在这么多 bp 以内（还没过线）才再试；默认 3", "0.5", "number"],
+    ["restAfterMissSec", "挂单秒数", "限价单没立即成交的部分挂多少秒后撤（挂单不收手续费）；大于 0、不超过 30", "1", "number"],
+    ["retryMax", "没买到后再试：最多几次", "这一单一股没买到、已撤，同一场再来合格信号（不限方向，所有规则照用）就再买一次，买到就停；0 = 不再试，最多 3；回测第 2 单最好，第 3 单很少", "1", "int"],
   ];
   const RISK = [
     ["roundBudgetUsd", "单场预算 $", "一场最多花多少；15 股最多 13.2；空 = 不限", "1", "optional"],
@@ -41,12 +41,11 @@
   const SWITCHES = [
     ["regimePause", "行情太乱就暂停", "信号前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 就不下这个信号；刚启动不满 5 分钟算不出时也不下"],
     ["edgeSizing", "按优势定股数", "优势 ≥ 0.07 买 15 股，< −0.04 买 5 股，其余按每场股数"],
-    ["exitOnReverse", "反向信号就卖出", "买到后第一个反方向信号就按买一价 − 0.08 卖掉，一场只卖一次"],
-    ["retryReverse", "没买到后反向再试", "第一单一股没买到、已撤，之后来了反方向信号，且信号前价格离开盘线够近，就再买一次反方向，一场最多一次"],
+    ["retrySameDirNoBand", "再试时同方向不看开盘线", "只对再试的单：信号和第一单同方向时，超出开盘线范围也买（卖价上限等其他规则照用）；样本少，建议先关着"],
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
-    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "restShadow", "entryOrder", "regimePause", "edgeSizing", "exitOnReverse", "minEdge", "retryReverse", "retryReverseBp", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
+    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "edgeSizing", "minEdge", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"];
 
   // inputs: {<field>: string, openLine, tokyoRelay: bool, leadVenues/directVenues: string[]} -> {config, errors}
@@ -82,21 +81,17 @@
     }
     check("minEdge", (v) => v === null || (v >= -1 && v <= 1), "空或 −1 到 1 之间");
     check("maxRounds", (v) => Number.isInteger(v) && v >= 0 && v <= 10000, "0–10000 的整数");
-    check("restAfterMissSec", (v) => v >= 0 && v <= 30, "0–30 秒");
-    check("retryReverseBp", (v) => v > 0 && v <= 10, "大于 0、不超过 10 bp");
-    config.entryOrder = inputs.entryOrder === "gtc" ? "gtc" : "fak";
-    if (config.entryOrder === "gtc" && !errors.restAfterMissSec && !(config.restAfterMissSec > 0)) errors.restAfterMissSec = "限价单要填大于 0 的秒数";
+    check("restAfterMissSec", (v) => v > 0 && v <= 30, "大于 0、不超过 30 秒");
+    check("retryMax", (v) => Number.isInteger(v) && v >= 0 && v <= 3, "0–3 的整数");
     const venues = ALL_VENUES.filter((venue) => (inputs.leadVenues || []).includes(venue));
     if (!venues.length) errors.leadVenues = "至少选一家交易所";
     config.leadVenues = venues;
     config.tokyoRelay = inputs.tokyoRelay === true;
     config.directVenues = ALL_VENUES.filter((venue) => (inputs.directVenues || []).includes(venue));
     config.openLine = inputs.openLine === "mean60" ? "mean60" : "tick";
-    config.restShadow = inputs.restShadow !== false;
     config.regimePause = inputs.regimePause === true;
     config.edgeSizing = inputs.edgeSizing === true;
-    config.exitOnReverse = inputs.exitOnReverse === true;
-    config.retryReverse = inputs.retryReverse === true;
+    config.retrySameDirNoBand = inputs.retrySameDirNoBand === true;
     const ordered = Object.fromEntries(CONFIG_KEYS.map((key) => [key, config[key]]));
     return { config: ordered, errors };
   };
@@ -114,14 +109,11 @@
     inputs.tokyoRelay = config?.tokyoRelay !== false;
     inputs.directVenues = Array.isArray(config?.directVenues) ? config.directVenues : [...ALL_VENUES];
     inputs.openLine = config?.openLine === "mean60" ? "mean60" : "tick";
-    inputs.restShadow = config?.restShadow !== false;
-    inputs.entryOrder = config?.entryOrder === "gtc" ? "gtc" : "fak";
     inputs.regimePause = config?.regimePause === true;
     inputs.edgeSizing = config?.edgeSizing === true;
-    inputs.exitOnReverse = config?.exitOnReverse === true;
-    inputs.retryReverse = config?.retryReverse === true;
-    // An older config has no retryReverseBp: show the engine's default.
-    if (inputs.retryReverseBp === "") inputs.retryReverseBp = "3";
+    inputs.retrySameDirNoBand = config?.retrySameDirNoBand === true;
+    // An older config has no retryMax: retries off.
+    if (inputs.retryMax === "") inputs.retryMax = "0";
     return inputs;
   };
 
@@ -241,12 +233,9 @@
         ${SIGNAL.map(field)}`, "交易所和东京转发下次启动才生效")}
       ${group("什么时候买", html`${WHEN.map(field)}
         <label class="field"><span>开盘线</span><select data-field="openLine"><option value="tick">开盘那一笔</option><option value="mean60">开盘前 60 秒均价</option></select><small>开盘线范围从哪条线量</small></label>`)}
-      ${group("怎么买", html`
-        <label class="field"><span>第一单方式</span><select data-field="entryOrder"><option value="fak">吃单 + 没买到再挂单</option><option value="gtc">限价单（能成交的立即成交，剩下的挂着）</option></select><small>限价单要填挂单秒数</small></label>
-        ${HOW.map(field)}`)}
+      ${group("怎么买", html`${HOW.map(field)}`, "每单都是限价单：能成交的立即成交，剩下的挂着，到时撤单")}
       ${group("风控", RISK.map(field))}
-      <details><summary>高级</summary><div class="form" style="margin-top:10px">${ADVANCED.map(field)}
-        <div class="field"><span>挂单模拟记录</span><div class="checks"><label><input type="checkbox" data-field="restShadow"> 开启</label></div><small>只在吃单方式、挂单秒数 0 时有用：记录没买到后 5 秒内挂单会不会成交</small></div></div></details>
+      <details><summary>高级</summary><div class="form" style="margin-top:10px">${ADVANCED.map(field)}</div></details>
       <div class="form-foot"><button class="btn primary" type="button" data-save>保存并发布</button><button class="btn" type="button" data-reset>恢复已发布的值</button><span class="feedback" data-save-feedback role="status"></span></div>
       <p class="note">保存后从下一场生效；信号交易所和东京转发下次启动才生效。</p>
     </section>
@@ -268,12 +257,9 @@
     for (const [key] of [...FIELDS, ...ADVANCED]) inputs[key] = $(`[data-field="${key}"]`).value;
     inputs.openLine = $('[data-field="openLine"]').value;
     inputs.tokyoRelay = $('[data-field="tokyoRelay"]').checked;
-    inputs.restShadow = $('[data-field="restShadow"]').checked;
-    inputs.entryOrder = $('[data-field="entryOrder"]').value;
     inputs.regimePause = $('[data-field="regimePause"]').checked;
     inputs.edgeSizing = $('[data-field="edgeSizing"]').checked;
-    inputs.exitOnReverse = $('[data-field="exitOnReverse"]').checked;
-    inputs.retryReverse = $('[data-field="retryReverse"]').checked;
+    inputs.retrySameDirNoBand = $('[data-field="retrySameDirNoBand"]').checked;
     inputs.leadVenues = ALL_VENUES.filter((venue) => $(`[data-venue="${venue}"]`).checked);
     inputs.directVenues = ALL_VENUES.filter((venue) => $(`[data-direct="${venue}"]`).checked);
     return inputs;
@@ -283,12 +269,9 @@
     for (const [key] of [...FIELDS, ...ADVANCED]) $(`[data-field="${key}"]`).value = inputs[key];
     $('[data-field="openLine"]').value = inputs.openLine;
     $('[data-field="tokyoRelay"]').checked = inputs.tokyoRelay;
-    $('[data-field="restShadow"]').checked = inputs.restShadow;
-    $('[data-field="entryOrder"]').value = inputs.entryOrder;
     $('[data-field="regimePause"]').checked = inputs.regimePause;
     $('[data-field="edgeSizing"]').checked = inputs.edgeSizing;
-    $('[data-field="exitOnReverse"]').checked = inputs.exitOnReverse;
-    $('[data-field="retryReverse"]').checked = inputs.retryReverse;
+    $('[data-field="retrySameDirNoBand"]').checked = inputs.retrySameDirNoBand;
     for (const venue of ALL_VENUES) $(`[data-venue="${venue}"]`).checked = inputs.leadVenues.includes(venue);
     for (const venue of ALL_VENUES) $(`[data-direct="${venue}"]`).checked = inputs.directVenues.includes(venue);
     state.dirty = false;

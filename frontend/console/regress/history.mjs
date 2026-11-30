@@ -60,7 +60,7 @@ const rows = () => node("[data-rows]").innerHTML;
 assert.equal(requests[0], "/api/orders/lead?range=run&limit=100");
 const rowTexts = [...rows().matchAll(/<tr class="row-click"[\s\S]*?<\/tr>/g)].map((m) => text(m[0]));
 assert.equal(rowTexts.length, 4);
-assert.equal(rowTexts[0], "11-13 10:15:00 10:13 Bybit · 东京转发 涨 UP 0.55 0.58 5 / 5 -- 赢 +$2.12 100 ms --");
+assert.equal(rowTexts[0], "11-13 10:15:00 10:13 Bybit · 东京转发 涨 UP 0.55 0.58 5 / 5 赢 +$2.12 100 ms --");
 assert.ok(rowTexts[1].includes("OKX · 爱尔兰直连 跌 DOWN") && rowTexts[1].includes("没买到（买到会赢）") && rowTexts[1].endsWith("-- 100 ms 40 ms"), rowTexts[1]);
 assert.ok(rowTexts[2].includes("待结算") && rowTexts[2].includes(" -- "), rowTexts[2]);
 assert.ok(rowTexts[3].includes("输 -$2.90"), rowTexts[3]);
@@ -102,28 +102,71 @@ const rounds = H.groupRounds([sell, buy]);
 assert.equal(rounds.length, 1, "the buy and its sell are one round");
 const one = text(H.renderRows(rounds));
 assert.equal((String(H.renderRows(rounds)).match(/class="row-click"/g) || []).length, 1, "one row");
-for (const piece of ["Bybit · 东京转发 涨 UP 0.51 0.59 10 / 10", "卖 10 股 @0.81", "卖了（拿着会输）", "+$2.90"]) {
+// The exit on a reverse signal is retired (2026-11-30): its column is gone,
+// an older engine's sale still shows in the result and the detail.
+for (const piece of ["Bybit · 东京转发 涨 UP 0.51 0.59 10 / 10", "卖了（拿着会输）", "+$2.90"]) {
   assert.ok(one.includes(piece), `round row: ${piece}: ${one}`);
 }
 assert.ok(!one.includes("反向卖出 卖出持仓"), "no separate sell row");
 // The other results.
-const res = (b, s) => H.roundResult({ buy: b, sell: s }).text;
+const res = (b, s) => H.roundResult({ buy: b, retries: [], sell: s }).text;
 assert.equal(res({ ...buy, outcome: "won" }, { ...sell, outcome: "won" }), "卖了（拿着会赢）", "sold, would have won");
 assert.equal(res({ ...buy, outcome: "won", pnl: 4.1 }, null), "赢");
 assert.equal(res(buy, { ...sell, filled_shares: 0, status: "REJECTED" }), "输", "the sell did not fill: held to the close");
-assert.ok(text(H.renderRows(H.groupRounds([buy, { ...sell, filled_shares: 0, status: "REJECTED" }]))).includes("没卖掉（限 0.81）"));
 assert.equal(res({ ...buy, filled_shares: 0, status: "CANCELLED", outcome: "lost", pnl: null, would_have_won: true }, null), "没买到（买到会赢）");
 // Its detail shows both orders.
 const open = String(H.renderRows(rounds, new Set(["0xr"])));
 const opened = text(open.match(/<tr class="detail">[\s\S]*?<\/tr>/)[0]);
-for (const piece of ["买入", "反向信号卖出", "信号时买一 0.89 · 收回 $8.78 · 比拿到结算 +$8.78", "公允价 0.66 · 优势 +0.012 · 会按 10 股"]) {
+for (const piece of ["第一单", "反向信号卖出（旧版本）", "信号时买一 0.89 · 收回 $8.78 · 比拿到结算 +$8.78", "公允价 0.66 · 优势 +0.012 · 会按 10 股"]) {
   assert.ok(opened.includes(piece), `detail: ${piece}: ${opened}`);
 }
 assert.ok(text(H.detail({ ...buy, edge: -0.05, edge_shares: 5, edge_sizing: true })).includes("优势 -0.050 · 已按 5 股"));
 
-// Retry on a reverse signal (2026-11-27): the missed first buy and the retry
-// are one round; the row shows the retry (what was bought), tagged, with its
-// PnL; the detail shows both.
+// Retry after a miss (2026-11-30): up to three retries in one round. The row
+// shows the buy that got shares (else the last one tried), tagged with its
+// place; the detail lists every buy in order; the PnL adds them all.
+{
+  const first = order({ client_order_id: "g1", market_id: "0xp", stage: "gtc", direction: "UP", round_start: T0 - 90, recv_ts: T0 - 80,
+    ask_at_signal: 0.40, limit_price: 0.44, shares: 10, filled_shares: 0, status: "CANCELLED", outcome: "lost", pnl: null, would_have_won: false });
+  const r1 = order({ client_order_id: "g1r1", market_id: "0xp", stage: "retry", retry_n: 1, direction: "DOWN", round_start: T0 - 90, recv_ts: T0 - 60,
+    ask_at_signal: 0.55, limit_price: 0.59, shares: 10, filled_shares: 0, status: "CANCELLED", outcome: "won", pnl: null, would_have_won: true,
+    parent_client_order_id: "g1" });
+  const r2 = order({ client_order_id: "g1r2", market_id: "0xp", stage: "retry", retry_n: 2, direction: "DOWN", round_start: T0 - 90, recv_ts: T0 - 40,
+    ask_at_signal: 0.50, limit_price: 0.54, shares: 10, filled_shares: 10, avg_fill_price: 0.52, status: "FILLED", outcome: "won", pnl: 4.8,
+    parent_client_order_id: "g1" });
+  const rows = H.groupRounds([r2, first, r1]);
+  assert.equal(rows.length, 1, "the first buy and both retries are one round");
+  assert.equal(rows[0].retries.map((o) => o.client_order_id).join(","), "g1r1,g1r2", "retries in their order");
+  const shown = text(H.renderRows(rows));
+  for (const piece of ["第 2 次再试", "跌 DOWN", "0.50 0.54", "10 / 10", "赢", "+$4.80"]) {
+    assert.ok(shown.includes(piece), `retry row: ${piece}: ${shown}`);
+  }
+  assert.ok(!shown.includes("反向卖出"), "the retired exit column is gone");
+  const openRow = text(String(H.renderRows(rows, new Set(["0xp"]))).match(/<tr class="detail">[\s\S]*?<\/tr>/)[0]);
+  for (const piece of ["第一单", "第 1 次再试", "第 2 次再试", "第 2 次再试 · 前面的单没买到，跟在 g1 后面"]) {
+    assert.ok(openRow.includes(piece), `detail: ${piece}: ${openRow}`);
+  }
+  assert.ok(openRow.indexOf("第一单") < openRow.indexOf("第 1 次再试") && openRow.indexOf("第 1 次再试") < openRow.indexOf("第 2 次再试"),
+    "buys listed in order");
+  // Every buy missed: the round says it bought nothing, by the last one tried.
+  const none = H.groupRounds([{ ...r2, filled_shares: 0, status: "CANCELLED", pnl: null, would_have_won: true }, first, r1]);
+  assert.equal(H.roundResult(none[0]).text, "没买到（买到会赢）");
+}
+// An older engine's rounds keep showing: a FAK with its rest order, and a
+// reverse retry (":retry", no retry_n) count as the round's retry 1.
+{
+  const fak = order({ client_order_id: "h1", market_id: "0xo", stage: "fak", direction: "UP", round_start: T0 - 90, recv_ts: T0 - 80,
+    limit_price: 0.44, shares: 5, filled_shares: 0, status: "CANCELLED", outcome: "won", pnl: null, would_have_won: true });
+  const rest = order({ client_order_id: "h1rest", market_id: "0xo", stage: "rest", direction: "UP", round_start: T0 - 90, recv_ts: T0 - 75,
+    limit_price: 0.44, shares: 5, filled_shares: 5, avg_fill_price: 0.44, status: "FILLED", outcome: "won", pnl: 2.8, parent_client_order_id: "h1" });
+  const rows = H.groupRounds([rest, fak]);
+  assert.equal(rows.length, 1);
+  const shown = text(H.renderRows(rows));
+  for (const piece of ["挂单补单", "5 / 5", "+$2.80"]) assert.ok(shown.includes(piece), `old rest: ${piece}: ${shown}`);
+}
+// Retry on a reverse signal (2026-11-27..30, an older engine's ":retry"):
+// the missed first buy and the retry are one round; the row shows the retry
+// (what was bought), tagged, with its PnL; the detail shows both.
 {
   const first = order({ client_order_id: "f1", market_id: "0xq", stage: "gtc", direction: "UP", round_start: T0 - 90, recv_ts: T0 - 60,
     ask_at_signal: 0.40, limit_price: 0.44, shares: 10, filled_shares: 0, status: "CANCELLED", outcome: "lost", pnl: null, would_have_won: false });
@@ -132,20 +175,25 @@ assert.ok(text(H.detail({ ...buy, edge: -0.05, edge_shares: 5, edge_sizing: true
     parent_client_order_id: "f1" });
   const rows = H.groupRounds([retry, first]);
   assert.equal(rows.length, 1, "first buy and retry are one round");
-  assert.equal(rows[0].retry.client_order_id, "f1r");
+  assert.equal(rows[0].retries[0].client_order_id, "f1r");
   const shown = text(H.renderRows(rows));
-  for (const piece of ["反向再试", "跌 DOWN", "0.31 0.35", "10 / 10", "赢", "+$6.50"]) {
+  for (const piece of ["第 1 次再试", "跌 DOWN", "0.31 0.35", "10 / 10", "赢", "+$6.50"]) {
     assert.ok(shown.includes(piece), `retry row: ${piece}: ${shown}`);
   }
   assert.equal(H.roundResult(rows[0]).text, "赢", "the round's result is the retry's");
   const openRow = text(String(H.renderRows(rows, new Set(["0xq"]))).match(/<tr class="detail">[\s\S]*?<\/tr>/)[0]);
-  for (const piece of ["买入", "反向再试", "跟在 f1 后面"]) assert.ok(openRow.includes(piece), `detail: ${piece}: ${openRow}`);
+  for (const piece of ["第一单", "第 1 次再试", "跟在 f1 后面"]) assert.ok(openRow.includes(piece), `detail: ${piece}: ${openRow}`);
   // A retry that missed too: the round says it bought nothing.
   const both = H.groupRounds([{ ...retry, filled_shares: 0, status: "CANCELLED", pnl: null, outcome: "won", would_have_won: true }, first]);
   assert.equal(H.roundResult(both[0]).text, "没买到（买到会赢）", "the retry's would-have-won, the order the round last tried");
-  // A late fill on the first buy after the retry went out: both sides held; the row says so.
+  // A late fill on the first buy after the retry went out: both sides held; the
+  // row shows the earliest buy that got shares and names the other side.
   const late = text(H.renderRows(H.groupRounds([retry, { ...first, filled_shares: 3, avg_fill_price: 0.44 }])));
-  assert.ok(late.includes("两边都有：涨 3 股"), `both sides: ${late}`);
+  assert.ok(late.includes("3 / 10 两边都有：跌 10 股"), `both sides: ${late}`);
+  // The same side twice (a late fill on the first buy and an UP retry): not "both sides".
+  const same = text(H.renderRows(H.groupRounds([{ ...retry, direction: "UP" }, { ...first, filled_shares: 3, avg_fill_price: 0.44 }])));
+  assert.ok(!same.includes("两边都有"), `same side: ${same}`);
+  assert.ok(same.includes("另一单也买到"), `the other fill is still named: ${same}`);
 }
 
 console.log("history OK");

@@ -9,7 +9,9 @@
 // FAK the venue answered `matched` is over once every trade its answer named
 // is applied: the unfilled rest is void, nothing is cancelled.
 //
-// Real TradingPlatform + binance-lead strategy, only the gateway faked.
+// Real TradingPlatform with the binance-lead strategy attached (it holds the
+// round); the FAK goes straight to the core, as the strategy itself now only
+// sends GTC buys (2026-11-30). Only the gateway is faked.
 // Run after `npm run build`:  node scripts/regress/fak-better-price.mjs
 import assert from "node:assert/strict";
 import { TradingPlatform } from "../../dist/platform/platform.js";
@@ -51,25 +53,32 @@ function rig(gateway) {
   return r;
 }
 const side = (r, tokenId, ask) => ({ assetId: tokenId, bid: ask - 0.01, ask, bidSize: 100, askSize: 100, sourceAt: r.now, expiresAt: r.now + 2 });
-/** UP ask 0.39 and an UP signal: one FAK BUY 5 @ 0.42 (cap 2.10 USDC). */
+/** UP ask 0.39: one FAK BUY 5 @ 0.42 (cap 2.10 USDC). */
 async function signal(r) {
   r.now = START + 20;
   r.platform.ingest({ kind: "book", marketId: "0xm", roundId: ROUND, snapshot: { assetId: "btc", marketId: "0xm", roundId: ROUND,
     sourceAt: r.now, expiresAt: r.now + 2, tsUnix: r.now, receivedAtUnix: r.now, receivedAtMonoMs: performance.now(), marketAgeMs: 40,
     YES: side(r, UP, 0.39), NO: side(r, DOWN, 0.62) } });
   r.now = START + 21.002;
-  r.platform.ingest({ kind: "lead", assetId: "btc", direction: "UP", price: 100030, refPrice: 100000, moveBp: 3, tradeId: 1,
-    tradeTimeMs: (START + 20.875) * 1000, receivedAtUnix: START + 21, receivedAtMonoMs: performance.now() });
+  await r.platform.core.submit({ clientOrderId: "fak:1", strategyId: "manual", assetId: "btc", marketId: "0xm", roundId: ROUND,
+    tokenId: UP, direction: "BUY", price: 0.42, shares: 5, timeInForce: "FAK", postOnly: false });
   await r.platform.idle();
-  assert.equal(r.gateway.submits.length, 1, "precondition: the signal placed one order");
-  assert.equal(r.gateway.submits[0].price, 0.42, "precondition: limit = 0.39 + 0.03");
+  assert.equal(r.gateway.submits.length, 1, "precondition: one order");
+  assert.equal(r.gateway.submits[0].price, 0.42);
   assert.equal(r.gateway.submits[0].shares, 5);
 }
 const fill = (tradeId, shares, price, fee = FEE, direction = "BUY", orderId = ORDER) => ({ kind: "fill", marketId: "0xm", roundId: ROUND,
   fill: { tradeId, orderId, tokenId: UP, direction, price, shares, feeUsd: fee, ts: START + 21.3, status: "MATCHED", isMaker: false } });
 const tryIngest = (r, event) => { try { r.platform.ingest(event); return true; } catch (error) { return error.message; } };
+/** The round's close: the owner cancels what is still active (a matched FAK
+ * reaches no venue cancel), as the strategy did when it sent FAKs. */
 async function closeRound(r) {
-  for (const t of [START + 300, START + 301.5]) { r.now = t; r.platform.ingest({ kind: "timer", ts: t }); await r.platform.idle(); }
+  for (const t of [START + 300, START + 301.5]) {
+    r.now = t; r.platform.ingest({ kind: "timer", ts: t });
+    const order = r.platform.core.order(ORDER);
+    if (order && ["OPEN", "PARTIAL"].includes(order.status)) await r.platform.core.cancel(ORDER).catch(() => undefined);
+    await r.platform.idle();
+  }
 }
 const position = (r, tokenId = UP) => r.platform.core.positions().find(p => p.tokenId === tokenId);
 
@@ -91,8 +100,6 @@ const position = (r, tokenId = UP) => r.platform.core.positions().find(p => p.to
   assert.equal(r.platform.core.order(ORDER).status, "FILLED", "and never turns UNKNOWN");
   assert.equal(r.platform.core.risk().reconciliationRequired, false);
   const saved = r.platform.core.snapshot();
-  const restored = createStrategy({}, saved.strategyStates["binance-lead"]);
-  assert.equal(restored.exportState().rounds[0].stages[0].filledShares, 5.25, "the strategy restores a 5.25-share stage");
   assert.doesNotThrow(() => new TradingPlatform({ account: { accountId: "t", at: START + 310, cashAt: START + 310,
     cashUsd: saved.cashUsd, positions: saved.positions, openOrders: [], complete: true }, instruments: market.instruments, limits,
     restored: saved, now: () => START + 310, adapters: { gateway: venue([]), estimateFee: () => 0 } }), "the core restores it too");
@@ -135,7 +142,6 @@ const position = (r, tokenId = UP) => r.platform.core.positions().find(p => p.to
   assert.equal(r.platform.core.risk().reconciliationRequired, false, "the market is free again");
   close(position(r).shares, 4.5, "position");
   close(r.platform.core.snapshot().cashUsd, 100 - 3 * 0.40 - 0.05 - 1.5 * 0.41 - 0.03, "cash");
-  assert.equal(r.strategy.exportState().rounds[0].stages[0].status, "CANCELLED");
 }
 // --- 5 shares in t1, the 0.25 bought with the rest of the budget in t2: t1 alone does not end it ---
 {

@@ -1,6 +1,8 @@
 // 设置 strategy form (settings.js): form inputs -> the draft body.
 // - the config carries exactly strategy_config.py's fields (no retired ones:
-//   makerHoldSec, leadSource, edge tiers, reverse leg);
+//   makerHoldSec, leadSource, edge tiers, reverse leg, and since 2026-11-30 the
+//   FAK entry, its rest shadow, the exit on a reverse signal, the reverse retry);
+// - an older published config that still has those loads and saves without them;
 // - leadVenues is an array in a fixed order, tokyoRelay a boolean, empty
 //   budgets are null, maxRounds/durationMinutes/mode are kept;
 // - validation: at least one venue, fromSec < toSec, numbers in range;
@@ -31,11 +33,11 @@ const S = window.PolySettings;
 
 // strategy_config.py default_config() keys.
 const SERVER_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues", "tokyoRelay",
-  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "restShadow", "entryOrder", "regimePause", "edgeSizing", "exitOnReverse", "minEdge", "retryReverse", "retryReverseBp", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
+  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "edgeSizing", "minEdge", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
   "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"].sort();
 const published = { assetId: "btc", shares: 5, thresholdBp: 2, windowMs: 250, limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8,
-  leadVenues: ["bybit", "binance", "okx"], tokyoRelay: true, directVenues: ["bybit", "binance", "okx"], openBandBp: 5, openLine: "mean60", restAfterMissSec: 0, restShadow: true, entryOrder: "fak", regimePause: false,
-  edgeSizing: false, exitOnReverse: false, minEdge: null, retryReverse: false, retryReverseBp: 3, maxQuoteAgeSeconds: 2,
+  leadVenues: ["bybit", "binance", "okx"], tokyoRelay: true, directVenues: ["bybit", "binance", "okx"], openBandBp: 5, openLine: "mean60", restAfterMissSec: 5, regimePause: false,
+  edgeSizing: false, minEdge: null, retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2,
   maxQuoteSkewSeconds: 1.5, roundBudgetUsd: null, totalBudgetUsd: 200, dailyLossUsd: 50, ratchetStepUsd: null, ratchetLiftUsd: null,
   durationMinutes: 0, maxRounds: 12, mode: "live" };
 
@@ -46,8 +48,15 @@ const same = S.buildConfig(inputs, published);
 assert.deepEqual({ ...same.errors }, {});
 assert.deepEqual(JSON.parse(JSON.stringify(same.config)), published, "published values come back exactly");
 assert.deepEqual(Object.keys(same.config).sort(), SERVER_KEYS, "exactly the server's fields");
-for (const retired of ["makerHoldSec", "leadSource", "midEdge", "midShares", "highEdge", "highShares", "reverseMaxAsk", "reverseToSec"]) {
-  assert.ok(!(retired in same.config), `no ${retired}`);
+const RETIRED = ["makerHoldSec", "leadSource", "midEdge", "midShares", "highEdge", "highShares", "reverseMaxAsk", "reverseToSec",
+  "entryOrder", "restShadow", "exitOnReverse", "retryReverse", "retryReverseBp"];
+for (const retired of RETIRED) assert.ok(!(retired in same.config), `no ${retired}`);
+// Every live account's file until 2026-11-30 still carries the retired switches: it loads and saves without them.
+{
+  const old = { ...published, entryOrder: "gtc", restShadow: true, exitOnReverse: false, retryReverse: true, retryReverseBp: 3 };
+  const back = S.buildConfig(S.inputsFrom(old), old);
+  assert.deepEqual({ ...back.errors }, {});
+  assert.deepEqual(Object.keys(back.config).sort(), SERVER_KEYS, "the retired switches are not sent back");
 }
 
 // --- edits ---
@@ -69,28 +78,19 @@ assert.equal(edited.config.dailyLossUsd, null, "empty = null");
 assert.equal(edited.config.maxRounds, 3);
 assert.equal(edited.config.mode, "live");
 assert.equal(edited.config.durationMinutes, 0);
-// Rest after a miss: seconds 0..30, shadow switch.
-const rest = S.buildConfig({ ...inputs, restAfterMissSec: "5", restShadow: false }, published);
+// Every buy is a limit order whose remainder rests this many seconds: (0, 30].
+const rest = S.buildConfig({ ...inputs, restAfterMissSec: "4" }, published);
 assert.deepEqual({ ...rest.errors }, {});
-assert.equal(rest.config.restAfterMissSec, 5);
-assert.equal(rest.config.restShadow, false);
-for (const bad of ["-1", "31", ""]) {
+assert.equal(rest.config.restAfterMissSec, 4);
+for (const bad of ["0", "-1", "31", ""]) {
   assert.ok("restAfterMissSec" in S.buildConfig({ ...inputs, restAfterMissSec: bad }, published).errors, `rest ${bad}`);
 }
-// The first order: FAK (+ rest) or one GTC; a GTC needs seconds > 0.
-assert.equal(S.inputsFrom(published).entryOrder, "fak");
-assert.equal(S.inputsFrom({ ...published, entryOrder: "gtc" }).entryOrder, "gtc");
-const gtc = S.buildConfig({ ...inputs, entryOrder: "gtc", restAfterMissSec: "5" }, published);
-assert.deepEqual({ ...gtc.errors }, {});
-assert.equal(gtc.config.entryOrder, "gtc");
-assert.ok("restAfterMissSec" in S.buildConfig({ ...inputs, entryOrder: "gtc", restAfterMissSec: "0" }, published).errors, "gtc with 0 s");
-assert.equal(S.buildConfig({ ...inputs, entryOrder: "ioc" }, published).config.entryOrder, "fak", "anything else is fak");
 // The regime pause: off by default, a checkbox.
 assert.equal(S.inputsFrom(published).regimePause, false);
 assert.equal(S.buildConfig({ ...inputs, regimePause: true }, published).config.regimePause, true);
 assert.equal(S.buildConfig({ ...inputs, regimePause: "yes" }, published).config.regimePause, false, "only true turns it on");
-// Size by edge and exit on the first reverse signal: off by default (only recorded), checkboxes.
-for (const key of ["edgeSizing", "exitOnReverse"]) {
+// Size by edge and the band skip on a same-direction retry: off by default, checkboxes.
+for (const key of ["edgeSizing", "retrySameDirNoBand"]) {
   assert.equal(S.inputsFrom(published)[key], false, key);
   assert.equal(S.inputsFrom({ ...published, [key]: true })[key], true, key);
   assert.equal(S.inputsFrom({ regimePause: true })[key], false, `${key}: an older config without it is off`);
@@ -122,18 +122,14 @@ for (const bad of ["-1.5", "2", "x"]) assert.ok("minEdge" in S.buildConfig({ ...
   assert.ok("ratchetLiftUsd" in steep.errors, "lift >= step is rejected");
 }
 
-// Retry on a reverse signal after a miss (2026-11-27): a switch, off; and how close (bp, (0, 10]).
+// Retry after a miss (2026-11-30): how many more buys a round may try, an integer 0..3 (0 = off).
 {
-  assert.equal(S.inputsFrom(published).retryReverse, false);
-  assert.equal(S.inputsFrom({ regimePause: true }).retryReverse, false, "an older config without it is off");
-  assert.equal(S.inputsFrom(published).retryReverseBp, "3");
-  assert.equal(S.inputsFrom({ regimePause: true }).retryReverseBp, "3", "an older config gets the default 3");
-  const on = S.buildConfig({ ...inputs, retryReverse: true, retryReverseBp: "2.5" }, published);
+  assert.equal(S.inputsFrom(published).retryMax, "0");
+  assert.equal(S.inputsFrom({ regimePause: true }).retryMax, "0", "an older config without it is off");
+  const on = S.buildConfig({ ...inputs, retryMax: "1" }, published);
   assert.deepEqual({ ...on.errors }, {});
-  assert.equal(on.config.retryReverse, true);
-  assert.equal(on.config.retryReverseBp, 2.5);
-  assert.equal(S.buildConfig({ ...inputs, retryReverse: "yes" }, published).config.retryReverse, false, "only true turns it on");
-  for (const bad of ["0", "-1", "11", ""]) assert.ok("retryReverseBp" in S.buildConfig({ ...inputs, retryReverseBp: bad }, published).errors, bad);
+  assert.equal(on.config.retryMax, 1);
+  for (const bad of ["-1", "4", "1.5", ""]) assert.ok("retryMax" in S.buildConfig({ ...inputs, retryMax: bad }, published).errors, bad);
 }
 
 // --- validation ---

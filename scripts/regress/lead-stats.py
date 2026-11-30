@@ -204,31 +204,31 @@ class LeadStats(unittest.TestCase):
         self.assertEqual((funnel["orders"], funnel["filled"], funnel["settled"], funnel["won"]), (7, 3, 2, 1))
         self.assertAlmostEqual(funnel["fill_rate"], 3 / 7)
         self.assertEqual(funnel["win_rate"], 0.5)
-        self.assertAlmostEqual(funnel["pnl_usd"], (5 - 2.75 - 0.07) + (-3 - 0.05), places=6)
+        # O1 won, O2 lost, and O7's old rest row (3 at 0.70, lost) is money the
+        # account made: counted with the round's PnL like a retry.
+        self.assertAlmostEqual(funnel["pnl_usd"], (5 - 2.75 - 0.07) + (-3 - 0.05) - 3 * 0.7, places=6)
         self.assertEqual(funnel["pnl_source"], "ledger")
         self.assertAlmostEqual(funnel["fees_usd"], 0.18, places=6)
         # The account comparison's per-share PnL: settled shares and PnL over them.
-        self.assertAlmostEqual(funnel["settled_shares"], 10, places=6, msg="5 + 5 settled shares")
-        self.assertAlmostEqual(funnel["pnl_per_share"], funnel["pnl_usd"] / 10, places=6)
+        self.assertAlmostEqual(funnel["settled_shares"], 13, places=6, msg="5 + 5 + the rest's 3 settled shares")
+        self.assertAlmostEqual(funnel["pnl_per_share"], funnel["pnl_usd"] / 13, places=6)
         official = self.ledger.lead_stats("run-b", range="all", now=R1 + 5000,
                                           official={("btc", str(R1)): {"pnl": 2.0}})["funnel"]
-        self.assertAlmostEqual(official["pnl_usd"], 2.0 - 3.05, places=6, msg="the venue's PnL wins where it exists")
+        self.assertAlmostEqual(official["pnl_usd"], 2.0 - 3.05 - 2.1, places=6, msg="the venue's PnL wins where it exists")
         self.assertEqual(official["pnl_source"], "mixed")
 
-    def test_rest(self):
-        rest = self.stats["rest"]
-        self.assertEqual((rest["live"]["orders"], rest["live"]["filled"], rest["live"]["settled"], rest["live"]["won"]),
-                         (1, 1, 1, 0), "the rest row is counted on its own, lost (DOWN won round 7)")
-        self.assertAlmostEqual(rest["live"]["pnl_usd"], -3 * 0.7, places=6, msg="3 filled at 0.70, no fee")
-        shadow = rest["shadow"]
-        self.assertEqual((shadow["misses"], shadow["would_fill"], shadow["settled"], shadow["won"]), (2, 1, 1, 1),
-                         "O3 and O4 were shadowed; O3 came back and won")
-        self.assertAlmostEqual(shadow["pnl_if_filled_usd"], 5 * (1 - 0.5), places=6, msg="maker fill at the limit, no fee")
+    def test_old_rest_row(self):
+        """An older engine's rest after a missed FAK (stage "rest", removed
+        2026-11-30) reads like a retry: never a round's order, its PnL the
+        account's. Rest stats are no longer reported."""
+        self.assertNotIn("rest", self.stats, "the rest after a FAK is retired")
+        page = {o["client_order_id"]: o for o in self.ledger.lead_orders_page("run-b", range="all", limit=20,
+                                                                          now=R1 + 5000)["items"]}
+        self.assertEqual(page["c70"]["stage"], "rest")
+        self.assertAlmostEqual(page["c70"]["pnl"], -3 * 0.7, places=6, msg="3 filled at 0.70, no fee, DOWN won")
         # The venue's round PnL lands on the round's one filled row (the rest),
         # never also on the unfilled FAK of the same round.
         official = {("btc", str(R1 + 3900)): {"pnl": -2.1}}
-        stats = self.ledger.lead_stats("run-b", range="all", now=R1 + 5000, official=official)
-        self.assertAlmostEqual(stats["rest"]["live"]["pnl_usd"], -2.1, places=6)
         page = {o["client_order_id"]: o for o in self.ledger.lead_orders_page("run-b", range="all", limit=20,
                                                                           now=R1 + 5000, official=official)["items"]}
         self.assertEqual((page["c70"]["pnl"], page["c70"]["pnl_source"]), (-2.1, "official"))
@@ -248,15 +248,15 @@ class LeadStats(unittest.TestCase):
                          "one GTC, bought, with a resting (maker) fill")
         self.assertAlmostEqual(g["taker_shares"], 5, places=6)
         self.assertAlmostEqual(g["maker_shares"], 1, places=6)
-        self.assertEqual((stats["funnel"]["orders"], stats["funnel"]["filled"], stats["rest"]["live"]["orders"]), (1, 1, 0),
-                         "the GTC is the round's order in the funnel, not a rest row")
+        self.assertEqual((stats["funnel"]["orders"], stats["funnel"]["filled"]), (1, 1),
+                         "the GTC is the round's order in the funnel")
         self.assertEqual(self.stats["gtc"]["orders"], 0, "no GTC in the FAK runs")
 
     def test_old_exit_shadow_lines(self):
-        self.assertNotIn("exit_shadow", self.stats, "the 3rd-reverse-signal shadow is retired")
-        e = self.stats["exit_first"]
-        self.assertEqual((e["held_rounds"], e["settled"], e["triggered"]), (3, 2, 0),
-                         "old lines are held rounds without a first-signal record")
+        """Lines older engines wrote (the 3rd-reverse-signal shadow, then the
+        exit on a reverse signal, both retired): still stored, not reported."""
+        for gone in ("exit_shadow", "exit_first", "switches"):
+            self.assertNotIn(gone, self.stats, f"{gone} is retired")
         with self.ledger._connect() as db:
             row = json.loads(db.execute("SELECT payload FROM lead_exit_shadows WHERE market_id='0xm1'").fetchone()[0])
         for gone in ("opposite_signals", "triggered", "bid", "sell_shares"):
@@ -309,7 +309,13 @@ class LeadStats(unittest.TestCase):
                                ("本场开盘价未知（行情在本场中途才连上），等下一个信号", "band"),
                                ("信号到达时没有当前盘口，等下一个信号", "book"), ("行情恢复中，等待新盘口", "book"),
                                ("超过总资金预算，本场不下", "budget"), ("可用余额不足", "budget"),
-                               ("本场已买到 3/5 股，持有到结算", "already_attempted"), ("中途启动，等待下一场", "mid_round_start"), (None, "other")):
+                               ("本场已买到 3/5 股，持有到结算", "already_attempted"), ("中途启动，等待下一场", "mid_round_start"), (None, "other"),
+                               # Since 2026-11-30 a round's buy state names its side, and a retry its place.
+                               ("买涨，已下单（限价单），等待成交回报", "already_attempted"),
+                               ("买跌，未立即成交，挂在 0.44，到时撤单", "already_attempted"),
+                               ("买涨，已买到 10/10 股，持有到结算", "already_attempted"),
+                               ("买涨，未成交，已撤", "already_attempted"),
+                               ("第 1 次再试（前 1 单没买到）：买跌，未成交，已撤", "already_attempted")):
             self.assertEqual(_skip_bucket(reason), bucket, reason)
 
     def test_by_hour_utc8(self):
@@ -364,7 +370,7 @@ class LeadStats(unittest.TestCase):
             value = json.loads(body)
             self.assertEqual(status, 200)
             self.assertEqual((value["available"], value["range"], value["funnel"]["orders"]), (True, "all", 7))
-            for key in ("funnel", "misses", "rest", "late_by_ms", "latency", "by_source", "skips", "by_hour", "asOf", "stale"):
+            for key in ("funnel", "misses", "retry", "late_by_ms", "latency", "by_source", "skips", "by_hour", "asOf", "stale"):
                 self.assertIn(key, value)
             status, body = render("/api/orders/lead?range=all&limit=2")
             value = json.loads(body)
@@ -432,11 +438,11 @@ def exit_sell(n, *, round_start, direction, filled, avg, fee, status="FILLED"):
 
 
 class ExitAndEdge(unittest.TestCase):
-    """Rounds of 10 shares at 0.6 (fee 0.1). E1: exitOnReverse on, sold 10 at
-    0.5 (fee 0.1), UP lost: PnL 4.9 - 6.1 = -1.2 instead of -6.1. E2: on, sold,
-    UP won: 4.9 - 6.1 = -1.2 instead of 3.9. E3: off (shadow), lost, bid 0.3.
-    E4: off, won, no reverse signal. Size by edge (shadow): E3 edge -0.1 -> 5
-    shares, E4 edge 0.1 -> 15."""
+    """Rounds of 10 shares at 0.6 (fee 0.1). E1/E2 were sold by an older
+    engine's exit on a reverse signal (removed 2026-11-30): sold 10 at 0.5
+    (fee 0.1), UP lost: PnL 4.9 - 6.1 = -1.2 instead of -6.1; UP won: -1.2
+    instead of 3.9. Those records still price their rounds. E3 lost, E4 won.
+    Size by edge (shadow): E3 edge -0.1 -> 5 shares, E4 edge 0.1 -> 15."""
 
     @classmethod
     def setUpClass(cls):
@@ -504,34 +510,6 @@ class ExitAndEdge(unittest.TestCase):
         self.assertEqual((official["c41"]["pnl"], official["c41"]["pnl_source"]), (-1.25, "official"))
         self.assertIsNone(official["c41x"]["pnl_source"])
 
-    def test_exit_first(self):
-        e = self.stats["exit_first"]
-        self.assertEqual((e["held_rounds"], e["settled"], e["triggered"]), (4, 4, 3))
-        self.assertEqual(e["skips"], {"off": 1})
-        self.assertEqual((e["shadow"]["rounds"], e["shadow"]["mistaken"], e["shadow"]["saved"]), (1, 0, 1))
-        # E3: sell 10 at 0.3 less the fee, against 0 at the close.
-        self.assertAlmostEqual(e["shadow"]["net_usd"], 3 - 0.07 * 0.3 * 0.7 * 10, places=6)
-        live = e["live"]
-        self.assertEqual((live["sells"], live["filled"], live["settled"], live["mistaken"], live["saved"]), (2, 2, 2, 1, 1))
-        self.assertAlmostEqual(live["proceeds_usd"], 9.8, places=6)
-        self.assertAlmostEqual(live["net_vs_hold_usd"], 4.9 + (4.9 - 10), places=6)
-        # Keep when BTC is still >= X bp on our side of the open line (user
-        # 2026-11-19, recorded only): what each round's sale changed against
-        # holding, and what keeping the ones at >= X would change.
-        # E1 lead -2 sold lost: +4.9; E2 lead +6 sold won: 4.9 - 10 = -5.1;
-        # E3 lead +4, the shadow sale (off) lost: 3 - 0.147 = +2.853.
-        lead = e["by_lead"]
-        self.assertEqual(lead["judged"], 3, "rounds with a lead and a sale's result")
-        e3 = 3 - 0.07 * 0.3 * 0.7 * 10
-        self.assertAlmostEqual(lead["sell_change_usd"], 4.9 - 5.1 + e3, places=6)
-        k3, k5 = {r["min_bp"]: r for r in lead["keep"]}[3], {r["min_bp"]: r for r in lead["keep"]}[5]
-        self.assertEqual((k3["kept"], k3["kept_won"]), (2, 1), "E2 and E3 are >= 3 bp ours")
-        self.assertAlmostEqual(k3["vs_sell_usd"], 5.1 - e3, places=6, msg="keeping them gives back what selling them changed")
-        self.assertEqual((k5["kept"], k5["kept_won"]), (1, 1), "only E2 is >= 5 bp")
-        self.assertAlmostEqual(k5["vs_sell_usd"], 5.1, places=6)
-        bands = {b["band"]: b for b in lead["bands"]}
-        self.assertEqual((bands["<0"]["n"], bands["3-6"]["n"], bands[">=6"]["n"]), (1, 1, 1))
-
     def test_edge_sizing(self):
         e = self.stats["edge_sizing"]
         self.assertEqual(e["judged"], 4)
@@ -542,28 +520,6 @@ class ExitAndEdge(unittest.TestCase):
         self.assertAlmostEqual(e["shadow"]["actual_pnl_usd"], -1.2 - 1.2 - 6.1 + 3.9, places=6)
         self.assertEqual(e["live"]["settled"], 0)
 
-    def test_switches(self):
-        # Per round: hold = what holding to the close made at the shares sent;
-        # exit = what the exit changed (live sell, else the shadow at the bid);
-        # sizing scales to the base shares (kb) or the edge's pick (ks).
-        # E1 hold -6.1 exit +4.9; E2 hold +3.9 exit -5.1; E3 hold -6.1 exit
-        # +2.853 ks 0.5; E4 hold +3.9 exit 0 ks 1.5. Exit was live in E1/E2 and
-        # off from E3 (the latest reverse signal), sizing shadow: live is "none".
-        s = self.stats["switches"]
-        self.assertEqual((s["rounds"], s["skipped"], s["live"]), (4, 0, "none"))
-        v = s["variants"]
-        e3 = 3 - 0.07 * 0.3 * 0.7 * 10
-        self.assertAlmostEqual(v["none"]["pnl_usd"], -6.1 + 3.9 - 6.1 + 3.9, places=6)
-        self.assertAlmostEqual(v["sizing"]["pnl_usd"], -6.1 + 3.9 - 6.1 * 0.5 + 3.9 * 1.5, places=6)
-        self.assertAlmostEqual(v["exit"]["pnl_usd"], -1.2 - 1.2 + (-6.1 + e3) + 3.9, places=6)
-        self.assertAlmostEqual(v["both"]["pnl_usd"], -1.2 - 1.2 + (-6.1 + e3) * 0.5 + 3.9 * 1.5, places=6)
-        self.assertAlmostEqual(v["exit"]["pnl_usd"], self.stats["funnel"]["pnl_usd"] + e3, places=6,
-                               msg="the live variant is the actual result plus the shadow of what was not live")
-        self.assertIsNone(v["none"]["vs_none_usd"])
-        self.assertAlmostEqual(v["both"]["vs_none_usd"], v["both"]["pnl_usd"] - v["none"]["pnl_usd"], places=6)
-        self.assertAlmostEqual(v["none"]["max_drawdown_usd"], -8.3, places=6, msg="-6.1, +3.9, -6.1, +3.9: down to -8.3 from 0")
-        self.assertEqual((v["sizing"]["days"], v["sizing"]["days_better"]), (1, 1))
-
     def test_projection_types(self):
         with self.ledger._connect() as db:
             shadow = json.loads(db.execute("SELECT payload FROM lead_exit_shadows WHERE market_id='0xm43'").fetchone()[0])
@@ -571,64 +527,6 @@ class ExitAndEdge(unittest.TestCase):
         self.assertEqual((shadow["first_triggered"], shadow["first_sent"], shadow["first_skip"], shadow["first_bid"]),
                          (True, False, "off", 0.3))
         self.assertEqual((order_row["stage"], order_row["proceeds_usd"], order_row["bid_at_signal"]), ("exit", 4.9, 0.5))
-
-
-class SizingLive(unittest.TestCase):
-    """edgeSizing on, exitOnReverse off, configured 10 shares, all at 0.6 (fee
-    0.01 a share). E5 high: sent 15, lost. E6 mid: 10, won. E7 high over the
-    budget: fell back to 10, lost. E8 low: 5, won. The base (10) comes from
-    the run's mid order; without one, from the saved config."""
-
-    @staticmethod
-    def buy(n, start, direction, *, sent, edge, edge_shares):
-        return {**order(n, venue="bybit", line="tokyo", direction=direction, status="FILLED", filled=sent, avg=0.6,
-                        fee=0.01 * sent, limit=0.68, round_start=start, ack=40),
-                "shares": sent, "stage": "gtc", "rest_mode": "gtc", "taker_shares": sent, "maker_shares": 0,
-                "fair": 0.6 + edge, "edge": edge, "edge_shares": edge_shares, "edge_sizing": True}
-
-    @staticmethod
-    def held(n, start, direction, shares):
-        return {**first_exit(n, direction=direction, round_start=start, bid=None, shares=shares, sent=False, skip=None),
-                "first_triggered": False, "first_bid": None, "first_shares": None, "first_skip": None}
-
-    def ledger_for(self, records):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        journal = Path(tmp.name) / "s.jsonl"
-        write(journal, records)
-        ledger = Ledger(Path(tmp.name) / "ledger.sqlite3")
-        ledger.register_run("run-s", "live", ACCOUNT, str(journal))
-        ledger.ingest("run-s", max_bytes=8 << 20, max_records=10000)
-        return ledger
-
-    def test_base_from_the_mid_order(self):
-        base = R1 + 40 * 300
-        starts = [base, base + 300, base + 600, base + 900]
-        records = [self.buy(51, starts[0], "UP", sent=15, edge=0.1, edge_shares=15), self.held(51, starts[0], "UP", 15),
-                   self.buy(52, starts[1], "UP", sent=10, edge=0.0, edge_shares=10), self.held(52, starts[1], "UP", 10),
-                   self.buy(53, starts[2], "UP", sent=10, edge=0.1, edge_shares=15), self.held(53, starts[2], "UP", 10),
-                   self.buy(54, starts[3], "UP", sent=5, edge=-0.1, edge_shares=5), self.held(54, starts[3], "UP", 5),
-                   settlement(51, "D51", base + 1500), settlement(52, "U52", base + 1501),
-                   settlement(53, "D53", base + 1502), settlement(54, "U54", base + 1503)]
-        s = self.ledger_for(records).lead_stats("run-s", range="all", now=base + 2000)["switches"]
-        self.assertEqual((s["rounds"], s["skipped"], s["live"]), (4, 0, "sizing"))
-        v = s["variants"]
-        actual = -9.15 + 3.9 - 6.1 + 1.95
-        self.assertAlmostEqual(v["sizing"]["pnl_usd"], actual, places=6, msg="the live variant is the actual result")
-        self.assertAlmostEqual(v["none"]["pnl_usd"], -6.1 + 3.9 - 6.1 + 3.9, places=6,
-                               msg="15 and 5 back to 10; the budget fallback was already 10")
-        self.assertAlmostEqual(v["exit"]["pnl_usd"], v["none"]["pnl_usd"], places=6, msg="no reverse signal: no exit change")
-
-    def test_base_from_the_saved_config(self):
-        base = R1 + 60 * 300
-        records = [self.buy(55, base, "UP", sent=15, edge=0.1, edge_shares=15), self.held(55, base, "UP", 15),
-                   settlement(55, "D55", base + 400)]
-        ledger = self.ledger_for(records)
-        s = ledger.lead_stats("run-s", range="all", now=base + 500)["switches"]
-        self.assertEqual((s["rounds"], s["skipped"]), (0, 1), "no mid order and no saved size: base unknown")
-        s = ledger.lead_stats("run-s", range="all", now=base + 500, base_shares=10)["switches"]
-        self.assertEqual((s["rounds"], s["skipped"]), (1, 0))
-        self.assertAlmostEqual(s["variants"]["none"]["pnl_usd"], -9.15 * 10 / 15, places=6)
 
 
 class Auth(unittest.TestCase):
@@ -703,20 +601,21 @@ class Auth(unittest.TestCase):
             self.assertEqual(self.get(path), 404, path)
 
 
-class RetryReverse(unittest.TestCase):
-    """Retry on a reverse signal after a miss (retryReverse, 2026-11-27).
+class Retry(unittest.TestCase):
+    """Retry after a miss (retryMax, 2026-11-30; replaces the reverse-only retry).
 
-    Rounds (10 shares): R1 first UP missed, the DOWN retry filled 10 at 0.35,
-    DOWN won (+6.5). R2 first UP missed, the retry missed. R3 first UP filled
-    (no retry). R4/R5 switch off: R4's reverse signal was in range ("off",
-    DOWN ask 0.31, DOWN won), R5's too far ("too_far", UP won).
+    Rounds (10 shares): R1 first UP missed, retry 1 (DOWN) filled 10 at 0.35,
+    DOWN won (+6.5). R2 first UP missed, retry 1 missed, retry 2 (UP) filled
+    10 at 0.44, UP won (+5.6). R3 first UP filled (no retry). R4 retries off:
+    the shadow names a DOWN signal at ask 0.31 (DOWN won). R5 an older
+    engine's reverse-retry shadow (no nth): readable, left out of the report.
 
     - a retry is its own stage, never counted as a round's order (the funnel
-      counts first buys, so the switch never inflates orders or fill rate);
-    - a round whose only filled row is the retry still gets the round's PnL
+      counts first buys, so retries never inflate orders or fill rate);
+    - a round whose only filled row is a retry still gets the round's PnL
       and the venue's official PnL lands on that row;
-    - retry_reverse reports live (sent, filled, won, PnL) and shadow (what an
-      in-range "off" signal would have made at ask + premium) apart;
+    - `retry` reports live (sent, filled, won, PnL, and by place) and shadow
+      (what the signal a further try would have taken made at ask + premium);
     - the lead_retry_shadow line is kept one per (run, market).
     """
 
@@ -734,37 +633,43 @@ class RetryReverse(unittest.TestCase):
                             fee=0 if filled else None, limit=0.44, round_start=start, ack=40),
                     "shares": 10, "stage": "gtc", "rest_mode": "gtc", "taker_shares": filled, "maker_shares": 0}
 
-        def retry(n, start, status, filled, avg=None):
-            return {**order(n, venue="bybit", line="tokyo", direction="DOWN", status=status, filled=filled, avg=avg,
-                            fee=0 if filled else None, limit=0.35, round_start=start, ack=40, recv=start + 61),
-                    "client_order_id": f"c{n}r", "event_id": f"lead_order:c{n}r", "order_id": f"o{n}r",
-                    "token_id": f"D{n}", "shares": 10, "stage": "retry", "rest_mode": "gtc",
-                    "parent_client_order_id": f"c{n}", "sec_since_open": 60}
+        def retry(n, k, start, direction, status, filled, avg=None, limit=0.35):
+            side = "D" if direction == "DOWN" else "U"
+            return {**order(n, venue="bybit", line="tokyo", direction=direction, status=status, filled=filled, avg=avg,
+                            fee=0 if filled else None, limit=limit, round_start=start, ack=40, recv=start + 40 + 20 * k),
+                    "client_order_id": f"c{n}r{k}", "event_id": f"lead_order:c{n}r{k}", "order_id": f"o{n}r{k}",
+                    "token_id": f"{side}{n}", "shares": 10, "stage": "retry", "retry_n": k, "rest_mode": "gtc",
+                    "parent_client_order_id": f"c{n}", "sec_since_open": 40 + 20 * k}
 
-        def shadow(n, start, *, sent, skip, ask, pre, status=None, filled=None):
+        def shadow(n, start, *, skip, ask, nth):
             return {"event": "lead_retry_shadow", "event_id": f"lead_retry_shadow:0xm{n}", "recv_ts": start + 300,
                     "market_id": f"0xm{n}", "round_id": str(start), "round_start": start, "first_direction": "UP",
                     "direction": "DOWN", "token_id": f"D{n}", "at_ms": (start + 60) * 1000, "sec_since_open": 60,
-                    "pre_bp": pre, "ask": ask, "sent": sent, "skip": skip, "reason": None, "retry_bp": 3,
-                    "retry_on": sent, "retry_status": status, "retry_price": 0.35 if sent else None,
-                    "retry_shares": 10 if sent else None, "retry_filled": filled, "limit_premium": 0.04, "config_shares": 10,
-                    "retry_client_order_id": f"c{n}r" if sent else None, "retry_order_id": f"o{n}r" if sent else None}
+                    "ask": ask, "nth": nth, "sent": False, "skip": skip, "retry_max": 0,
+                    "limit_premium": 0.04, "config_shares": 10}
         r = cls.rounds
+        # An older engine's reverse-only retry shadow: no nth.
+        old_shadow = {"event": "lead_retry_shadow", "event_id": "lead_retry_shadow:0xm55", "recv_ts": r[4] + 300,
+                      "market_id": "0xm55", "round_id": str(r[4]), "round_start": r[4], "first_direction": "UP",
+                      "direction": "DOWN", "token_id": "D55", "at_ms": (r[4] + 60) * 1000, "sec_since_open": 60,
+                      "pre_bp": -5.0, "ask": 0.12, "sent": False, "skip": "too_far", "reason": None, "retry_bp": 3,
+                      "retry_on": False, "retry_status": None, "retry_price": None, "retry_shares": None,
+                      "retry_filled": None, "limit_premium": 0.04, "config_shares": 10,
+                      "retry_client_order_id": None, "retry_order_id": None}
         records = [
             {**first(51, r[0], "CANCELLED", 0), "edge": 0.01, "edge_shares": 10, "edge_sizing": False, "fair": 0.45},
-            {**retry(51, r[0], "FILLED", 10, avg=0.35), "fee_usd": 0.12},
-            shadow(51, r[0], sent=True, skip=None, ask=0.31, pre=-2.0, status="FILLED", filled=10),
+            {**retry(51, 1, r[0], "DOWN", "FILLED", 10, avg=0.35), "fee_usd": 0.12},
             {"event": "lead_exit_shadow", "event_id": "lead_exit_shadow:0xm51", "recv_ts": r[0] + 300, "market_id": "0xm51",
              "round_id": str(r[0]), "round_start": r[0], "direction": "DOWN", "token_id": "D51", "held_shares": 10,
              "first_triggered": False, "first_ms": None, "first_sec_since_open": None, "first_bid": None, "first_shares": None,
              "first_sent": None, "first_skip": None, "first_lead_bp": None, "exit_status": None, "exit_price": None,
              "exit_shares": None, "exit_filled": None, "exit_client_order_id": None, "exit_order_id": None},
-            first(52, r[1], "CANCELLED", 0), retry(52, r[1], "CANCELLED", 0),
-            shadow(52, r[1], sent=True, skip=None, ask=0.31, pre=-1.0, status="CANCELLED", filled=0),
+            first(52, r[1], "CANCELLED", 0), retry(52, 1, r[1], "DOWN", "CANCELLED", 0),
+            retry(52, 2, r[1], "UP", "FILLED", 10, avg=0.44, limit=0.44),
             first(53, r[2], "FILLED", 10, avg=0.44),
-            first(54, r[3], "CANCELLED", 0), shadow(54, r[3], sent=False, skip="off", ask=0.31, pre=-2.0),
-            shadow(54, r[3], sent=False, skip="off", ask=0.31, pre=-2.0),   # a restart's rewrite: one row
-            first(55, r[4], "CANCELLED", 0), shadow(55, r[4], sent=False, skip="too_far", ask=0.12, pre=-5.0),
+            first(54, r[3], "CANCELLED", 0), shadow(54, r[3], skip="off", ask=0.31, nth=1),
+            shadow(54, r[3], skip="off", ask=0.31, nth=1),   # a restart's rewrite: one row
+            first(55, r[4], "CANCELLED", 0), old_shadow,
             settlement(51, "D51", base + 1800), settlement(52, "U52", base + 1801), settlement(53, "U53", base + 1802),
             settlement(54, "D54", base + 1803), settlement(55, "U55", base + 1804)]
         write(root / "r.jsonl", records)
@@ -780,51 +685,43 @@ class RetryReverse(unittest.TestCase):
 
     def test_retry_is_not_a_round_order(self):
         f = self.stats["funnel"]
-        self.assertEqual(f["orders"], 5, "five rounds, five first buys; the two retries are not orders")
+        self.assertEqual(f["orders"], 5, "five rounds, five first buys; the three retries are not orders")
         self.assertEqual(f["filled"], 1, "only R3's first buy filled")
 
     def test_retry_row(self):
         rows = {item["client_order_id"]: item for item in self.page["items"]}
-        self.assertEqual((rows["c51r"]["stage"], rows["c51r"]["order_side"]), ("retry", "BUY"))
-        self.assertEqual(rows["c51r"]["outcome"], "won")
-        self.assertAlmostEqual(rows["c51r"]["pnl"], 10 - 3.5 - 0.12, places=6)
-        self.assertEqual(rows["c51r"]["parent_client_order_id"], "c51")
+        self.assertEqual((rows["c51r1"]["stage"], rows["c51r1"]["order_side"], rows["c51r1"]["retry_n"]), ("retry", "BUY", 1))
+        self.assertEqual(rows["c52r2"]["retry_n"], 2)
+        self.assertEqual(rows["c51r1"]["outcome"], "won")
+        self.assertAlmostEqual(rows["c51r1"]["pnl"], 10 - 3.5 - 0.12, places=6)
+        self.assertEqual(rows["c51r1"]["parent_client_order_id"], "c51")
         # The venue's round PnL goes on the round's one filled row: the retry.
         official = {("btc", str(self.rounds[0])): {"pnl": 6.4}}
         page = self.ledger.lead_orders_page("run-r", range="all", now=self.rounds[0] + 3000, official=official)
         got = {item["client_order_id"]: item for item in page["items"]}
-        self.assertEqual((got["c51r"]["pnl"], got["c51r"]["pnl_source"]), (6.4, "official"))
+        self.assertEqual((got["c51r1"]["pnl"], got["c51r1"]["pnl_source"]), (6.4, "official"))
         self.assertNotEqual(got["c51"].get("pnl_source"), "official", "the missed first buy carries no round PnL")
 
     def test_report(self):
-        rr = self.stats["retry_reverse"]
-        self.assertEqual(rr["judged"], 4, "rounds with a judged reverse signal (R1, R2, R4, R5)")
-        self.assertEqual(rr["skips"], {"off": 1, "too_far": 1})
+        rr = self.stats["retry"]
         live = rr["live"]
-        self.assertEqual((live["sent"], live["filled"], live["settled"], live["won"]), (2, 1, 1, 1))
-        self.assertAlmostEqual(live["pnl_usd"], 6.5 - 0.12, places=6)
+        self.assertEqual((live["sent"], live["filled"], live["settled"], live["won"]), (3, 2, 2, 2))
+        self.assertAlmostEqual(live["pnl_usd"], 6.5 - 0.12 + 5.6, places=6)
+        self.assertEqual((live["by_n"]["1"]["sent"], live["by_n"]["1"]["filled"]), (2, 1), "two first retries (R1, R2)")
+        self.assertEqual(live["by_n"]["2"]["sent"], 1, "one second retry (R2)")
+        self.assertAlmostEqual(live["by_n"]["2"]["pnl_usd"], 5.6, places=6)
         shadow = rr["shadow"]
-        self.assertEqual((shadow["rounds"], shadow["won"]), (1, 1), "only the in-range 'off' signal (R4)")
+        self.assertEqual((shadow["rounds"], shadow["won"]), (1, 1), "R4 only; R5's old reverse-retry line is another rule")
         # R4: 10 shares at the ask 0.31 + premium 0.04 = 0.35, DOWN won.
         self.assertAlmostEqual(shadow["pnl_if_filled_usd"], 10 * (1 - 0.35), places=6)
-        self.assertEqual(rr["out_of_range"]["too_far"]["rounds"], 1)
-        self.assertEqual(rr["out_of_range"]["too_far"]["won"], 0, "R5's reverse side (DOWN) lost")
-
-    def test_switches_skip_retry_rounds(self):
-        """The switches comparison judges a round on its first buy's side; a
-        round where a retry bought holds the other side, so it is left out."""
-        s = self.stats["switches"]
-        # R1's first buy has an edge record and its round an exit shadow, so
-        # without the skip it would be compared on UP (lost) while DOWN was held.
-        self.assertEqual(s["rounds"], 0, "R1 (its retry bought) is not one of the compared rounds")
+        self.assertEqual((shadow["off"]["rounds"], shadow["limit"]["rounds"]), (1, 0))
 
     def test_total_pnl_counts_the_retry(self):
-        """The round's PnL (funnel) is what the account made: R1's retry (+6.5)
-        and R3's first buy (UP won at 0.44: +5.6)."""
-        self.assertAlmostEqual(self.stats["funnel"]["pnl_usd"] or 0, 6.5 - 0.12 + 5.6, places=6)
-        # Per share over the same rounds: R1's retry 10 shares + R3's first buy 10.
-        self.assertAlmostEqual(self.stats["funnel"]["settled_shares"], 20, places=6)
-        self.assertAlmostEqual(self.stats["funnel"]["pnl_per_share"], (6.5 - 0.12 + 5.6) / 20, places=6)
+        """The rounds' PnL (funnel) is what the account made: R1's retry (+6.5),
+        R2's second retry (+5.6) and R3's first buy (UP won at 0.44: +5.6)."""
+        self.assertAlmostEqual(self.stats["funnel"]["pnl_usd"] or 0, 6.5 - 0.12 + 5.6 + 5.6, places=6)
+        self.assertAlmostEqual(self.stats["funnel"]["settled_shares"], 30, places=6)
+        self.assertAlmostEqual(self.stats["funnel"]["pnl_per_share"], (6.5 - 0.12 + 5.6 + 5.6) / 30, places=6)
         # The fees shown with that PnL include the retry's.
         self.assertAlmostEqual(self.stats["funnel"]["fees_usd"], 0.12, places=6)
 

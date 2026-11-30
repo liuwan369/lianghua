@@ -3,10 +3,12 @@ import { LEAD_VENUES, type AssetId, type Instrument, type LeadVenue, type Market
 
 /** Binance lead (rule frozen 2026-10-25, E:/pm-backup/forward-binance-agg.py):
  * the round's first valid lead signal whose book in force is two-sided and was
- * fresh on arrival gets one FAK BUY on the signal's side at ask + premium, held
- * to the close. One order per round, filled or not, whichever venue's signal
- * it was. The windows live in one LeadSignalDetector per venue on the feed
- * side; this plugin only sees the rare signals. */
+ * fresh on arrival gets one GTC BUY on the signal's side at ask + premium; what
+ * does not match at once rests restAfterMissSec, then is cancelled. What it
+ * bought is held to the close. A buy that got nothing leaves the round open
+ * for up to retryMax more buys on later signals (retryAfterMiss). The windows
+ * live in one LeadSignalDetector per venue on the feed side; this plugin only
+ * sees the rare signals. */
 export type LeadDirection = "UP" | "DOWN";
 export type OpenLine = "tick" | "mean60";
 export const OPEN_LINES: readonly OpenLine[] = ["tick", "mean60"];
@@ -48,23 +50,11 @@ export interface BinanceLeadConfig {
    * E:/pm-backup/research-1107/band_width.py, 21 days, ±5: +760 vs +626 tick;
    * on unseen 11-02..06 mean60 won all 12 cells. */
   openLine: OpenLine;
-  /** Rest after a miss (user 2026-11-14): when the round's FAK ends short of
-   * its shares, rest ONE post-only GTC BUY at the FAK's limit for the
-   * remainder, cancelled this many seconds after the venue accepted it. 0 =
-   * off. Live orders 10-26..11-13 (E:/pm-backup/research-1113/missed.py D):
-   * a 5 s rest would have filled 147 of 395 misses (queue ignored), won 57%,
-   * +50.8 at 5 shares, positive in both halves. */
+  /** Every buy is a GTC BUY (user 2026-11-15; the FAK entry and its post-only
+   * rest were retired 2026-11-30): what matches after the taker delay is a
+   * taker fill, what does not rests on the book (maker, no fee) from the
+   * venue's reply, cancelled this many seconds after it. In (0, 30]. */
   restAfterMissSec: number;
-  /** With the rest off, still record per missed FAK when a frame within
-   * REST_SHADOW_SEC of its reply put that side's ask at or under the limit
-   * (stage.restShadowFillAt): what a rest would have filled. No order. */
-  restShadow: boolean;
-  /** The round's order (user 2026-11-15). "fak": a FAK, then after a miss the
-   * rest order above. "gtc": one GTC BUY at the same limit; what matches after
-   * the taker delay is a taker fill, what does not rests on the book (maker,
-   * no fee) from the venue's reply, cancelled restAfterMissSec after it. One
-   * order: no rest order, no post-only refusal when the ask came back. */
-  entryOrder: EntryOrder;
   /** Regime pause (user 2026-11-16, off by default): skip a signal that came
    * in a wild market (regimePause: more than REGIME_PAUSE_SIGNALS signals or a
    * 1 s std above REGIME_PAUSE_VOL_BP in the 300 s before it); the round waits
@@ -81,13 +71,6 @@ export interface BinanceLeadConfig {
    * (stage.edge, stage.edgeShares). 29-day backtest with the limit order and
    * the regime pause: +182 (t 1.96, both halves positive). */
   edgeSizing: boolean;
-  /** Exit on the first reverse signal (user 2026-11-17, off by default): once
-   * the round holds shares, the first opposite signal (from EXIT_AFTER_SEC
-   * after the first fill) sells what it holds, FAK at the held side's bid -
-   * EXIT_PREMIUM. Off, the bid in force at that signal is only recorded
-   * (round.exitFirst). 29-day backtest with the limit order and the regime
-   * pause: +64 (t 0.74); live 390 orders: +36. */
-  exitOnReverse: boolean;
   /** Skip a low-edge signal (user 2026-11-24, null = off): the round's order
    * is not sent when its edge (the one edgeSizing reads) is below this; the
    * round waits for a later signal. A signal without a fair value (after a
@@ -95,18 +78,20 @@ export interface BinanceLeadConfig {
    * Live 1105 orders 11-14..11-23: the 229 under -0.02 made -0.067 a share
    * (t -2.41); E:/pm-backup/research-1123/live_filters.py. */
   minEdge: number | null;
-  /** Retry on a reverse signal after a miss (user 2026-11-27, off by default):
-   * once the round's buy ended with 0 shares and nothing of it works, a later
-   * signal the other way whose pre-move price (refPrice) was within
-   * retryReverseBp of the open line, still on the first buy's side of it (so
-   * its move pulls the price back to the line), gets one more buy (client id
-   * :retry). Every gate of the first buy applies; a gate-blocked or too-far
-   * reverse signal does not use the retry up. Off, the first reverse signal it
-   * would act on is only recorded (round.retryShadow). Replay 11-19..11-26
-   * (E:/pm-backup/live/day-1126b/retry_rules.py): pre-move 0-3 bp, 33 rounds,
-   * won 67%, +0.24 a share; 4+ bp away 21.9%. */
-  retryReverse: boolean;
-  retryReverseBp: number;
+  /** Retry after a miss (user 2026-11-30, replaces the reverse-only retry):
+   * once the round's latest buy ended with 0 shares and is settled, the next
+   * signal in either direction that passes every rule of the first buy gets
+   * another buy (client id :retry<n>), up to this many a round; 0 = off. A
+   * signal a rule declines does not use a try up; any shares end the round.
+   * Off or used up, the first signal a further try would have taken is
+   * recorded (round.retryShadow). Replay E:/pm-backup/live/day-1130/
+   * retry_multi.py (London 11-19..11-30, each account's settings): the 2nd
+   * order +0.213 a share, won 61%; a 3rd only 16 times. Integer in [0, 3]. */
+  retryMax: number;
+  /** On a retry only, a signal in the FIRST buy's direction skips the open
+   * band; every other rule applies (user 2026-11-30, replay 23 orders, won
+   * 77%, too few to trust: off by default). */
+  retrySameDirNoBand: boolean;
   maxQuoteAgeSeconds: number;
   maxQuoteSkewSeconds: number;
   roundBudgetUsd?: number;
@@ -118,16 +103,19 @@ export interface BinanceLeadConfig {
   ratchetStepUsd?: number | null;
   ratchetLiftUsd?: number | null;
 }
-export type EntryOrder = "fak" | "gtc";
-export const ENTRY_ORDERS: readonly EntryOrder[] = ["fak", "gtc"];
+/** Config keys an older engine or console saved, dropped on load (2026-11-30:
+ * the FAK entry, its rest and rest shadow, the exit on a reverse signal, the
+ * reverse-only retry). */
+export const RETIRED_CONFIG_KEYS = ["entryOrder", "restShadow", "exitOnReverse", "retryReverse", "retryReverseBp"] as const;
+/** Most retries a round can be configured for. */
+export const RETRY_MAX = 3;
 type LeadEvent = Extract<TradingEvent, { kind: "lead" }>;
 export type LeadSignalRecord = Omit<LeadEvent, "kind" | "assetId">;
 export interface LeadStage {
-  /** "fak" the round's FAK (client id :1); "rest" the post-only BUY after it
-   * missed (client id :rest); "gtc" the round's one GTC (client id :1,
-   * entryOrder gtc); "retry" the buy on a reverse signal after the first
-   * missed (client id :retry, retryReverse). Absent in older state: "fak". */
-  kind?: "fak" | "rest" | "gtc" | "retry";
+  /** "gtc" the round's first buy (client id :1); "retry" a buy after the
+   * previous one got nothing (client id :retry<n>, n = its place among the
+   * round's retries; an older engine's reverse retry is ":retry", its n 1). */
+  kind: "gtc" | "retry";
   direction: LeadDirection;
   tokenId: string;
   clientOrderId: string;
@@ -149,79 +137,32 @@ export interface LeadStage {
    * createdAt; askGoneVenueAt is that side's venue time (s). */
   askGoneAtUnix?: number;
   askGoneVenueAt?: number;
-  /** FAK stage, shadow on: receive time of the first frame within
-   * REST_SHADOW_SEC of the FAK's reply whose ask on this side was at or under
-   * the limit. */
-  restShadowFillAt?: number;
-  /** FAK stage: when its miss was known (the venue's reply, else the update),
-   * the start of the shadow window. */
-  missedAt?: number;
-  /** FAK stage: the rest after its miss was decided (placed or declined) once. */
-  restDecided?: boolean;
   /** When this stage first held shares (the order update's time). */
   firstFillAt?: number;
-  /** Rest or GTC stage: when its timed cancel is due (strategy clock), set once
-   * the venue accepted it. */
+  /** When its timed cancel is due (strategy clock), set once the venue
+   * accepted it: restAfterMissSec after the acceptance. */
   cancelAt?: number;
-  /** The round's first order: its fair value (leadFairValue) and edge (fair -
-   * limit - taker fee) at the decision, and the shares edgeSizing picks
-   * (whether or not it is on). Absent without a fair value. */
+  /** Its fair value (leadFairValue) and edge (fair - limit - taker fee) at the
+   * decision, and the shares edgeSizing picks (whether or not it is on).
+   * Absent without a fair value. */
   fair?: number;
   edge?: number;
   edgeShares?: number;
 }
-/** Exit on the first reverse signal (user 2026-11-17): the first opposite
- * signal after the round held shares. Recorded whether or not exitOnReverse
- * sells; kept on the round. */
-export interface LeadExitFirst {
-  /** Receive time (s) of the signal, the held side's bid then (null without
-   * one), the shares held then, and whether a sell was sent (why not when not). */
-  at: number;
-  bid: number | null;
-  shares: number;
-  sent: boolean;
-  skip?: string;
-  /** Decided to sell, waiting for the round's buy to stop working (a GTC or
-   * rest remainder being cancelled, a FAK still reporting). */
-  waiting?: boolean;
-  /** Where BTC stood against the round's 60 s pre-open mean at the signal,
-   * in bp, + = on the held side's side (user 2026-11-19: "keep when it is
-   * still >= 3-5 bp ours", recorded only; 29-day backtest +14 / +24 held out,
-   * not significant). Absent without an open line, or on an older record. */
-  leadBp?: number;
-}
-/** Retry on a reverse signal (retryReverse): the round's first reverse signal
- * after a 0-share miss that was judged, recorded whether or not a retry was
- * sent. A later one replaces it until one is sent (the record of a sent retry
- * is final). */
+/** Retry after a miss: the first signal after a 0-share buy that a retry
+ * would have been sent on, recorded when none was (the switch off, or the
+ * round's tries used up). One a round; never replaced. */
 export interface LeadRetryShadow {
-  /** Receive time (s) and direction of the reverse signal. */
+  /** Receive time (s) and direction of the signal. */
   at: number;
   direction: LeadDirection;
-  /** Its pre-move price against the open line, bp, in its own sense: < 0 still
-   * on the first buy's side (the retry window is -retryReverseBp..0), >= 0
-   * already past the line. */
-  preBp: number;
-  /** That side's ask then (null without one). */
-  ask: number | null;
-  sent: boolean;
-  /** Why not: "off" (the switch), "too_far", "past_line", "gate" (a first-buy
-   * rule declined it; `reason` says which). */
-  skip?: "off" | "too_far" | "past_line" | "gate";
-  reason?: string;
-}
-/** The exit sell (exitOnReverse): one FAK SELL of what the round held, client
- * id <instance>:<market>:exit. Never in `stages` (those are the round's buys). */
-export interface LeadExitOrder {
-  tokenId: string;
-  clientOrderId: string;
-  price: number;
-  shares: number;
-  createdAt: number;
-  status: OrderStatus | "CREATED" | "ABANDONED";
-  orderId?: string;
-  filledShares: number;
-  error?: string;
+  /** That side's ask then. */
+  ask: number;
+  /** The place among the round's retries it would have had (1 = the first). */
+  nth: number;
+  sent: false;
+  /** "off" retryMax 0, "limit" the round's retryMax already used. */
+  skip: "off" | "limit";
 }
 /** Summary of the round's latest frame; never restored across a restart. */
 export interface LeadQuote {
@@ -245,13 +186,10 @@ export interface LeadRound {
   config: BinanceLeadConfig;
   status: "waiting_start" | "waiting_next_round" | "running" | "ended";
   reason: string;
-  /** The round's first buy, then at most its rest order (after a FAK) or its
-   * retry (retryReverse). Never both: the rest follows a FAK short of its
-   * shares, the retry only a 0-share miss with no rest. */
+  /** The round's buys in order: its first buy, then its retries (each sent
+   * only after the one before ended with 0 shares). */
   stages: LeadStage[];
   retryShadow?: LeadRetryShadow;
-  exitFirst?: LeadExitFirst;
-  exit?: LeadExitOrder;
   latest?: LeadQuote;
 }
 export interface BinanceLeadState {
@@ -270,8 +208,8 @@ export interface BinanceLeadOptions {
 export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze({
   instanceId: "binance-lead", assetId: "btc", revision: "1", shares: 5, thresholdBp: 2, windowMs: 250,
   limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_VENUES], tokyoRelay: true,
-  directVenues: [...LEAD_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 0, restShadow: true, entryOrder: "fak", regimePause: false, edgeSizing: false, exitOnReverse: false, minEdge: null,
-  retryReverse: false, retryReverseBp: 3, maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
+  directVenues: [...LEAD_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, edgeSizing: false, minEdge: null,
+  retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
 /** Every config field; anything else in a saved config (retired settings) is dropped. */
 const CONFIG_KEYS = [...Object.keys(BINANCE_LEAD_DEFAULTS), "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
@@ -284,10 +222,6 @@ const WIDE_SUM = 1.05;
 const MAX_LIMIT = 0.99;
 /** How long after a stage's decision its side's ask is watched for going away. */
 export const ASK_GONE_WATCH_SEC = 10;
-/** The shadow rest window after a missed FAK's reply. */
-export const REST_SHADOW_SEC = 5;
-/** A rest is placed only with this much of the round left beyond its hold. */
-const REST_MARGIN_SEC = 5;
 /** A timed cancel not yet confirmed is re-sent after this long. */
 const CANCEL_RETRY_SEC = 1;
 /** An order whose cancel the venue refused is UNKNOWN until account recovery
@@ -297,15 +231,6 @@ const CANCEL_RETRY_SEC = 1;
 const UNKNOWN_CANCEL_RETRY_SEC = 30;
 const cancelDue = (stage: LeadStage, now: number) => stage.cancelRequestedAt === undefined
   || now - stage.cancelRequestedAt >= (stage.status === "UNKNOWN" ? UNKNOWN_CANCEL_RETRY_SEC : CANCEL_RETRY_SEC);
-/** A rest is placed within this long of the FAK's miss, or not at all. */
-const REST_LATE_SEC = 2;
-/** A reverse signal this soon after the fill's update is the same move, not a turn. */
-const EXIT_AFTER_SEC = 0.5;
-/** Exit on the first reverse signal: the sell's limit under the held side's
- * bid (it takes the bid and the levels down to this), as the backtest. */
-export const EXIT_PREMIUM = 0.08;
-/** No exit this close to the close (the backtest stops at R + 295). */
-const EXIT_LAST_SEC = 5;
 /** Shadow regime pause (user 2026-11-15, records only): a round's order whose
  * signal came with more than REGIME_PAUSE_SIGNALS of its venue's signals, or a
  * 1 s return std above REGIME_PAUSE_VOL_BP, in the 300 s before it would have
@@ -348,12 +273,19 @@ export function leadFairValue(signal: Pick<LeadSignalRecord, "price" | "openMean
   const up = normalCdf(Math.log(signal.price / signal.openMean60) / sd);
   return signal.direction === "UP" ? up : 1 - up;
 }
-/** The round's buy that holds its position: a retry once it bought (the first
- * buy then got nothing, by the retry's rule), else the first buy. The exit
- * judges reverse signals against this side and sells this token. */
+/** The round's buy that holds its position: the one that got shares (a retry
+ * is only sent after the buys before it got none), else the first buy. */
 export function heldBuy(round: Pick<LeadRound, "stages">): LeadStage | undefined {
-  const retry = round.stages.find(stage => stage.kind === "retry");
-  return retry && retry.filledShares > EPS ? retry : round.stages[0];
+  return round.stages.find(stage => stage.filledShares > EPS) ?? round.stages[0];
+}
+/** A retry's place among the round's retries, from its client id (":retry"
+ * of an older engine is 1); 0 for the first buy. */
+export function retryNumber(stage: Pick<LeadStage, "kind" | "clientOrderId">): number {
+  if (stage.kind !== "retry") return 0;
+  // An older engine's :rest (restored as a retry) was the round's second buy.
+  if (stage.clientOrderId.endsWith(":rest")) return 1;
+  const match = /:retry(\d*)$/.exec(stage.clientOrderId);
+  return match ? Number(match[1] || 1) : 0;
 }
 /** The shares the edge picks (undefined edge: the configured shares). */
 export function edgeShares(edge: number | undefined, configured: number): number {
@@ -403,9 +335,10 @@ export function leadShares(configured: number, price: number): number {
   return shares;
 }
 
-/** The FAK limits a round can send on each side, for signing ahead: every ask
- * the strategy would buy (one tick up to maxAsk) gives leadLimitPrice(ask), at
- * leadShares(shares). 0.01 tick, cap 0.80: 80 prices a side. */
+/** The limits a round can send on each side, for signing ahead: every ask the
+ * strategy would buy (one tick up to maxAsk) gives leadLimitPrice(ask), at
+ * leadShares(shares). The same list serves both tokens, so a retry on the
+ * other side finds its limit signed too. 0.01 tick, cap 0.80: 80 prices a side. */
 export function presignPrices(config: Pick<BinanceLeadConfig, "maxAsk" | "limitPremium" | "shares"> & Partial<Pick<BinanceLeadConfig, "edgeSizing">>,
   tickSize: number) {
   if (!(tickSize > 0)) return [];
@@ -422,8 +355,13 @@ export function presignPrices(config: Pick<BinanceLeadConfig, "maxAsk" | "limitP
     sizes: [...new Set(tiers.map(n => leadShares(n, price)))] }));
 }
 
-export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {}): BinanceLeadConfig {
+/** `legacy`: a config an older engine or console stored (a published file, the
+ * saved strategy state). Its restAfterMissSec 0 meant a FAK with no rest; every
+ * buy is a GTC now, so it reads as the default hold instead of being refused.
+ * New input (a draft, a live update) stays strict. */
+export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {}, options: { legacy?: boolean } = {}): BinanceLeadConfig {
   const merged: Record<string, unknown> = { ...clone(BINANCE_LEAD_DEFAULTS), ...clone(input) };
+  if (options.legacy && merged.restAfterMissSec === 0) merged.restAfterMissSec = BINANCE_LEAD_DEFAULTS.restAfterMissSec;
   const config = Object.fromEntries(CONFIG_KEYS.filter(key => merged[key] !== undefined)
     .map(key => [key, merged[key]])) as unknown as BinanceLeadConfig;
   if (typeof config.instanceId !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(config.instanceId)
@@ -453,21 +391,19 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
     throw new Error("openBandBp must be in [0, 1000]");
   }
   if (!OPEN_LINES.includes(config.openLine)) throw new Error(`openLine must be one of ${OPEN_LINES.join(", ")}`);
-  if (!finite(config.restAfterMissSec) || config.restAfterMissSec < 0 || config.restAfterMissSec > 30) {
-    throw new Error("restAfterMissSec must be in [0, 30]");
+  // The GTC's remainder is cancelled after restAfterMissSec: 0 would rest it to the close.
+  if (!finite(config.restAfterMissSec) || !(config.restAfterMissSec > 0) || config.restAfterMissSec > 30) {
+    throw new Error("restAfterMissSec must be in (0, 30]");
   }
-  if (typeof config.restShadow !== "boolean") throw new Error("restShadow must be true or false");
-  if (!ENTRY_ORDERS.includes(config.entryOrder)) throw new Error(`entryOrder must be one of ${ENTRY_ORDERS.join(", ")}`);
   if (typeof config.regimePause !== "boolean") throw new Error("regimePause must be true or false");
   if (typeof config.edgeSizing !== "boolean") throw new Error("edgeSizing must be true or false");
-  if (typeof config.exitOnReverse !== "boolean") throw new Error("exitOnReverse must be true or false");
   if (config.minEdge !== null && !(finite(config.minEdge) && config.minEdge >= -1 && config.minEdge <= 1)) {
     throw new Error("minEdge must be null or in [-1, 1]");
   }
-  if (typeof config.retryReverse !== "boolean") throw new Error("retryReverse must be true or false");
-  if (!positive(config.retryReverseBp) || config.retryReverseBp > 10) throw new Error("retryReverseBp must be in (0, 10]");
-  // The GTC's remainder is cancelled after restAfterMissSec: 0 would rest it to the close.
-  if (config.entryOrder === "gtc" && !(config.restAfterMissSec > 0)) throw new Error("entryOrder gtc needs restAfterMissSec > 0");
+  if (!Number.isInteger(config.retryMax) || config.retryMax < 0 || config.retryMax > RETRY_MAX) {
+    throw new Error(`retryMax must be an integer in [0, ${RETRY_MAX}]`);
+  }
+  if (typeof config.retrySameDirNoBand !== "boolean") throw new Error("retrySameDirNoBand must be true or false");
   for (const key of ["roundBudgetUsd", "totalBudgetUsd"] as const) {
     if (config[key] !== undefined && !positive(config[key])) throw new Error(`${key} must be positive when supplied`);
   }
@@ -491,7 +427,6 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   private latestNow?: number;
   private readonly roundsByMarket = new Map<string, LeadRound>();
   private readonly stagesByClient = new Map<string, { round: LeadRound; stage: LeadStage }>();
-  private readonly exitsByClient = new Map<string, { round: LeadRound; exit: LeadExitOrder }>();
   private readonly workingRounds = new Map<string, LeadRound>();
   private readonly createdStages = new Map<string, LeadStage>();
   /** Rounds whose reason currently shows a pause/risk block. */
@@ -510,17 +445,6 @@ export class BinanceLeadStrategy implements StrategyPlugin {
         // A signal is gone by the time the process is back: never replay it.
         for (const stage of round.stages) if (stage.status === "CREATED") {
           stage.status = "ABANDONED"; stage.error = "重启时意图尚未提交，信号已过期，已放弃";
-          if (round.status !== "ended") round.reason = BinanceLeadStrategy.roundReason(round);
-          this.pendingSave = true;
-        }
-        // An exit sell not yet handed to the core is never sent late (the
-        // core adopts it back if it was signed before the process died).
-        if (round.exitFirst?.waiting) {
-          delete round.exitFirst.waiting; round.exitFirst.skip = "restart";
-          this.pendingSave = true;
-        }
-        if (round.exit?.status === "CREATED") {
-          round.exit.status = "ABANDONED"; round.exit.error = "重启时卖单尚未提交，已放弃";
           if (round.status !== "ended") round.reason = BinanceLeadStrategy.roundReason(round);
           this.pendingSave = true;
         }
@@ -543,7 +467,6 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       if (!marketIds.has(round.marketId)) continue;
       this.roundsByMarket.delete(round.marketId); this.workingRounds.delete(round.marketId); this.blockNoted.delete(round.marketId);
       for (const stage of round.stages) { this.stagesByClient.delete(stage.clientOrderId); this.createdStages.delete(stage.clientOrderId); }
-      if (round.exit) this.exitsByClient.delete(round.exit.clientOrderId);
     }
     this.state.rounds = kept;
     this.save();
@@ -557,10 +480,6 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   /** The stage that placed this order and its round, without cloning. Callers must not mutate it. */
   stageFor(clientOrderId: string): Readonly<{ round: Readonly<LeadRound>; stage: Readonly<LeadStage> }> | undefined {
     return this.stagesByClient.get(clientOrderId);
-  }
-  /** The exit sell (exitOnReverse) with this client id and its round, without cloning. Callers must not mutate it. */
-  exitFor(clientOrderId: string): Readonly<{ round: Readonly<LeadRound>; exit: Readonly<LeadExitOrder> }> | undefined {
-    return this.exitsByClient.get(clientOrderId);
   }
   /** The running round's config without cloning the state. Callers must not mutate it. */
   activeRoundConfig(now: number): Readonly<BinanceLeadConfig> | undefined {
@@ -635,15 +554,6 @@ export class BinanceLeadStrategy implements StrategyPlugin {
         changed = true;
       }
     }
-    // The exit sell: refused before the core recorded it, or abandoned.
-    const exitIndexed = event.kind === "error" && event.clientOrderId ? this.exitsByClient.get(event.clientOrderId) : undefined;
-    if (exitIndexed && event.kind === "error") {
-      const { exit } = exitIndexed;
-      if (exit.error !== event.message) { exit.error = event.message; changed = true; }
-      if (exit.status === "CREATED" && event.code === "order_not_submitted") { exit.status = "REJECTED"; changed = true; }
-      if (event.code === "order_abandoned" && activeOrder(exit.status)) { exit.status = "ABANDONED"; changed = true; }
-      if (exitIndexed.round.status !== "ended") exitIndexed.round.reason = BinanceLeadStrategy.roundReason(exitIndexed.round);
-    }
     if (event.kind === "error" && event.clientOrderId) {
       const indexed = this.stagesByClient.get(event.clientOrderId);
       if (indexed && indexed.stage.error !== event.message) { indexed.stage.error = event.message; changed = true; }
@@ -670,26 +580,21 @@ export class BinanceLeadStrategy implements StrategyPlugin {
 
     const actions: StrategyAction[] = [];
     for (const round of this.workingRounds.values()) {
-      // A rest order's or the GTC's hold is up: pull what still rests (the
+      // Any buy of the round whose hold is up: pull what still rests (the
       // ended branch below keeps retrying once the round is over).
-      // The second stage once there is one (a rest, or a retry after the GTC ended).
-      const rest = round.stages[1] ?? (round.stages[0]?.kind === "gtc" ? round.stages[0] : undefined);
-      if (rest && context.now < round.endsAt && rest.cancelAt !== undefined && context.now >= rest.cancelAt
-        && hasRemainder(rest) && !context.account.quarantinedOrderIds?.includes(rest.orderId!) && cancelDue(rest, context.now)) {
-        rest.cancelRequestedAt = context.now; changed = true;
-        actions.push({ kind: "cancel", orderId: rest.orderId! });
+      if (context.now < round.endsAt) {
+        for (const stage of round.stages) {
+          if (stage.cancelAt === undefined || context.now < stage.cancelAt || !hasRemainder(stage)
+            || context.account.quarantinedOrderIds?.includes(stage.orderId!) || !cancelDue(stage, context.now)) continue;
+          stage.cancelRequestedAt = context.now; changed = true;
+          actions.push({ kind: "cancel", orderId: stage.orderId! });
+        }
       }
       if (this.restoredWaitingMarkets.delete(round.marketId) && round.startsAt < context.now) {
         round.status = "waiting_next_round"; round.reason = "重启时已错过本场开始，等待下一场"; changed = true;
       }
       if (context.now >= round.endsAt) {
-        // A decided exit still waiting at the close is given up.
-        if (round.exitFirst?.waiting) { delete round.exitFirst.waiting; round.exitFirst.skip = "too_late"; changed = true; }
         if (round.status !== "ended") { round.status = "ended"; round.reason = "本场已结束，处理余单与结算"; round.latest = undefined; changed = true; }
-        // An exit still CREATED at the close never reached the core: it is not sent late.
-        if (round.exit?.status === "CREATED" && !knownClients.has(round.exit.clientOrderId)) {
-          round.exit.status = "ABANDONED"; round.exit.error ??= "场次已结束，未提交的卖单已放弃"; changed = true;
-        }
         let working = false;
         const quarantined = new Set(context.account.quarantinedOrderIds ?? []);
         for (const stage of round.stages) {
@@ -713,19 +618,6 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       }
       // The book in force is tracked while paused or blocked too.
       if (event.kind === "book") changed = this.updateLatest(round, event, context.now) || changed;
-      // A decided exit waiting for the round's buy to finish, a block to lift or a bid.
-      if (round.exitFirst?.waiting) {
-        const exit = this.sendExit(round, context);
-        if (exit.changed) changed = true;
-        if (exit.order) actions.push({ kind: "submit", order: exit.order });
-      }
-      // Exit on the first reverse signal: recorded always; sold with exitOnReverse.
-      if (event.kind === "lead") {
-        const exit = this.decideExit(round, event, context);
-        if (exit.changed) changed = true;
-        if (exit.order) actions.push({ kind: "submit", order: exit.order });
-        for (const orderId of exit.cancels ?? []) actions.push({ kind: "cancel", orderId });
-      }
       const marketBlocked = context.account.risk.blockedMarketIds?.includes(round.marketId) === true;
       const blocked = this.state.paused ? "已暂停新增交易"
         : marketBlocked ? "本场订单等待交易所确认"
@@ -735,20 +627,11 @@ export class BinanceLeadStrategy implements StrategyPlugin {
         continue;
       }
       if (this.blockNoted.delete(round.marketId) && !round.stages.length) round.reason = WAITING;
-      const restDecision = this.decideRest(round, context, knownClients);
-      if (restDecision) {
-        round.stages.push(restDecision.stage);
-        round.reason = BinanceLeadStrategy.roundReason(round);
-        this.indexStage(round, restDecision.stage);
-        changed = true;
-        actions.push({ kind: "submit", order: restDecision.order });
-        continue;
-      }
       if (event.kind !== "lead") continue;
       const seenAt = event.receivedAtUnix;
       if (!(round.startsAt <= seenAt && seenAt < round.endsAt)) continue;
-      // One order per round, filled or not (backtest retry=False), unless a
-      // 0-share miss is followed by a reverse signal (retryReverse).
+      // One position a round: after a buy, only a retry (retryMax) once the
+      // latest buy got nothing.
       if (round.stages.length) {
         const retry = this.decideRetry(round, event, context, knownClients);
         if (retry.changed) changed = true;
@@ -773,16 +656,19 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     return actions;
   }
 
-  /** Rules 4-5 for one signal; writes the skip reason when nothing is placed. */
+  /** Rules 4-5 for one signal; writes the skip reason when nothing is placed.
+   * `retry` is the place among the round's retries (0 = the first buy). */
   private decide(round: LeadRound, event: LeadEvent, context: StrategyContext, knownClients: ReadonlySet<string>,
-    retry = false): { stage: LeadStage; order: Omit<OrderRequest, "strategyId"> } | undefined {
+    retry = 0): { stage: LeadStage; order: Omit<OrderRequest, "strategyId"> } | undefined {
     const config = round.config;
     const sinceOpen = event.receivedAtUnix - round.startsAt;
     if (!(sinceOpen >= config.fromSec && sinceOpen < config.toSec)) {
       round.reason = `信号在开盘后 ${sinceOpen.toFixed(1)} 秒，不在本场 [${config.fromSec}, ${config.toSec}) 秒内`;
       return undefined;
     }
-    if (config.openBandBp > 0) {
+    // retrySameDirNoBand: a retry in the first buy's direction skips the band.
+    const bandFree = retry > 0 && config.retrySameDirNoBand && event.direction === round.stages[0]?.direction;
+    if (config.openBandBp > 0 && !bandFree) {
       // The open must be this round's: the detector keys it by trade time.
       const mean = config.openLine === "mean60";
       const open = mean ? event.openMean60 : event.openPrice;
@@ -833,7 +719,8 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       round.reason = "交易所规则暂不可用"; return undefined;
     }
     const price = leadLimitPrice(ask, config.limitPremium, instrument.tickSize);
-    // A FAK under the ask cannot fill: keep the round's attempt for a later signal.
+    // A limit under the ask (capped at MAX_LIMIT) would only rest: keep the
+    // round's attempt for a later signal.
     if (price < ask - EPS) { round.reason = `卖价 ${ask} 高于最高限价 ${MAX_LIMIT}，等下一个信号`; return undefined; }
     const fair = leadFairValue(event, round.endsAt - event.receivedAtUnix);
     const edge = fair === undefined ? undefined : fair - price - TAKER_FEE_RATE * price * (1 - price);
@@ -851,11 +738,10 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       round.reason = "数量或限价不符合交易所规则"; return undefined;
     }
     const { kind: _kind, assetId: _assetId, ...signal } = event;
-    // A retry is sent as the round's entry order kind (a GTC rests and is pulled
-    // after restAfterMissSec like the first buy; a FAK ends at once) under its
-    // own client id. Its kind marks it; orderIntent and the cancel path read it.
-    const stage: LeadStage = { ...(retry ? { kind: "retry" as const } : config.entryOrder === "gtc" ? { kind: "gtc" as const } : {}),
-      direction, tokenId, clientOrderId: `${this.state.instanceId}:${round.marketId}:${retry ? "retry" : "1"}`,
+    // A retry is a GTC like the first buy, pulled after restAfterMissSec, under
+    // its own client id.
+    const stage: LeadStage = { kind: retry ? "retry" : "gtc",
+      direction, tokenId, clientOrderId: `${this.state.instanceId}:${round.marketId}:${retry ? `retry${retry}` : "1"}`,
       price, shares, createdAt: context.now, status: "CREATED", filledShares: 0,
       signal: { ...signal }, askAtSignal: ask,
       ...(fair !== undefined && edge !== undefined ? { fair, edge, edgeShares: sized } : {}) };
@@ -871,163 +757,46 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     return funded;
   }
 
-  /** The first opposite signal after the round held shares (from
-   * EXIT_AFTER_SEC after the first fill, until EXIT_LAST_SEC before the
-   * close): record the held side's bid; with exitOnReverse, sell what the
-   * round holds (sendExit). Once per round. A GTC or rest remainder still
-   * resting is cancelled first and the sell waits until no buy of the round
-   * is working: the remainder rests at or above the bid it would sell into. */
-  private decideExit(round: LeadRound, event: LeadEvent, context: StrategyContext):
-    { changed: boolean; order?: Omit<OrderRequest, "strategyId">; cancels?: string[] } {
-    if (round.exitFirst !== undefined) return { changed: false };
-    const buy = heldBuy(round);
-    if (!buy) return { changed: false };
-    const held = round.stages.reduce((total, stage) => total + stage.filledShares, 0);
-    const first = round.stages.map(stage => stage.firstFillAt).filter(finite).sort((a, b) => a - b)[0];
-    const seen = event.receivedAtUnix;
-    if (!(held > EPS) || first === undefined || event.direction === buy.direction
-      || seen < first + EXIT_AFTER_SEC || seen >= round.endsAt - EXIT_LAST_SEC) return { changed: false };
-    const bid = buy.direction === "UP" ? round.latest?.upBid : round.latest?.downBid;
-    const record: LeadExitFirst = { at: seen, bid: unitPrice(bid) ? bid : null, shares: held, sent: false };
-    if (positive(event.openMean60) && positive(event.price)) {
-      record.leadBp = Math.log(event.price / event.openMean60) * 1e4 * (buy.direction === "UP" ? 1 : -1);
-    }
-    round.exitFirst = record;
-    if (!round.config.exitOnReverse) { record.skip = "off"; return { changed: true }; }
-    record.waiting = true;
-    // A resting GTC or rest remainder would buy the side just sold: end its hold
-    // now. One still being accepted (no orderId yet) gets cancelAt = now so the
-    // working-rounds cancel path pulls it the moment its id arrives (recordOrder
-    // only sets cancelAt when undefined).
-    const cancels: string[] = [];
-    for (const stage of round.stages) {
-      const resting = stage.kind === "gtc" || stage.kind === "rest" || (stage.kind === "retry" && round.config.entryOrder === "gtc");
-      if (!resting || !(activeOrder(stage.status) && stage.filledShares < stage.shares - EPS)) continue;
-      stage.cancelAt = Math.min(stage.cancelAt ?? context.now, context.now);
-      if (!stage.orderId || context.account.quarantinedOrderIds?.includes(stage.orderId) || !cancelDue(stage, context.now)) continue;
-      stage.cancelRequestedAt = context.now;
-      cancels.push(stage.orderId);
-    }
-    return { changed: true, cancels, order: this.sendExit(round, context).order };
-  }
-
-  /** The exit sell once decided (exitFirst.waiting): one FAK SELL of what the
-   * round holds (its fills, capped by the position, floored to 0.01) at the
-   * held side's bid then - EXIT_PREMIUM, rounded up to the tick. Keeps waiting
-   * while a buy of the round works or its market is blocked; gives up
-   * EXIT_LAST_SEC before the close. Not sent while the strategy is paused,
-   * the account halted (other than by the daily loss limit, which still lets
-   * a sell reduce risk), without a bid or the venue's rules, or under the
-   * venue's minimum size. */
-  private sendExit(round: LeadRound, context: StrategyContext): { changed: boolean; order?: Omit<OrderRequest, "strategyId"> } {
-    const record = round.exitFirst;
-    const buy = heldBuy(round);
-    if (!record?.waiting || !buy || round.exit) return { changed: false };
-    const skip = (why: string) => { delete record.waiting; record.skip = why; return { changed: true }; };
-    const working = round.stages.some(stage => activeOrder(stage.status) && stage.filledShares < stage.shares - EPS);
-    const blocked = context.account.risk.blockedMarketIds?.includes(round.marketId) === true;
-    // Account recovery (a feed reset or a reconnect) passes; a hard halt does not.
-    const recovering = context.account.risk.halted && context.account.risk.reason === "账户恢复中";
-    const bid = buy.direction === "UP" ? round.latest?.upBid : round.latest?.downBid;
-    if (context.now >= round.endsAt - EXIT_LAST_SEC) {
-      return skip(working ? "buy_working" : blocked || recovering ? "market_blocked" : !unitPrice(bid) ? "no_bid" : "too_late");
-    }
-    if (this.state.paused) return skip("paused");
-    if (context.account.risk.halted && !recovering && context.account.risk.reason !== "daily loss limit") return skip("halted");
-    // Wait for the buy to end, the block to lift and a book with the held side's bid.
-    if (working || blocked || recovering || !unitPrice(bid)) return { changed: false };
-    const instrument = context.markets.find(m => m.id === round.marketId)?.instruments.find(i => i.tokenId === buy.tokenId);
-    if (!instrument || !positive(instrument.tickSize) || !positive(instrument.minOrderSize)) return skip("no_rules");
-    // What the round bought, capped by what the account holds of the token.
-    const held = round.stages.reduce((total, stage) => total + stage.filledShares, 0);
-    const position = context.account.positions.find(p => p.tokenId === buy.tokenId)?.shares ?? 0;
-    const shares = Math.floor(Math.min(held, position) * 100 + 1e-6) / 100;
-    if (shares < instrument.minOrderSize - EPS) return skip("below_min_size");
-    const decimals = Math.max(0, Math.ceil(-Math.log10(instrument.tickSize) - 1e-9));
-    const limit = Number(Math.max(instrument.tickSize,
-      Math.ceil((bid - EXIT_PREMIUM) / instrument.tickSize - 1e-9) * instrument.tickSize).toFixed(decimals));
-    const exit: LeadExitOrder = { tokenId: buy.tokenId, clientOrderId: `${this.state.instanceId}:${round.marketId}:exit`,
-      price: limit, shares, createdAt: context.now, status: "CREATED", filledShares: 0 };
-    round.exit = exit;
-    delete record.waiting;
-    record.sent = true;
-    this.exitsByClient.set(exit.clientOrderId, { round, exit });
-    if (round.status === "running") round.reason = BinanceLeadStrategy.exitReason(exit);
-    return { changed: true, order: { clientOrderId: exit.clientOrderId, assetId: round.assetId, marketId: round.marketId,
-      roundId: round.roundId, tokenId: exit.tokenId, direction: "SELL", price: limit, shares, timeInForce: "FAK", postOnly: false } };
-  }
-
-  /** Retry on a reverse signal (retryReverse). Judged only when the round's
-   * one buy ended with no shares (CANCELLED / REJECTED / ABANDONED, nothing
-   * working), no rest order was placed, no retry yet, and nothing was sold.
-   * A reverse signal is recorded on round.retryShadow (the first judged one,
-   * replaced by later ones until a retry is sent); with retryReverse on, one
-   * whose pre-move price sits in [-retryReverseBp, 0) bp of the open line goes
-   * through decide() as the round's retry. A signal decide() declines (window,
-   * band, book, maxAsk, regime, minEdge, budget, cash) does not use it up. */
+  /** Retry after a miss (retryMax). Judged only once the round's latest buy
+   * ended with no shares (CANCELLED / REJECTED / ABANDONED, nothing of it
+   * working) and the core has settled it: a cancel it is still reconciling can
+   * still take a fill that raced it, and buying again then would hold two
+   * sides. The next signal, either direction, then goes through decide() as
+   * the round's next retry; one decide() declines (window, band, book, maxAsk,
+   * regime, minEdge, budget, cash) does not use a try up. With no try left
+   * (retryMax, or 0) the first such signal is recorded once (retryShadow). */
   private decideRetry(round: LeadRound, event: LeadEvent, context: StrategyContext, knownClients: ReadonlySet<string>):
     { changed: boolean; decision?: { stage: LeadStage; order: Omit<OrderRequest, "strategyId"> } } {
-    const first = round.stages[0];
     const config = round.config;
-    if (!first || round.stages.length !== 1 || round.retryShadow?.sent || round.exit || round.exitFirst?.sent
-      || event.direction === first.direction) return { changed: false };
-    if (first.filledShares > EPS || !["CANCELLED", "REJECTED", "ABANDONED"].includes(first.status)) return { changed: false };
-    // A cancel the core is still reconciling can still take a fill that raced
-    // it (core.ts keeps reconciliationPending and the reservation): buying the
-    // other side then would hold both. Wait until it is settled.
-    const core = context.account.orders.find(order => order.clientOrderId === first.clientOrderId);
-    if (core && (core.reconciliationPending === true || core.reservedUsd > EPS || core.filledShares > EPS)) return { changed: false };
-    const line = config.openLine === "mean60" ? event.openMean60 : event.openPrice;
-    if (!positive(line) || !positive(event.refPrice) || Math.floor(event.tradeTimeMs / 300_000) * 300 !== round.startsAt) {
+    const latest = round.stages[round.stages.length - 1];
+    if (!latest) return { changed: false };
+    // Any shares anywhere in the round: it holds a position and is done.
+    if (round.stages.some(stage => stage.filledShares > EPS)) return { changed: false };
+    if (!["CANCELLED", "REJECTED", "ABANDONED"].includes(latest.status)) return { changed: false };
+    // The core's view of the round, not only the latest buy (review 2026-11-30):
+    // an earlier buy's cancel can reopen for reconciliation (a late WS cancel),
+    // an order may still be active or reserved, or the account may already hold
+    // shares the strategy has not seen yet. Any of these: no further buy.
+    const tokens = new Set([round.upTokenId, round.downTokenId]);
+    if (context.account.orders.some(order => tokens.has(order.tokenId) && order.direction === "BUY"
+      && (activeOrder(order.status) || order.reconciliationPending === true || order.reservedUsd > EPS || order.filledShares > EPS))) {
       return { changed: false };
     }
-    const preBp = Math.log(event.refPrice / line) * 1e4 * (event.direction === "UP" ? 1 : -1);
-    const ask = event.direction === "UP" ? round.latest?.upAsk : round.latest?.downAsk;
-    const record: LeadRetryShadow = { at: event.receivedAtUnix, direction: event.direction, preBp,
-      ask: unitPrice(ask) ? ask : null, sent: false };
-    const keep = (skip: NonNullable<LeadRetryShadow["skip"]>, reason?: string) => {
-      round.retryShadow = { ...record, skip, ...(reason ? { reason } : {}) };
+    if (context.account.positions.some(position => tokens.has(position.tokenId) && position.shares > EPS)) return { changed: false };
+    const nth = round.stages.length;                      // 1 = the first retry
+    if (nth > config.retryMax) {
+      if (round.retryShadow) return { changed: false };
+      const ask = event.direction === "UP" ? round.latest?.upAsk : round.latest?.downAsk;
+      if (!unitPrice(ask)) return { changed: false };
+      round.retryShadow = { at: event.receivedAtUnix, direction: event.direction, ask, nth,
+        sent: false, skip: config.retryMax > 0 ? "limit" : "off" };
       return { changed: true };
-    };
-    if (preBp >= 0) return keep("past_line");
-    if (preBp < -config.retryReverseBp - EPS) return keep("too_far");
-    if (!config.retryReverse) return keep("off");
-    // The first buy's reason is the round's until the retry is placed.
-    const before = round.reason;
-    const decision = this.decide(round, event, context, knownClients, true);
-    if (!decision) {
-      const why = round.reason;
-      round.reason = before;
-      return keep("gate", why);
     }
-    round.retryShadow = { ...record, sent: true };
+    // The previous buy's reason is the round's until this one is placed.
+    const before = round.reason;
+    const decision = this.decide(round, event, context, knownClients, nth);
+    if (!decision) { round.reason = before; return { changed: false }; }
     return { changed: true, decision };
-  }
-
-  /** The rest order after a missed FAK: the round's FAK ended (cancelled or
-   * rejected by the venue) short of its shares, the rest is on, there is time
-   * for its hold, and the remainder meets the venue minimum. Same token and
-   * limit, post-only GTC; budget and cash as any order. The caller already
-   * returned for a paused or blocked round. */
-  private decideRest(round: LeadRound, context: StrategyContext, knownClients: ReadonlySet<string>):
-    { stage: LeadStage; order: Omit<OrderRequest, "strategyId"> } | undefined {
-    const config = round.config;
-    const fak = round.stages[0];
-    if (!(config.restAfterMissSec > 0) || round.stages.length !== 1 || !fak || (fak.kind ?? "fak") !== "fak"
-      || fak.restDecided || fak.missedAt === undefined || round.exit
-      || (round.config.exitOnReverse && round.exitFirst !== undefined)) return undefined;
-    // Only right after the miss (a pause or block that held it longer lets it go)
-    // and decided once: a later event never places it late.
-    if (context.now - fak.missedAt > REST_LATE_SEC) return undefined;
-    fak.restDecided = true;
-    const remaining = Number((fak.shares - fak.filledShares).toFixed(6));
-    if (!(remaining > EPS) || round.endsAt - context.now < config.restAfterMissSec + REST_MARGIN_SEC) return undefined;
-    const instrument = context.markets.find(m => m.id === round.marketId)?.instruments.find(i => i.tokenId === fak.tokenId);
-    if (!instrument || !positive(instrument.tickSize) || !this.validSizeAndPrice(instrument, remaining, fak.price)) return undefined;
-    const stage: LeadStage = { kind: "rest", direction: fak.direction, tokenId: fak.tokenId,
-      clientOrderId: `${this.state.instanceId}:${round.marketId}:rest`, price: fak.price, shares: remaining,
-      createdAt: context.now, status: "CREATED", filledShares: 0, signal: clone(fak.signal), askAtSignal: fak.askAtSignal };
-    return this.fund(round, stage, context, knownClients);
   }
 
   /** Fee reserve, round/total budget and cash for a new stage. */
@@ -1079,16 +848,9 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if ((yes && yes.assetId !== round.upTokenId) || (no && no.assetId !== round.downTokenId)) return false;
     const upAsk = yes?.ask, downAsk = no?.ask, upBid = yes?.bid, downBid = no?.bid;
     // The first frame after the signal where the ask we bought at is gone: a
-    // missed FAK was late by (its ACK - this frame). Watched ASK_GONE_WATCH_SEC.
+    // missed buy was late by (its ACK - this frame). Watched ASK_GONE_WATCH_SEC.
     let askGone = false;
-    const stage = round.stages[0];
-    // Shadow rest: with the rest off, the first frame within REST_SHADOW_SEC of
-    // the miss whose ask on this side is back at or under the FAK's limit.
-    if (stage && round.config.restShadow && !(round.config.restAfterMissSec > 0) && stage.missedAt !== undefined
-      && stage.restShadowFillAt === undefined && receivedAt > stage.missedAt && receivedAt <= stage.missedAt + REST_SHADOW_SEC) {
-      const ask = (stage.direction === "UP" ? yes : no)?.ask;
-      if (unitPrice(ask) && ask <= stage.price + EPS) { stage.restShadowFillAt = receivedAt; askGone = true; }
-    }
+    const stage = round.stages[round.stages.length - 1];
     if (stage && stage.askGoneAtUnix === undefined && receivedAt > stage.signal.receivedAtUnix
       && receivedAt <= stage.createdAt + ASK_GONE_WATCH_SEC) {
       const side = stage.direction === "UP" ? yes : no;
@@ -1151,9 +913,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   private orderIntent(round: LeadRound, stage: LeadStage): Omit<OrderRequest, "strategyId"> {
     return { clientOrderId: stage.clientOrderId, assetId: round.assetId, marketId: round.marketId, roundId: round.roundId,
       tokenId: stage.tokenId, direction: "BUY", price: stage.price, shares: stage.shares,
-      ...(stage.kind === "rest" ? { timeInForce: "GTC" as const, postOnly: true }
-        : stage.kind === "gtc" || (stage.kind === "retry" && round.config.entryOrder === "gtc")
-          ? { timeInForce: "GTC" as const, postOnly: false } : { timeInForce: "FAK" as const, postOnly: false }),
+      timeInForce: "GTC", postOnly: false,
       ...(round.config.roundBudgetUsd === undefined ? {} : { roundBudgetUsd: round.config.roundBudgetUsd }) };
   }
   private validSizeAndPrice(instrument: Instrument, shares: number, price: number): boolean {
@@ -1161,8 +921,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       && Math.abs(price / instrument.tickSize - Math.round(price / instrument.tickSize)) < 1e-6;
   }
   private recordOrder(order: OrderRecord): boolean {
-    if (order.strategyId !== this.id) return false;
-    if (order.direction === "SELL") return this.recordExit(order);
+    if (order.strategyId !== this.id || order.direction === "SELL") return false;
     const indexed = this.stagesByClient.get(order.clientOrderId) ?? this.adoptOrder(order);
     if (!indexed) return false;
     const { round, stage } = indexed;
@@ -1181,13 +940,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (stage.firstFillAt === undefined && stage.filledShares > EPS) {
       stage.firstFillAt = finite(order.updatedAt) ? order.updatedAt : this.lastNow;
     }
-    if ((stage.kind ?? "fak") === "fak" && stage.missedAt === undefined && ["CANCELLED", "REJECTED"].includes(stage.status)
-      && stage.filledShares < stage.shares - EPS) {
-      // The miss starts the rest (or its shadow) from the venue's reply.
-      stage.missedAt = finite(order.venueReplyAt) ? order.venueReplyAt : finite(order.updatedAt) ? order.updatedAt : this.lastNow;
-    }
-    const timed = stage.kind === "rest" || stage.kind === "gtc" || (stage.kind === "retry" && order.timeInForce === "GTC");
-    if (timed && stage.cancelAt === undefined && ["OPEN", "PARTIAL"].includes(stage.status)) {
+    if (stage.cancelAt === undefined && ["OPEN", "PARTIAL"].includes(stage.status)) {
       // The hold runs from the venue's acceptance.
       const accepted = finite(order.httpAckAt) ? order.httpAckAt : finite(order.updatedAt) ? order.updatedAt : this.lastNow;
       stage.cancelAt = accepted + round.config.restAfterMissSec;
@@ -1201,54 +954,28 @@ export class BinanceLeadStrategy implements StrategyPlugin {
    * before the strategy state was. The order is the round's one attempt. The
    * signal it came from is gone; its fields are zero, the ask is the limit. */
   private adoptOrder(order: OrderRecord): { round: LeadRound; stage: LeadStage } | undefined {
-    const match = /^(.+):([^:]+):(1|rest|retry)$/.exec(order.clientOrderId);
-    if (!match || match[1] !== this.state.instanceId) return undefined;
+    // An older engine's :rest (its post-only after a FAK) is the round's retry 1,
+    // as restore() reads it: adopted, so its hold runs and nothing is bought on top.
+    const match = /^(.+):([^:]+):(1|rest|retry[1-3]?)$/.exec(order.clientOrderId);
+    if (!match || match[1] !== this.state.instanceId || order.direction !== "BUY") return undefined;
     const round = this.roundsByMarket.get(match[2]!);
-    if (match[3] === "retry") return this.adoptRetry(round, order);
-    const rest = match[3] === "rest";
-    // A :1 GTC (not post-only) is the round's one GTC (entryOrder gtc).
-    const gtc = !rest && order.timeInForce === "GTC" && !order.postOnly;
-    // :1 only into an empty round; :rest only after the round's FAK, same token.
-    if (!round || order.direction !== "BUY" || round.stages.length !== (rest ? 1 : 0)
-      || (rest && (order.tokenId !== round.stages[0]!.tokenId || !order.postOnly))) return undefined;
+    if (!round) return undefined;
+    const retry = match[3] === "1" ? 0 : retryNumber({ kind: "retry", clientOrderId: order.clientOrderId });
+    // :1 only into an empty round; :retry<n> only as the round's n-th retry, so
+    // the count an adopted order implies can never exceed retryMax.
+    if (round.stages.length !== retry) return undefined;
     const direction = order.tokenId === round.upTokenId ? "UP" : order.tokenId === round.downTokenId ? "DOWN" : undefined;
     if (!direction) return undefined;
-    // Its hold from its creation: the venue's acceptance is not known any more.
-    const hold = round.config.restAfterMissSec > 0 ? round.config.restAfterMissSec : REST_SHADOW_SEC;
-    const stage: LeadStage = { ...(rest ? { kind: "rest" as const, cancelAt: order.createdAt + round.config.restAfterMissSec }
-      : gtc ? { kind: "gtc" as const, cancelAt: order.createdAt + hold } : {}),
+    const stage: LeadStage = { kind: retry ? "retry" : "gtc", cancelAt: order.createdAt + round.config.restAfterMissSec,
       direction, tokenId: order.tokenId, clientOrderId: order.clientOrderId,
       price: order.price, shares: order.shares, createdAt: order.createdAt, status: order.status, filledShares: order.filledShares,
       ...(order.orderId ? { orderId: order.orderId } : {}),
-      error: "重启时本场订单已在交易所记录中，策略记录丢失，按订单恢复",
+      error: retry ? "重启时再试的订单已在交易所记录中，策略记录丢失，按订单恢复"
+        : "重启时本场订单已在交易所记录中，策略记录丢失，按订单恢复",
       signal: { direction, price: 0, refPrice: 0, moveBp: 0, venue: "bybit", line: "direct", tradeId: 0, tradeTimeMs: 0,
         receivedAtUnix: order.createdAt, receivedAtMonoMs: 0 },
       askAtSignal: order.price };
     round.stages.push(stage);
-    this.indexStage(round, stage);
-    if (round.status === "ended") this.workingRounds.set(round.marketId, round);
-    this.noteAttempt(round, stage);
-    return { round, stage };
-  }
-  /** A :retry order the core holds without its stage: only after the round's
-   * first buy, on the other token, as a BUY. Its signal is gone; the record
-   * says it was sent so the round never sends another. */
-  private adoptRetry(round: LeadRound | undefined, order: OrderRecord): { round: LeadRound; stage: LeadStage } | undefined {
-    const first = round?.stages[0];
-    if (!round || !first || round.stages.length !== 1 || order.direction !== "BUY") return undefined;
-    const direction = order.tokenId === round.upTokenId ? "UP" : order.tokenId === round.downTokenId ? "DOWN" : undefined;
-    if (!direction || direction === first.direction) return undefined;
-    const timed = order.timeInForce === "GTC";
-    const stage: LeadStage = { kind: "retry", ...(timed ? { cancelAt: order.createdAt + round.config.restAfterMissSec } : {}),
-      direction, tokenId: order.tokenId, clientOrderId: order.clientOrderId,
-      price: order.price, shares: order.shares, createdAt: order.createdAt, status: order.status, filledShares: order.filledShares,
-      ...(order.orderId ? { orderId: order.orderId } : {}),
-      error: "重启时反向再试的订单已在交易所记录中，策略记录丢失，按订单恢复",
-      signal: { direction, price: 0, refPrice: 0, moveBp: 0, venue: "bybit", line: "direct", tradeId: 0, tradeTimeMs: 0,
-        receivedAtUnix: order.createdAt, receivedAtMonoMs: 0 },
-      askAtSignal: order.price };
-    round.stages.push(stage);
-    round.retryShadow = { at: order.createdAt, direction, preBp: 0, ask: null, sent: true };
     this.indexStage(round, stage);
     if (round.status === "ended") this.workingRounds.set(round.marketId, round);
     this.noteAttempt(round, stage);
@@ -1257,46 +984,20 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   private noteAttempt(round: LeadRound, _stage: LeadStage): void {
     if (round.status !== "ended") round.reason = BinanceLeadStrategy.roundReason(round);
   }
-  /** The round's order state; with a rest order, the FAK's plus the rest's. */
+  /** The round's buy state: its latest buy, named by its place (the first buy,
+   * or the n-th retry after a miss). */
   private static roundReason(round: LeadRound): string {
-    const stage = round.stages[0];
+    const stage = round.stages[round.stages.length - 1];
     if (!stage) return round.reason;
-    if (round.exit) return BinanceLeadStrategy.exitReason(round.exit);
-    if (stage.kind === "gtc" && round.stages[1]?.kind !== "retry") return BinanceLeadStrategy.gtcReason(stage);
-    const second = round.stages[1];
-    if (second?.kind === "retry") return `第一单没买到；反向再试：${BinanceLeadStrategy.retryReason(second)}`;
-    const text = BinanceLeadStrategy.fakReason(stage);
-    return second ? `${text}；挂单补单：${BinanceLeadStrategy.restReason(second)}` : text;
+    const text = BinanceLeadStrategy.buyReason(stage);
+    const nth = retryNumber(stage);
+    return nth ? `第 ${nth} 次再试（前 ${nth} 单没买到）：${text}` : text;
   }
-  /** The exit sell on the first reverse signal, once sent. */
-  private static exitReason(exit: LeadExitOrder): string {
-    const got = `${Number(exit.filledShares.toFixed(4))}/${exit.shares}`;
-    if (exit.status === "CREATED" || exit.status === "SUBMITTING" || exit.status === "OPEN")
-      return `反向信号，卖出 ${exit.shares} 股（限价 ${priceText(exit.price)}）`;
-    if (exit.status === "FILLED") return `反向信号，已卖出 ${got} 股`;
-    if (exit.status === "PARTIAL") return `反向信号，已卖出 ${got} 股，剩余持有到结算`;
-    if (exit.status === "UNKNOWN") return "反向信号卖单状态待确认";
-    if (exit.status === "ABANDONED") return "反向信号卖单已放弃，持有到结算";
-    if (exit.filledShares > EPS) return `反向信号，卖出 ${got} 股，剩余持有到结算`;
-    return "反向信号卖单没成交，持有到结算";
-  }
-  private static restReason(stage: LeadStage): string {
-    const got = `${Number(stage.filledShares.toFixed(4))}/${stage.shares}`;
-    if (stage.status === "CREATED" || stage.status === "SUBMITTING") return `在 ${priceText(stage.price)} 挂只挂单的买单`;
-    if (stage.status === "OPEN" || stage.status === "PARTIAL") {
-      return stage.filledShares > EPS ? `已成交 ${got} 股，到时撤掉剩余` : `买单挂在 ${priceText(stage.price)}，到时撤单`;
-    }
-    if (stage.status === "REJECTED") return /cross/i.test(stage.error ?? "") ? "卖价已回到限价以内，挂单被拒" : "挂单被拒";
-    if (stage.status === "FILLED") return `已买到 ${got} 股`;
-    if (stage.status === "UNKNOWN") return "状态待确认";
-    if (stage.status === "ABANDONED") return "意图已放弃";
-    return stage.filledShares > EPS ? `买到 ${got} 股，剩余已撤` : "没成交，已撤";
-  }
-  private static retryReason(stage: LeadStage): string {
+  private static buyReason(stage: LeadStage): string {
     const got = `${Number(stage.filledShares.toFixed(4))}/${stage.shares}`;
     const side = stage.direction === "UP" ? "涨" : "跌";
-    if (stage.status === "CREATED" || stage.status === "SUBMITTING") return `买${side}，已下单，等待成交回报`;
-    if (stage.status === "OPEN") return `买${side}，挂在 ${priceText(stage.price)}，到时撤单`;
+    if (stage.status === "CREATED" || stage.status === "SUBMITTING") return `买${side}，已下单（限价单），等待成交回报`;
+    if (stage.status === "OPEN") return `买${side}，未立即成交，挂在 ${priceText(stage.price)}，到时撤单`;
     if (stage.status === "PARTIAL") return `买${side}，已买到 ${got} 股，剩余挂着，到时撤单`;
     if (stage.status === "ABANDONED") return `买${side}，意图已放弃`;
     if (stage.status === "REJECTED") return `买${side}，订单被拒`;
@@ -1304,58 +1005,13 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (stage.filledShares > EPS) return `买${side}，已买到 ${got} 股，持有到结算`;
     return `买${side}，未成交，已撤`;
   }
-  private static gtcReason(stage: LeadStage): string {
-    const got = `${Number(stage.filledShares.toFixed(4))}/${stage.shares}`;
-    if (stage.status === "CREATED" || stage.status === "SUBMITTING") return "已下单（限价单），等待成交回报";
-    if (stage.status === "OPEN") return `本场已下单，未立即成交，挂在 ${priceText(stage.price)}，到时撤单`;
-    if (stage.status === "PARTIAL") return `本场已买到 ${got} 股，剩余挂着，到时撤单`;
-    if (stage.status === "ABANDONED") return "本场已尝试，意图已放弃";
-    if (stage.status === "REJECTED") return "本场已尝试，订单被拒";
-    if (stage.status === "UNKNOWN") return "本场已尝试，订单状态待确认";
-    if (stage.filledShares > EPS) return `本场已买到 ${got} 股，持有到结算`;
-    return "本场已尝试，未成交，已撤";
-  }
-  private static fakReason(stage: LeadStage): string {
-    const got = `${Number(stage.filledShares.toFixed(4))}/${stage.shares}`;
-    if (stage.status === "CREATED" || stage.status === "SUBMITTING") return "已下单（FAK），等待成交回报";
-    if (stage.status === "ABANDONED") return "本场已尝试，意图已放弃";
-    if (stage.status === "REJECTED") return "本场已尝试，订单被拒";
-    if (stage.status === "UNKNOWN") return "本场已尝试，订单状态待确认";
-    if (stage.filledShares > EPS) return `本场已买到 ${got} 股，持有到结算`;
-    return stage.status === "CANCELLED" ? "本场已尝试，未成交" : `本场已尝试，买到 ${got} 股`;
-  }
   private indexStage(round: LeadRound, stage: LeadStage): void {
     this.stagesByClient.set(stage.clientOrderId, { round, stage });
     if (stage.status === "CREATED") this.createdStages.set(stage.clientOrderId, stage);
   }
-  /** The exit sell's order updates. An exit only the core holds (the process
-   * died between persisting the signed sell and the strategy state) is
-   * adopted onto its round, so the round shows it and never sends a second. */
-  private recordExit(order: OrderRecord): boolean {
-    let indexed = this.exitsByClient.get(order.clientOrderId);
-    if (!indexed) {
-      const match = /^(.+):([^:]+):exit$/.exec(order.clientOrderId);
-      const round = match && match[1] === this.state.instanceId ? this.roundsByMarket.get(match[2]!) : undefined;
-      if (!round || round.exit || ![round.upTokenId, round.downTokenId].includes(order.tokenId)) return false;
-      round.exit = { tokenId: order.tokenId, clientOrderId: order.clientOrderId, price: order.price, shares: order.shares,
-        createdAt: order.createdAt, status: order.status, filledShares: order.filledShares,
-        error: "重启时卖单已在交易所记录中，策略记录丢失，按订单恢复" };
-      round.exitFirst ??= { at: order.createdAt, bid: null, shares: order.shares, sent: true };
-      round.exitFirst.sent = true; delete round.exitFirst.waiting; delete round.exitFirst.skip;
-      indexed = { round, exit: round.exit };
-      this.exitsByClient.set(order.clientOrderId, indexed);
-    }
-    const { exit } = indexed;
-    if (exit.orderId === order.orderId && exit.status === order.status && exit.filledShares === order.filledShares
-      && exit.error === order.error) return false;
-    exit.orderId = order.orderId; exit.status = order.status; exit.filledShares = order.filledShares; exit.error = order.error;
-    if (indexed.round.status !== "ended") indexed.round.reason = BinanceLeadStrategy.roundReason(indexed.round);
-    return true;
-  }
   private indexRound(round: LeadRound): void {
     this.roundsByMarket.set(round.marketId, round);
     for (const stage of round.stages) this.indexStage(round, stage);
-    if (round.exit) this.exitsByClient.set(round.exit.clientOrderId, { round, exit: round.exit });
     if (round.status !== "ended" || round.stages.some(hasRemainder)) this.workingRounds.set(round.marketId, round);
   }
   private save(): void { this.options.persist?.(this.exportState()); }
@@ -1364,71 +1020,57 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     const state = clone(input);
     if (state.schemaVersion !== 1 || state.strategyId !== this.id || !Array.isArray(state.rounds)
       || typeof state.paused !== "boolean") throw new Error("invalid binance-lead state");
-    state.config = normalizeBinanceLeadConfig(state.config);
+    state.config = normalizeBinanceLeadConfig(state.config, { legacy: true });
     if (state.instanceId !== state.config.instanceId) throw new Error("invalid binance-lead state identity");
     const markets = new Set<string>();
     for (const round of state.rounds) {
-      round.config = normalizeBinanceLeadConfig(round.config);
+      round.config = normalizeBinanceLeadConfig(round.config, { legacy: true });
       if (!round.marketId || markets.has(round.marketId) || round.config.instanceId !== state.instanceId
         || round.assetId !== state.config.assetId
         || !Number.isFinite(round.startsAt) || round.endsAt - round.startsAt !== 300
         || typeof round.roundId !== "string" || !round.roundId.trim()
         || !round.upTokenId || !round.downTokenId || round.upTokenId === round.downTokenId
-        || !Array.isArray(round.stages) || round.stages.length > 2
+        || !Array.isArray(round.stages) || round.stages.length > 1 + RETRY_MAX
         || !["waiting_start", "waiting_next_round", "running", "ended"].includes(round.status)
         || typeof round.reason !== "string"
-        || (round.exitFirst !== undefined && (!finite(round.exitFirst.at) || !finite(round.exitFirst.shares)
-          || (round.exitFirst.bid !== null && !unitPrice(round.exitFirst.bid)) || typeof round.exitFirst.sent !== "boolean"
-          || (round.exitFirst.waiting !== undefined && round.exitFirst.waiting !== true)
-          || (round.exitFirst.leadBp !== undefined && !finite(round.exitFirst.leadBp))))
-        || (round.exit !== undefined && (![round.upTokenId, round.downTokenId].includes(round.exit.tokenId)
-          || round.exit.clientOrderId !== `${state.instanceId}:${round.marketId}:exit` || !unitPrice(round.exit.price)
-          || !positive(round.exit.shares) || !finite(round.exit.createdAt) || !finite(round.exit.filledShares)
-          || round.exit.filledShares < 0 || !STAGE_STATUSES.includes(round.exit.status)))
-        || (round.retryShadow !== undefined && (!finite(round.retryShadow.at) || !validDirection(round.retryShadow.direction)
-          || !finite(round.retryShadow.preBp) || (round.retryShadow.ask !== null && !unitPrice(round.retryShadow.ask))
-          || typeof round.retryShadow.sent !== "boolean"
-          || (round.retryShadow.skip !== undefined && !["off", "too_far", "past_line", "gate"].includes(round.retryShadow.skip))
-          || (round.retryShadow.reason !== undefined && typeof round.retryShadow.reason !== "string")))) throw new Error("invalid persisted binance-lead round");
+        || (round.retryShadow !== undefined && !BinanceLeadStrategy.isRetryShadow(round.retryShadow)
+          && !BinanceLeadStrategy.isOldRetryShadow(round.retryShadow))) throw new Error("invalid persisted binance-lead round");
       // The book seen by a previous process is not the book in force now.
       delete round.latest;
-      // The 3rd-reverse-signal shadow exit an older engine kept (removed 2026-11-17).
-      delete (round as LeadRound & { exitShadow?: unknown }).exitShadow;
+      // Records an older engine kept: the 3rd-reverse-signal shadow exit
+      // (removed 2026-11-17), the exit on a reverse signal and its sell, and the
+      // reverse-only retry's shadow (removed 2026-11-30).
+      const old = round as LeadRound & { exitShadow?: unknown; exitFirst?: unknown; exit?: unknown };
+      delete old.exitShadow; delete old.exitFirst; delete old.exit;
+      if (round.retryShadow && !BinanceLeadStrategy.isRetryShadow(round.retryShadow)) delete round.retryShadow;
       markets.add(round.marketId);
       round.stages.forEach((stage, index) => {
         const signal = stage.signal;
-        // Fields an older engine wrote: the stage number (always 1 now) and the
-        // fair-value edge are dropped.
-        const legacy = stage as LeadStage & { stage?: unknown; fairEdge?: unknown };
-        const retry = index === 1 && stage.kind === "retry";
-        const rest = index === 1 && !retry;
-        const fak = round.stages[0]!;
-        const gtc = stage.kind === "gtc";
+        // Fields an older engine wrote: the stage number (always 1 now), the
+        // fair-value edge, and the FAK's rest bookkeeping are dropped.
+        const legacy = stage as LeadStage & { stage?: unknown; fairEdge?: unknown; restShadowFillAt?: unknown;
+          missedAt?: unknown; restDecided?: unknown };
+        // The FAK entry (and an older engine's kind-less stage) and its rest are
+        // gone: an older round that used them is history; its first buy reads as
+        // the round's buy and a rest as its second (both ended long ago).
+        if ((stage.kind as string | undefined) === undefined || (stage.kind as string) === "fak") stage.kind = "gtc";
+        if ((stage.kind as string) === "rest") stage.kind = "retry";
+        const retry = index > 0;
+        const ids = retry ? [`retry${index}`, ...(index === 1 ? ["retry", "rest"] : [])] : ["1"];
         if ((legacy.stage !== undefined && legacy.stage !== 1)
-          // The first stage is the FAK or the GTC; a rest only follows a FAK; a
-          // retry follows a first buy that got nothing, on the other side.
-          || (rest ? stage.kind !== "rest" || fak.kind === "gtc"
-            : retry ? stage.direction === fak.direction
-            : !gtc && (stage.kind ?? "fak") !== "fak")
-          || stage.clientOrderId !== `${state.instanceId}:${round.marketId}:${rest ? "rest" : retry ? "retry" : "1"}`
-          // Only the rest and the GTC have a timed cancel; a rest follows a FAK
-          // short of its shares, on its token, at its limit, for at most the remainder.
-          || (!rest && !gtc && !retry && stage.cancelAt !== undefined)
-          || ((gtc || retry) && stage.cancelAt !== undefined && !finite(stage.cancelAt))
-          || (rest && ((stage.cancelAt !== undefined && !finite(stage.cancelAt)) || stage.tokenId !== fak.tokenId
-            || Math.abs(stage.price - fak.price) > EPS || stage.shares > fak.shares - fak.filledShares + EPS))
+          || stage.kind !== (retry ? "retry" : "gtc")
+          || !ids.some(id => stage.clientOrderId === `${state.instanceId}:${round.marketId}:${id}`)
+          || (stage.cancelAt !== undefined && !finite(stage.cancelAt))
           || !validDirection(stage.direction)
           || stage.tokenId !== (stage.direction === "UP" ? round.upTokenId : round.downTokenId)
           || !unitPrice(stage.price) || stage.price > MAX_LIMIT + EPS
-          // The first order is the configured shares, or (edgeSizing) one of the edge tiers.
-          || (rest || (retry && stage.signal.tradeTimeMs === 0) ? !(stage.shares > 0)
+          // A buy is the configured shares, or (edgeSizing) one of the edge
+          // tiers; an adopted one (its signal gone) or an old rest any size.
+          || (stage.signal.tradeTimeMs === 0 || stage.clientOrderId.endsWith(":rest") ? !(stage.shares > 0)
             : ![round.config.shares, EDGE_SHARES_LOW, EDGE_SHARES_HIGH].some(n => stage.shares === leadShares(n, stage.price)))
           || (stage.fair !== undefined && !(finite(stage.fair) && stage.fair >= 0 && stage.fair <= 1))
           || (stage.edge !== undefined && !finite(stage.edge))
           || (stage.edgeShares !== undefined && !positive(stage.edgeShares))
-          || (stage.restShadowFillAt !== undefined && !finite(stage.restShadowFillAt))
-          || (stage.missedAt !== undefined && !finite(stage.missedAt))
-          || (stage.restDecided !== undefined && typeof stage.restDecided !== "boolean")
           || (stage.firstFillAt !== undefined && !finite(stage.firstFillAt))
           || !unitPrice(stage.askAtSignal) || stage.price > stage.askAtSignal + round.config.limitPremium + EPS
           // A BUY below its limit gets more than `shares` for the same budget
@@ -1448,10 +1090,21 @@ export class BinanceLeadStrategy implements StrategyPlugin {
         // A signal saved before venues existed was Bybit's, direct.
         signal.venue ??= "bybit"; signal.line ??= "direct";
         delete legacy.stage; delete legacy.fairEdge;
+        delete legacy.restShadowFillAt; delete legacy.missedAt; delete legacy.restDecided;
         delete (signal as LeadSignalRecord & { fairUp?: unknown }).fairUp;
       });
     }
     return state;
+  }
+  private static isRetryShadow(value: unknown): value is LeadRetryShadow {
+    const r = value as Partial<LeadRetryShadow> | null;
+    return !!r && finite(r.at) && validDirection(r.direction) && unitPrice(r.ask) && Number.isInteger(r.nth)
+      && r.nth! >= 1 && r.nth! <= RETRY_MAX + 1 && r.sent === false && (r.skip === "off" || r.skip === "limit");
+  }
+  /** The reverse-only retry's record (2026-11-27..30): dropped on restore. */
+  private static isOldRetryShadow(value: unknown): boolean {
+    const r = value as { at?: unknown; direction?: unknown; preBp?: unknown; sent?: unknown } | null;
+    return !!r && finite(r.at) && validDirection(r.direction) && finite(r.preBp) && typeof r.sent === "boolean";
   }
 }
 

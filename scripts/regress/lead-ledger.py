@@ -147,7 +147,7 @@ class LeadLedger(unittest.TestCase):
         self.assertEqual((current["upTokenId"], current["downTokenId"]), (UP, DOWN))
         self.assertEqual((current["upShares"], current["downShares"]), (3, 0))
         self.assertTrue(current["attempted"])
-        self.assertEqual(current["reason"], "本场已买到 3/5 股，持有到结算")
+        self.assertEqual(current["reason"], "买涨，已买到 3/5 股，持有到结算")
         stage = current["stages"][0]
         self.assertEqual((stage["direction"], stage["price"], stage["askAtSignal"], stage["shares"], stage["filledShares"],
                           stage["status"]), ("UP", self.data["limit"], 0.57, 5, 3, "FILLED"))
@@ -165,12 +165,31 @@ class LeadLedger(unittest.TestCase):
         position = self.ledger.position("run-lead", self.round, asset_id="btc", market_id="0xm")
         self.assertTrue(position["available"], position)
         self.assertEqual((position["yesShares"], position["noShares"]), (3, 0))
-        self.assertEqual(position["reason"], "本场已买到 3/5 股，持有到结算")
+        self.assertEqual(position["reason"], "买涨，已买到 3/5 股，持有到结算")
         attempt = position["attempt"]
         self.assertEqual((attempt["direction"], attempt["price"], attempt["askAtSignal"], attempt["filledShares"],
                           attempt["shares"], attempt["moveBp"]), ("UP", self.data["limit"], 0.57, 3, 5, 2.9996))
         for gone in ("stage", "consumedStages", "confirmations", "nextShares", "maxStages", "stages"):
             self.assertNotIn(gone, position, f"{gone} is a reversal field")
+
+    def test_attempt_follows_the_buy_that_holds(self):
+        """A round with a retry (2026-11-30): the live page's attempt is the
+        buy that got shares, else the latest one tried, not always the first."""
+        runtime = json.loads(json.dumps(self.data["runtime"]))
+        current = runtime["currentRound"]
+        first = current["stages"][0]
+        missed = {**first, "status": "CANCELLED", "filledShares": 0}
+        retry = {**first, "clientOrderId": first["clientOrderId"].replace(":1", ":retry1"), "direction": "DOWN",
+                 "tokenId": DOWN, "price": 0.48, "askAtSignal": 0.44, "filledShares": 5, "status": "FILLED"}
+        current["stages"] = [missed, retry]
+        view = _strategy_projection(runtime)
+        stages = view["currentRound"]["stages"]
+        self.assertEqual([s["direction"] for s in stages], ["UP", "DOWN"], "every buy of the round is projected")
+        from dashboard.ledger import _round_attempt
+        self.assertEqual(_round_attempt(view["currentRound"])["direction"], "DOWN", "the retry that bought")
+        current["stages"] = [missed, {**retry, "filledShares": 0, "status": "OPEN"}]
+        self.assertEqual(_round_attempt(_strategy_projection(runtime)["currentRound"])["status"], "OPEN",
+                         "nothing bought yet: the latest one tried")
 
     def test_lead_signals_reach_events(self):
         events = self.ledger.events("run-lead", kinds=["lead_signal"])["events"]

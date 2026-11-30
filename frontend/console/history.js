@@ -9,7 +9,7 @@
   const filled = (order) => !!order && (num(order.filled_shares) ?? 0) > 1e-8;
 
   const result = (order) => {
-    // The exit sell (exitOnReverse): sold or not, and whether holding would have won.
+    // An older engine's exit sell (removed 2026-11-30): sold or not, and whether holding would have won.
     if (order.stage === "exit") {
       if (!filled(order)) {
         if (order.status && !["CANCELLED", "REJECTED", "ABANDONED"].includes(order.status)) return { text: "处理中", tone: "warn" };
@@ -44,34 +44,40 @@
       ...(num(o.exit_shares) !== null ? [["反向信号卖出", `卖了 ${fmt.shares(o.exit_shares)} 股 · 收回 ${fmt.usd(o.exit_proceeds_usd)}（已算进盈亏）`]] : []),
       ...(num(o.edge) !== null ? [["按优势定股", `公允价 ${fmt.price(o.fair)} · 优势 ${o.edge >= 0 ? "+" : ""}${o.edge.toFixed(3)} · ${o.edge_sizing ? "已按" : "会按"} ${fmt.shares(o.edge_shares)} 股`]] : []),
       ...(o.stage === "gtc" ? [["限价单", `立即成交 ${fmt.shares(o.taker_shares)} 股 · 挂着成交 ${fmt.shares(o.maker_shares)} 股`]] : []),
-      ...(o.stage === "retry" ? [["反向再试", `是 · 第一单没买到，跟在 ${o.parent_client_order_id || "--"} 后面`]] : []),
-      ["挂单补单", o.stage === "gtc" || o.stage === "retry" ? "--" : o.stage === "rest" ? `是 · 跟在 ${o.parent_client_order_id || "--"} 后面` : o.rest_mode === "shadow" ? (num(o.rest_shadow_fill_ms) === null ? "模拟：5 秒内不会成交" : `模拟：${stamp(o.rest_shadow_fill_ms)} 会成交`) : o.rest_mode === "live" ? "已开启" : "--"],
+      ...(o.stage === "retry" ? [["再试", `${retryName(o)} · 前面的单没买到，跟在 ${o.parent_client_order_id || "--"} 后面`]] : []),
+      ...(o.stage === "rest" ? [["挂单补单", `是 · 跟在 ${o.parent_client_order_id || "--"} 后面`]] : []),
     ];
     return html`<div class="detail-grid">${items.map(([k, v]) => html`<div><span>${k}</span> <b>${v}</b></div>`)}</div>${o.error ? html`<p class="error-line">错误：${o.error}</p>` : ""}`;
   };
-  // One row per round (user 2026-11-19): the round's buy (gtc / fak, plus a
-  // rest order after a miss, or a retry on a reverse signal after a 0-share
-  // miss) and its reverse-signal sell (stage exit) side by side; the buy row's
-  // PnL already counts what the sale got back.
+  // A retry's place in its round (an older engine's reverse retry had none: 1).
+  const retryName = (o) => `第 ${num(o.retry_n) ?? 1} 次再试`;
+  // One row per round (user 2026-11-19): its first buy (gtc, or an older
+  // engine's fak), its retries after a miss in order (and an older engine's
+  // rest after a FAK), and an older engine's exit sell (stage exit) whose
+  // proceeds the buy row's PnL already counts.
   const roundKey = (o) => String(o.market_id ?? o.round_id ?? o.client_order_id ?? o.recv_ts);
   const groupRounds = (items) => {
     const byRound = new Map();
     for (const o of items) {
       const key = roundKey(o);
-      const r = byRound.get(key) ?? byRound.set(key, { key, buy: null, rest: null, retry: null, sell: null, at: o.recv_ts }).get(key);
+      const r = byRound.get(key) ?? byRound.set(key, { key, buy: null, rest: null, retries: [], sell: null, at: o.recv_ts }).get(key);
       if (o.stage === "exit") r.sell = o;
       else if (o.stage === "rest") r.rest = o;
-      else if (o.stage === "retry") r.retry = o;
+      else if (o.stage === "retry") r.retries.push(o);
       else r.buy = o;
       r.at = Math.max(num(r.at) ?? 0, num(o.recv_ts) ?? 0);
     }
-    return [...byRound.values()].filter((r) => r.buy || r.rest || r.retry).sort((a, b) => b.at - a.at);
+    for (const r of byRound.values()) {
+      r.retries.sort((a, b) => (num(a.retry_n) ?? 1) - (num(b.retry_n) ?? 1) || (num(a.recv_ts) ?? 0) - (num(b.recv_ts) ?? 0));
+    }
+    return [...byRound.values()].filter((r) => r.buy || r.rest || r.retries.length).sort((a, b) => b.at - a.at);
   };
-  // The order a round's row shows: the one that bought, else the last one tried
-  // (a retry after the first buy missed).
-  const mainOf = ({ buy, rest, retry }) => [buy, rest, retry].find(filled) ?? retry ?? buy ?? rest;
-  const roundResult = ({ buy, rest, retry, sell }) => {
-    const main = mainOf({ buy, rest, retry });
+  const buysOf = ({ buy, rest, retries = [] }) => [buy, rest, ...retries].filter(Boolean);
+  // The order a round's row shows: the one that bought, else the last one tried.
+  const mainOf = (r) => { const buys = buysOf(r); return buys.find(filled) ?? buys[buys.length - 1]; };
+  const roundResult = (r) => {
+    const { sell } = r;
+    const main = mainOf(r);
     if (!filled(main)) return result(main).text.startsWith("未成交") ? { ...result(main), text: result(main).text.replace("未成交", "没买到") } : result(main);
     if (sell && filled(sell)) {
       // What the sale did against holding: the held side lost = the sale saved
@@ -82,33 +88,30 @@
     }
     return result(main);
   };
-  const sellCell = (sell) => {
-    if (!sell) return "--";
-    if (filled(sell)) return `卖 ${fmt.shares(sell.filled_shares)} 股 @${fmt.price(sell.avg_fill_price ?? sell.limit_price)}`;
-    if (sell.status && !["CANCELLED", "REJECTED", "ABANDONED"].includes(sell.status)) return "卖出处理中";
-    return `没卖掉（限 ${fmt.price(sell.limit_price)}）`;
-  };
   const renderRows = (rounds, open = new Set()) => {
-    if (!rounds.length) return html`<tr><td colspan="12" class="empty">这个范围没有下单</td></tr>`;
+    if (!rounds.length) return html`<tr><td colspan="11" class="empty">这个范围没有下单</td></tr>`;
     return html`${rounds.map((r) => {
       const main = mainOf(r);
-      // A retry buys the other side: its shares are not added to the first buy's.
-      const got = r.retry ? num(main.filled_shares) ?? 0 : (num(r.buy?.filled_shares) ?? 0) + (num(r.rest?.filled_shares) ?? 0);
-      const pnl = [r.buy, r.rest, r.retry].reduce((sum, o) => (num(o?.pnl) === null ? sum : (sum ?? 0) + o.pnl), null);
+      // A retry may buy the other side: shown on its own, never added to the
+      // first buy's (an older engine's rest bought the FAK's side: added).
+      const got = r.retries.length ? num(main.filled_shares) ?? 0 : (num(r.buy?.filled_shares) ?? 0) + (num(r.rest?.filled_shares) ?? 0);
+      const pnl = buysOf(r).reduce((sum, o) => (num(o?.pnl) === null ? sum : (sum ?? 0) + o.pnl), null);
       const res = roundResult(r);
-      const tag = r.retry ? html`<span class="tag">反向再试</span> ` : main.stage === "gtc" ? html`<span class="tag">限价单</span> `
+      // A late fill on an earlier buy after a retry went out: both held.
+      const other = r.retries.length ? buysOf(r).filter((o) => o !== main && filled(o)) : [];
+      const tag = main.stage === "retry" ? html`<span class="tag">${retryName(main)}</span> ` : main.stage === "gtc" ? html`<span class="tag">限价单</span> `
         : r.rest ? html`<span class="tag">吃单 + 挂单补单</span> ` : "";
       return html`<tr class="row-click" data-key="${r.key}"><td class="num">${fmt.dateTime(main.recv_ts)}</td><td class="num">${fmt.hm(main.round_start)}</td>
         <td class="l">${tag}${VENUES[main.venue] || main.venue || "--"} · ${LINES[main.line] || main.line || "--"}</td>
         <td class="l ${main.direction === "UP" ? "up" : "down"}">${DIRECTIONS[main.direction] || main.direction || "--"}</td>
         <td class="num">${fmt.price(main.ask_at_signal)}</td><td class="num">${fmt.price(main.limit_price)}</td>
-        <td class="num">${fmt.shares(got)} / ${fmt.shares(main.shares)}${r.retry && filled(r.retry) && filled(r.buy) ? html`<br><small class="warn">两边都有：${DIRECTIONS[r.buy.direction]?.split(" ")[0] || ""} ${fmt.shares(r.buy.filled_shares)} 股</small>` : ""}</td><td class="l">${sellCell(r.sell)}</td>
+        <td class="num">${fmt.shares(got)} / ${fmt.shares(main.shares)}${other.length ? html`<br><small class="warn">${other.some((o) => o.direction !== main.direction) ? "两边都有" : "另一单也买到"}：${other.map((o) => `${DIRECTIONS[o.direction]?.split(" ")[0] || ""} ${fmt.shares(o.filled_shares)} 股`).join("，")}</small>` : ""}</td>
         <td class="l ${res.tone}">${res.text}</td><td class="num ${fmt.tone(pnl)}">${fmt.money(pnl)}</td>
-        <td class="num">${ms(main.t_total_ms)}</td><td class="num">${ms(main.late_by_ms)}</td></tr>${open.has(r.key) ? html`<tr class="detail"><td colspan="12">${roundDetail(r)}</td></tr>` : ""}`;
+        <td class="num">${ms(main.t_total_ms)}</td><td class="num">${ms(main.late_by_ms)}</td></tr>${open.has(r.key) ? html`<tr class="detail"><td colspan="11">${roundDetail(r)}</td></tr>` : ""}`;
     })}`;
   };
-  const roundDetail = (r) => html`${[["买入", r.buy], ["挂单补单", r.rest], ["反向再试", r.retry], ["反向信号卖出", r.sell]].filter(([, o]) => o)
-    .map(([title, o]) => html`<h4 class="muted" style="margin:6px 0 2px">${title}</h4>${detail(o)}`)}`;
+  const roundDetail = (r) => html`${[["第一单", r.buy], ["挂单补单", r.rest], ...r.retries.map((o) => [retryName(o), o]), ["反向信号卖出（旧版本）", r.sell]]
+    .filter(([, o]) => o).map(([title, o]) => html`<h4 class="muted" style="margin:6px 0 2px">${title}</h4>${detail(o)}`)}`;
   window.PolyHistory = Object.freeze({ renderRows, result, detail, groupRounds, roundResult, roundKey });
 
   const root = P.mount("history", "历史", "每一笔下单：信号来源、价格、买到没有、结果和耗时。点一行看全部时间。", html`
@@ -116,7 +119,7 @@
       <div class="panel-head"><div class="seg">${RANGES.map(([key, text]) => html`<button type="button" data-range="${key}">${text}</button>`)}</div>
         <span class="actions"><span class="panel-meta" data-meta></span><button class="btn small" type="button" data-reload>刷新</button></span></div>
       <p class="error-line" data-error></p>
-      <div class="table-wrap"><table class="t"><thead><tr><th>时间</th><th>场次</th><th class="l">信号</th><th class="l">方向</th><th>卖价</th><th>限价</th><th>买到 / 股数</th><th class="l">反向卖出</th><th class="l">结果</th><th>盈亏</th><th>总耗时</th><th>晚了</th></tr></thead><tbody data-rows></tbody></table></div>
+      <div class="table-wrap"><table class="t"><thead><tr><th>时间</th><th>场次</th><th class="l">信号</th><th class="l">方向</th><th>卖价</th><th>限价</th><th>买到 / 股数</th><th class="l">结果</th><th>盈亏</th><th>总耗时</th><th>晚了</th></tr></thead><tbody data-rows></tbody></table></div>
       <div class="form-foot"><button class="btn" type="button" data-more hidden>再看 ${PAGE} 条</button></div>
     </section>`);
   if (!root) return;
