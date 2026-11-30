@@ -181,11 +181,28 @@ for (const [reason, words] of [["daily loss limit", "今天已止损"], ["daily 
     assert.ok(shown.includes(piece), `设置 shows ${piece}`);
   }
   assert.ok(!/type="password"|私钥输入|控制密码/.test(page.node("#app").innerHTML), "no credential or password inputs");
-  // Grouped: the switches first, then signal / when / how / risk; every input once.
+  // Laid out as the chain a round goes through (user 2026-11-30): a step map,
+  // then ① signal ② the checks in the order the engine runs them ③ how it buys
+  // ④ after a miss ⑤ held to the close ⑥ the day's risk; each switch sits in
+  // the step it acts in; no separate switches group.
   const app = page.node("#app").innerHTML;
-  const order = ["<h3>开关", "<b>行情太乱就暂停", "<b>按优势定股数", "<b>再试时同方向不看开盘线", "<h3>信号", "<h3>什么时候买", "<h3>怎么买", "<h3>风控",
-    "<summary>高级"].map((t) => app.indexOf(t));
-  assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `groups in order: ${order}`);
+  const order = ['class="steps"', 'id="step-signal"', 'data-field="thresholdBp"', 'id="step-gates"', 'data-field="fromSec"', 'data-field="openBandBp"',
+    'data-field="maxQuoteAgeSeconds"', 'data-field="maxAsk"', 'data-field="regimePause"', 'data-field="minEdge"',
+    'id="step-buy"', 'data-field="shares"', 'data-field="edgeSizing"', 'data-field="limitPremium"', 'data-field="restAfterMissSec"',
+    'id="step-miss"', 'data-field="retryMax"', 'data-field="retrySameDirNoBand"', 'id="step-hold"', 'id="step-risk"', 'data-field="dailyLossUsd"',
+    'data-field="ratchetStepUsd"', 'data-field="roundBudgetUsd"', 'data-field="maxRounds"'].map((t) => app.indexOf(t));
+  assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `steps in order: ${order}`);
+  assert.ok(!app.includes("<h3>开关"), "no separate switches group");
+  for (const title of ["① 收信号", "② 要不要买这个信号", "③ 怎么买", "④ 没买到怎么办", "⑤ 持有到结算", "⑥ 全天风控"]) {
+    assert.equal(app.split(title).length - 1, 2, `${title}: in the map and as its section's heading`);
+  }
+  // Every setting says what it does, what happens when a signal fails it, and why.
+  for (const key of ["openBandBp", "maxAsk", "minEdge", "regimePause", "retryMax"]) {
+    const card = app.slice(app.indexOf(`data-field="${key}"`) - 1200, app.indexOf(`data-field="${key}"`) + 1200);
+    for (const label of ["管什么", "不满足", "依据"]) assert.ok(card.includes(label), `${key} explains ${label}`);
+  }
+  // The step map links to each step.
+  for (const step of ["signal", "gates", "buy", "miss", "hold", "risk"]) assert.ok(app.includes(`href="#step-${step}"`) && app.includes(`id="step-${step}"`), step);
   for (const key of ["shares", "thresholdBp", "windowMs", "limitPremium", "maxAsk", "fromSec", "toSec", "openBandBp", "openLine", "tokyoRelay",
     "restAfterMissSec", "regimePause", "edgeSizing", "retryMax", "retrySameDirNoBand", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "maxRounds", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds"]) {

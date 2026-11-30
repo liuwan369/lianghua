@@ -5,44 +5,56 @@
   const P = window.PolyPreview;
   const { html, fmt, num, VENUES, LINES } = P;
   const ALL_VENUES = ["bybit", "binance", "okx"];
-  // [key, label, note, step, kind]; kind: number | optional (empty = 不限) | int.
-  // Grouped as the form shows them.
-  const SIGNAL = [
-    ["thresholdBp", "信号阈值（bp）", "成交价在窗口内涨跌这么多算一个信号", "0.1", "number"],
-    ["windowMs", "信号窗口（毫秒）", "在多长时间内涨跌到阈值", "10", "number"],
+  // The form follows the chain a round goes through (user 2026-11-30): where
+  // the signal comes from, the checks in the order decide() runs them, how it
+  // buys, what happens after a miss, holding, and the day's risk. Each setting
+  // says what it does (管什么), what a signal that fails it gets (不满足), and
+  // the data it rests on (依据).
+  // A number: [key, label, step, kind, what, ifNot, why]; kind: number | optional (empty = 不限) | int.
+  // A switch: [key, label, null, "switch", what, ifNot, why].
+  const STEPS = [
+    { id: "signal", title: "① 收信号", lead: "从哪几家交易所的合约成交里找信号，涨跌多快算一个信号。", items: [
+      ["thresholdBp", "信号阈值（bp）", "0.1", "number", "成交价在窗口内涨或跌这么多 bp，算一个涨或跌的信号", "不算信号，什么都不做", "实盘 2 bp；1.8、1.5 bp 观察过，没有更好"],
+      ["windowMs", "信号窗口（毫秒）", "10", "number", "多长时间内涨跌到阈值才算", "不算信号", "实盘 250 毫秒"],
+    ] },
+    { id: "gates", title: "② 要不要买这个信号", lead: "按引擎检查的顺序排。任何一条不过：跳过这个信号，等本场下一个，不算用掉本场的机会。", items: [
+      ["fromSec", "开盘后起始秒", "1", "number", "开盘后第几秒开始接信号", "太早的信号跳过", "回放：开盘后 5~15 秒下的单每股 −0.066；15 秒和 30 秒持平，实盘用 30"],
+      ["toSec", "开盘后截止秒", "1", "number", "第几秒以后不再下单（≤ 300）", "太晚的信号跳过", "实盘 265：最后半分钟盘口薄、几乎买不到"],
+      ["openBandBp", "开盘线范围 ±bp", "0.5", "number", "信号时价格离开盘线超过这么多就不买；0 = 不限", "跳过，等下一个信号", "离线太远结果基本已定、票也贵；实盘 ±4 比 ±5 多赚 84（t 2.2）"],
+      ["maxQuoteAgeSeconds", "盘口最大年龄（秒）", "0.1", "number", "盘口比这个旧就不下单", "跳过，等新盘口", "实盘 2 秒"],
+      ["maxQuoteSkewSeconds", "两边盘口时间差（秒）", "0.1", "number", "UP/DOWN 两边盘口时间相差超过这个就不下单", "跳过，等新盘口", "实盘 1.5 秒"],
+      ["maxAsk", "卖价上限", "0.01", "number", "信号那一边的卖价高于这个就不买", "跳过，等下一个信号", "卖价越高赚得越少；实盘 0.65 以上那档是亏的（t −2.2）"],
+      ["regimePause", "行情太乱就暂停", null, "switch", "信号前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 就不买；刚启动不满 5 分钟算不出时也不买", "跳过，等不乱的信号", "实盘复查被挡下的单每场约 +0.04，基本打平"],
+      ["minEdge", "优势下限", "0.01", "optional", "优势 = 公允价 − 限价 − 手续费；低于这个数就不买；刚启动算不出优势也不买；空 = 不限", "跳过，等下一个信号", "11-26~30 同条件：优势 < −0.02 的单每股 −0.031，两半都负；建议 −0.02"],
+    ] },
+    { id: "buy", title: "③ 怎么买", lead: "每一单都是限价单：能成交的立即成交（收手续费），剩下的挂着（不收手续费），到时撤掉。", items: [
+      ["shares", "每场股数", "1", "number", "每一单买多少股；按优势定股数开着时是中间那档", "--", "实盘 10"],
+      ["edgeSizing", "按优势定股数", null, "switch", "优势 ≥ 0.07 买 15 股，< −0.04 买 5 股，其余按每场股数", "关着：都按每场股数", "29 天回测 +182（t 1.96）；实盘还没有定论"],
+      ["limitPremium", "限价加价", "0.01", "number", "限价 = 信号时卖价 + 这个数", "--", "实盘 0.04；0.08 时实盘每单少赚 0.19"],
+      ["restAfterMissSec", "挂单秒数", "1", "number", "没立即成交的部分挂多少秒后撤；大于 0、不超过 30", "--", "实盘 4~5 秒；挂越久，买到的越差"],
+    ] },
+    { id: "miss", title: "④ 没买到怎么办", lead: "一单一股没买到、已撤、交易所确认这场的单都结束了，才会考虑再试。", items: [
+      ["retryMax", "没买到后再试：最多几次", "1", "int", "同一场再来合格信号（不限方向，②③ 的规则全部照用）就再买一次，买到就停；0 = 不再试，最多 3", "被规则挡掉的信号不算用掉次数", "回放：第 2 单胜率 61%、每股 +0.213；第 3 单只有 16 次、每股 −0.104；建议 1"],
+      ["retrySameDirNoBand", "再试时同方向不看开盘线", null, "switch", "只对再试的单：和第一单同方向时，超出开盘线范围也买（卖价上限等其他规则照用）", "关着：再试也要在开盘线范围内", "回放只有 23 单（胜率 77%），样本太少，建议先关着"],
+    ] },
+    { id: "hold", title: "⑤ 持有到结算", lead: "买到就拿到结算，由引擎自动赎回。一场只持有一边：任何一单买到了，这场就不再买。这里没有可设的项。", items: [] },
+    { id: "risk", title: "⑥ 全天风控", lead: "贯穿全程，和上面的规则一起生效。", items: [
+      ["dailyLossUsd", "每日亏损上限 $", "1", "optional", "北京时间当天亏到这个数就不下新单；空 = 不限", "停止下新单，持仓照常结算", "实盘 40~60"],
+      ["ratchetStepUsd", "盈利保护：每赚 $", "1", "optional", "当天最高盈利每到这个数的整数倍，就把止损线抬高一次；两个都填才生效，空 = 不用", "--", "回放 20/10 比只用每日上限多 +16.7"],
+      ["ratchetLiftUsd", "盈利保护：止损线抬高 $", "1", "optional", "每满一档把止损线抬这么多；止损线只升不降，第二天归零", "跌到止损线就停止下新单", "要小于每赚的数"],
+      ["roundBudgetUsd", "单场预算 $", "1", "optional", "一场最多花多少（含再试）；15 股最多 13.2；空 = 不限", "这一单不下", "按优势定股数开着时至少 14"],
+      ["totalBudgetUsd", "总预算 $", "1", "optional", "本次运行最多占用多少；空 = 不限", "这一单不下", "--"],
+      ["maxRounds", "每次运行场数", "1", "int", "跑满这么多场自动停；0 = 一直跑", "到数就停", "--"],
+    ] },
   ];
-  const WHEN = [
-    ["fromSec", "开盘后起始秒", "开盘后第几秒开始接信号", "1", "number"],
-    ["toSec", "开盘后截止秒", "第几秒以后不再下单（≤ 300）", "1", "number"],
-    ["openBandBp", "开盘线范围 ±bp", "离开盘线超过这么多就不买；0 = 不限", "0.5", "number"],
-    ["minEdge", "优势下限", "优势低于这个数就不买、等下一个信号（实盘建议 −0.02）；刚启动算不出优势时也不买；空 = 不限", "0.01", "optional"],
-  ];
-  const HOW = [
-    ["shares", "每场股数", "第一单买多少股；按优势定股数开着时是中间那档", "1", "number"],
-    ["limitPremium", "限价加价", "限价 = 信号时卖价 + 这个数", "0.01", "number"],
-    ["maxAsk", "卖价上限", "卖价高于这个就不买", "0.01", "number"],
-    ["restAfterMissSec", "挂单秒数", "限价单没立即成交的部分挂多少秒后撤（挂单不收手续费）；大于 0、不超过 30", "1", "number"],
-    ["retryMax", "没买到后再试：最多几次", "这一单一股没买到、已撤，同一场再来合格信号（不限方向，所有规则照用）就再买一次，买到就停；0 = 不再试，最多 3；回测第 2 单最好，第 3 单很少", "1", "int"],
-  ];
-  const RISK = [
-    ["roundBudgetUsd", "单场预算 $", "一场最多花多少；15 股最多 13.2；空 = 不限", "1", "optional"],
-    ["totalBudgetUsd", "总预算 $", "本次运行最多占用多少；空 = 不限", "1", "optional"],
-    ["dailyLossUsd", "每日亏损上限 $", "北京时间当天亏到这个数就不下新单；空 = 不限", "1", "optional"],
-    ["ratchetStepUsd", "盈利保护：每赚 $", "当天最高盈利每到这个数的整数倍，就把止损线抬高一次；两个都填才生效，空 = 不用", "1", "optional"],
-    ["ratchetLiftUsd", "盈利保护：止损线抬高 $", "每满一档把止损线抬这么多；止损线永远在它下方「每日亏损上限」那么多的位置，只升不降，第二天归零", "1", "optional"],
-    ["maxRounds", "每次运行场数", "跑满这么多场自动停；0 = 一直跑", "1", "int"],
-  ];
-  const FIELDS = [...SIGNAL, ...WHEN, ...HOW, ...RISK];
-  const ADVANCED = [
-    ["maxQuoteAgeSeconds", "盘口最大年龄（秒）", "盘口比这个旧就不下单", "0.1", "number"],
-    ["maxQuoteSkewSeconds", "两边盘口时间差（秒）", "UP/DOWN 两边盘口时间相差超过这个就不下单", "0.1", "number"],
-  ];
-  // The switches: [key, name, what it does].
-  const SWITCHES = [
-    ["regimePause", "行情太乱就暂停", "信号前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 就不下这个信号；刚启动不满 5 分钟算不出时也不下"],
-    ["edgeSizing", "按优势定股数", "优势 ≥ 0.07 买 15 股，< −0.04 买 5 股，其余按每场股数"],
-    ["retrySameDirNoBand", "再试时同方向不看开盘线", "只对再试的单：信号和第一单同方向时，超出开盘线范围也买（卖价上限等其他规则照用）；样本少，建议先关着"],
-  ];
+  // The tables buildConfig and the form readers use: [key, label, note, step, kind].
+  const NUMBERS = STEPS.flatMap((step) => step.items).filter((item) => item[3] !== "switch");
+  const FIELDS = NUMBERS.filter(([key]) => key !== "maxQuoteAgeSeconds" && key !== "maxQuoteSkewSeconds")
+    .map(([key, label, step, kind, what]) => [key, label, what, step, kind]);
+  const ADVANCED = NUMBERS.filter(([key]) => key === "maxQuoteAgeSeconds" || key === "maxQuoteSkewSeconds")
+    .map(([key, label, step, kind, what]) => [key, label, what, step, kind]);
+  const SWITCHES = STEPS.flatMap((step) => step.items).filter((item) => item[3] === "switch")
+    .map(([key, label, , , what]) => [key, label, what]);
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
     "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "edgeSizing", "minEdge", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
@@ -218,24 +230,35 @@
   };
   window.PolySettings = Object.freeze({ buildConfig, draftPayload, save, inputsFrom, renderAccount, renderHealth, renderEvents, CONFIG_KEYS });
 
-  const field = ([key, labelText, note, step, kind]) => html`<label class="field"><span>${labelText}</span><input type="number" step="${step}" data-field="${key}"${kind === "optional" ? html` placeholder="不限"` : ""}><small data-note="${key}">${note}</small></label>`;
-  const group = (title, body, hint = "") => html`<div class="group"><h3>${title}${hint ? html`<small>${hint}</small>` : ""}</h3><div class="form">${body}</div></div>`;
-  const toggle = ([key, name, note]) => html`<label class="switch"><input type="checkbox" data-field="${key}"><span><b>${name}</b><small>${note}</small></span></label>`;
+  // One setting: its input, then 管什么 / 不满足 / 依据. data-note keeps the
+  // first line, where a validation error replaces it.
+  const explain = (what, ifNot, why, key) => html`<dl class="why">
+    <dt>管什么</dt><dd${key ? html` data-note="${key}"` : ""}>${what}</dd>
+    ${ifNot && ifNot !== "--" ? html`<dt>不满足</dt><dd>${ifNot}</dd>` : ""}
+    ${why && why !== "--" ? html`<dt>依据</dt><dd>${why}</dd>` : ""}</dl>`;
+  const setting = ([key, labelText, step, kind, what, ifNot, why]) => kind === "switch"
+    ? html`<div class="setting"><label class="switch"><input type="checkbox" data-field="${key}"><span><b>${labelText}</b></span></label>${explain(what, ifNot, why)}</div>`
+    : html`<div class="setting"><label class="field"><span>${labelText}</span><input type="number" step="${step}" data-field="${key}"${kind === "optional" ? html` placeholder="不限"` : ""}></label>${explain(what, ifNot, why, key)}</div>`;
+  // The signal step also holds the venue choices and the open line sits with the band.
+  const signalExtras = html`
+    <div class="setting"><div class="field"><span>信号交易所</span><div class="checks">${ALL_VENUES.map((venue) => html`<label><input type="checkbox" data-venue="${venue}"> ${VENUES[venue]}</label>`)}</div></div>
+      ${explain("哪几家的合约成交算信号；至少一家", "", "下次启动才生效", "leadVenues")}</div>
+    <div class="setting"><div class="field"><span>东京转发</span><div class="checks"><label><input type="checkbox" data-field="tokyoRelay"> 开启</label></div></div>
+      ${explain("同时接东京转发的成交，谁先到用谁", "", "下次启动才生效")}</div>
+    <div class="setting"><div class="field"><span>爱尔兰直连</span><div class="checks">${ALL_VENUES.map((venue) => html`<label><input type="checkbox" data-direct="${venue}"> ${VENUES[venue]}</label>`)}</div></div>
+      ${explain("不勾的只走东京转发（省 CPU）；东京转发关着时全部直连", "", "下次启动才生效")}</div>`;
+  const openLine = html`<div class="setting"><label class="field"><span>开盘线</span><select data-field="openLine"><option value="tick">开盘那一笔</option><option value="mean60">开盘前 60 秒均价</option></select></label>
+    ${explain("开盘线范围从哪条线量", "", "开盘前 60 秒均价和官方目标价同一个窗口，21 天回测更好")}</div>`;
+  const stepBody = (step) => step.items.flatMap((item) => item[0] === "openBandBp" ? [setting(item), openLine] : [setting(item)]);
+  const stepMap = html`<ol class="steps">${STEPS.map((step) => html`<li><a href="#step-${step.id}">${step.title}</a></li>`)}</ol>`;
+  const stepSection = (step) => html`<div class="group step" id="step-${step.id}"><h3>${step.title}<small>${step.lead}</small></h3>
+    ${step.items.length || step.id === "signal" ? html`<div class="settings">${step.id === "signal" ? signalExtras : ""}${stepBody(step)}</div>` : ""}</div>`;
   const root = P.mount("settings", "设置", "策略参数、账户（只读）和系统状态。", html`
     <section class="panel" data-config>
       <div class="panel-head"><h2>策略参数</h2><span class="panel-meta" data-revision></span></div>
-      <div class="group"><h3>开关<small>打勾 = 真的这样交易；不打勾也照样记录，统计页"两个开关哪个好"能比</small></h3>
-        <div class="switches">${SWITCHES.map(toggle)}</div></div>
-      ${group("信号", html`
-        <div class="field"><span>信号交易所</span><div class="checks">${ALL_VENUES.map((venue) => html`<label><input type="checkbox" data-venue="${venue}"> ${VENUES[venue]}</label>`)}</div><small data-note="leadVenues">哪几家的合约成交算信号；至少一家</small></div>
-        <div class="field"><span>东京转发</span><div class="checks"><label><input type="checkbox" data-field="tokyoRelay"> 开启</label></div><small>同时接东京转发的成交，谁先到用谁</small></div>
-        <div class="field"><span>爱尔兰直连</span><div class="checks">${ALL_VENUES.map((venue) => html`<label><input type="checkbox" data-direct="${venue}"> ${VENUES[venue]}</label>`)}</div><small>不勾的只走东京转发（省 CPU）；东京转发关着时全部直连</small></div>
-        ${SIGNAL.map(field)}`, "交易所和东京转发下次启动才生效")}
-      ${group("什么时候买", html`${WHEN.map(field)}
-        <label class="field"><span>开盘线</span><select data-field="openLine"><option value="tick">开盘那一笔</option><option value="mean60">开盘前 60 秒均价</option></select><small>开盘线范围从哪条线量</small></label>`)}
-      ${group("怎么买", html`${HOW.map(field)}`, "每单都是限价单：能成交的立即成交，剩下的挂着，到时撤单")}
-      ${group("风控", RISK.map(field))}
-      <details><summary>高级</summary><div class="form" style="margin-top:10px">${ADVANCED.map(field)}</div></details>
+      <p class="note">按一场里发生的顺序排：从收到信号，到决定买不买、怎么买、没买到怎么办，再到全天风控。</p>
+      ${stepMap}
+      ${STEPS.map(stepSection)}
       <div class="form-foot"><button class="btn primary" type="button" data-save>保存并发布</button><button class="btn" type="button" data-reset>恢复已发布的值</button><span class="feedback" data-save-feedback role="status"></span></div>
       <p class="note">保存后从下一场生效；信号交易所和东京转发下次启动才生效。</p>
     </section>
