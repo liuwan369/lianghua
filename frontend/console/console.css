@@ -200,24 +200,6 @@ summary { color: #8cc6f2; font-size: 12px; cursor: pointer; }
 .switch input { width: 18px; height: 18px; margin: 2px 0 0; flex: none; }
 .switch b { display: block; color: #f4f8fb; font-size: 14px; font-weight: 650; }
 .switch small { display: block; margin-top: 4px; color: #8da3b7; font-size: 12px; line-height: 1.5; }
-/* 设置: the chain a round goes through, one card per setting. */
-.steps { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 6px; padding: 0; list-style: none; }
-.steps li { display: flex; align-items: center; }
-.steps li + li::before { content: "→"; margin: 0 6px 0 0; color: #4e6b88; }
-.steps a { padding: 5px 10px; border: 1px solid #29445f; border-radius: 999px; background: #13263d; color: #cfe0ef; font-size: 12px; text-decoration: none; }
-.steps a:hover { border-color: #3a90ff; color: #f4f8fb; }
-.step { scroll-margin-top: 12px; }
-.step > h3 { display: grid; gap: 4px; }
-.step > h3 small { font-size: 12px; line-height: 1.5; }
-.settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.setting { display: grid; gap: 8px; align-content: start; padding: 12px 14px; border: 1px solid #22394f; border-radius: 7px; background: #0f2034; }
-.setting:has(input[type="checkbox"]:checked):has(.switch) { border-color: #2f6fbf; }
-.setting .switch, .setting .switch:has(input:checked) { padding: 0; border: 0; background: none; }
-.setting .field input[type="number"], .setting .field select { max-width: 220px; }
-.why { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 10px; margin: 0; font-size: 12px; line-height: 1.5; }
-.why dt { color: #6f8aa3; white-space: nowrap; }
-.why dd { margin: 0; color: #a9bccd; }
-.why dd.bad { color: #f08aa4; }
 
 /* --- log --- */
 .log { list-style: none; margin: 0; padding: 0; max-height: 520px; overflow-y: auto; font-size: 12px; }
@@ -241,7 +223,7 @@ summary { color: #8cc6f2; font-size: 12px; cursor: pointer; }
   .main { padding: 16px 12px 24px; }
   .page-header { display: block; }
   .header-side { justify-items: start; margin-top: 12px; }
-  .grid2, .sources, .book, .form, .chain, .switches, .settings { grid-template-columns: minmax(0, 1fr); }
+  .grid2, .sources, .book, .form, .chain, .switches { grid-template-columns: minmax(0, 1fr); }
   .panel { padding: 14px; }
   .bar-row { grid-template-columns: 88px minmax(0, 1fr) 72px; }
   .log li { grid-template-columns: 1fr; gap: 2px; }
