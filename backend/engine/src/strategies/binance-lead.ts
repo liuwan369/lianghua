@@ -67,7 +67,8 @@ export interface BinanceLeadConfig {
    * value from the distance to the 60 s pre-open mean and the time left
    * (leadFairValue), minus the limit and the taker fee, picks the shares:
    * >= EDGE_HIGH -> EDGE_SHARES_HIGH, < EDGE_LOW -> EDGE_SHARES_LOW, else
-   * `shares`. Off, the edge and the shares it would pick are only recorded
+   * `shares`; a high edge behind the line and late buys EDGE_SHARES_LOW
+   * (LATE_BEHIND_BP). Off, the edge and the shares it would pick are only recorded
    * (stage.edge, stage.edgeShares). 29-day backtest with the limit order and
    * the regime pause: +182 (t 1.96, both halves positive). */
   edgeSizing: boolean;
@@ -252,6 +253,15 @@ export const EDGE_HIGH = 0.07;
 export const EDGE_LOW = -0.04;
 export const EDGE_SHARES_HIGH = 15;
 export const EDGE_SHARES_LOW = 5;
+/** Behind and late (user 2026-12-01): a high edge on a signal still more than
+ * LATE_BEHIND_BP behind the 60 s pre-open mean with under LATE_LEFT_SEC left
+ * buys EDGE_SHARES_LOW, not EDGE_SHARES_HIGH. The fair value overrates these
+ * cheap late tickets: live 11-17..12-01 the 15-share ones won 0 of 17
+ * (-40.6, -20.9 of it the extra shares); replay of 1709 filled signals:
+ * +32.1 over the tiers alone, both halves positive, 8 of 9 days
+ * (E:/pm-backup/live/day-1201/sizing.py, sizing_cost.py). */
+export const LATE_BEHIND_BP = 1.5;
+export const LATE_LEFT_SEC = 150;
 /** The close is the 60 s mean before it: the remaining variance of that mean
  * is the variance to its start plus a third of its own 60 s, i.e. the time
  * left minus 40 s. */
@@ -287,10 +297,19 @@ export function retryNumber(stage: Pick<LeadStage, "kind" | "clientOrderId">): n
   const match = /:retry(\d*)$/.exec(stage.clientOrderId);
   return match ? Number(match[1] || 1) : 0;
 }
-/** The shares the edge picks (undefined edge: the configured shares). */
-export function edgeShares(edge: number | undefined, configured: number): number {
+/** The shares the edge picks (undefined edge: the configured shares);
+ * `behindLate`: a high edge buys EDGE_SHARES_LOW (LATE_BEHIND_BP). */
+export function edgeShares(edge: number | undefined, configured: number, behindLate = false): number {
   if (edge === undefined) return configured;
-  return edge >= EDGE_HIGH ? EDGE_SHARES_HIGH : edge < EDGE_LOW ? EDGE_SHARES_LOW : configured;
+  if (edge >= EDGE_HIGH) return behindLate ? EDGE_SHARES_LOW : EDGE_SHARES_HIGH;
+  return edge < EDGE_LOW ? EDGE_SHARES_LOW : configured;
+}
+/** The signal still more than LATE_BEHIND_BP behind the 60 s pre-open mean
+ * (on its own side) with under LATE_LEFT_SEC left. */
+export function behindAndLate(signal: Pick<LeadSignalRecord, "price" | "openMean60" | "direction">, secondsLeft: number): boolean {
+  if (!positive(signal.openMean60) || !positive(signal.price) || !finite(secondsLeft)) return false;
+  const ahead = Math.log(signal.price / signal.openMean60) * 1e4 * (signal.direction === "UP" ? 1 : -1);
+  return ahead < -LATE_BEHIND_BP && secondsLeft < LATE_LEFT_SEC;
 }
 /** Crypto taker fee rate (official 0.07 x p x (1 - p) per share). */
 const TAKER_FEE_RATE = 0.07;
@@ -730,7 +749,8 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     // A limit under the ask (capped at MAX_LIMIT) would only rest: keep the
     // round's attempt for a later signal.
     if (price < ask - EPS) { round.reason = `卖价 ${ask} 高于最高限价 ${MAX_LIMIT}，等下一个信号`; return undefined; }
-    const fair = leadFairValue(event, round.endsAt - event.receivedAtUnix);
+    const left = round.endsAt - event.receivedAtUnix;
+    const fair = leadFairValue(event, left);
     const edge = fair === undefined ? undefined : fair - price - TAKER_FEE_RATE * price * (1 - price);
     if (config.minEdge !== null && edge === undefined) {
       // No fair value (no 60 s open mean or no volatility yet, e.g. after a
@@ -740,7 +760,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (config.minEdge !== null && edge !== undefined && edge < config.minEdge) {
       round.reason = `优势 ${edge.toFixed(2)} 低于 ${config.minEdge}，等下一个信号`; return undefined;
     }
-    const sized = edgeShares(edge, config.shares);
+    const sized = edgeShares(edge, config.shares, behindAndLate(event, left));
     const shares = leadShares(config.edgeSizing ? sized : config.shares, price);
     if (!this.validSizeAndPrice(instrument, shares, price)) {
       round.reason = "数量或限价不符合交易所规则"; return undefined;

@@ -4,6 +4,11 @@
 // - leadFairValue: at the line it is 0.5; ahead of the line with little time
 //   left near 1; behind it near 0; without openMean60 or a volatility none;
 // - edgeShares: >= 0.07 -> 15, < -0.04 -> 5, else the configured shares;
+// - behind and late (user 2026-12-01): a high edge whose signal is still more
+//   than 1.5 bp behind the 60 s pre-open mean with under 150 s left picks 5,
+//   not 15 (live 11-17..12-01: those 15-share buys won 0 of 17); ahead, only
+//   1 bp behind, or with 150 s or more left keeps 15; the signal's own side
+//   (a DOWN is behind when the price is above the mean);
 // - off: the order is 10 shares, the stage records fair / edge / edgeShares;
 //   on: the order carries the picked shares; the state restores either way;
 // - presignPrices signs 5 / 10 / 15 at each limit when edgeSizing is on;
@@ -12,7 +17,7 @@
 // Run after `npm run build`:  node scripts/regress/edge-sizing.mjs
 import assert from "node:assert/strict";
 import { createStrategy, normalizeBinanceLeadConfig, leadFairValue, edgeShares, presignPrices,
-  EDGE_HIGH, EDGE_LOW } from "../../dist/strategies/binance-lead.js";
+  EDGE_HIGH, EDGE_LOW, LATE_BEHIND_BP, LATE_LEFT_SEC } from "../../dist/strategies/binance-lead.js";
 import { receiptIsTrade } from "../../dist/platform/live-settlement.js";
 import { CTF_EXCHANGE, PUSD } from "../../dist/live/contracts.js";
 
@@ -85,6 +90,39 @@ const placed = (config, extra, direction = "UP") => {
   const plan = presignPrices({ maxAsk: 0.8, limitPremium: 0.08, shares: 10, edgeSizing: true }, 0.01);
   assert.deepEqual(plan.find(p => p.price === 0.63).sizes, [5, 10, 15]);
   assert.deepEqual(presignPrices({ maxAsk: 0.8, limitPremium: 0.08, shares: 10 }, 0.01).find(p => p.price === 0.63).sizes, [10]);
+}
+// Behind and late: a high edge does not add shares; it buys 5.
+{
+  assert.equal(LATE_BEHIND_BP, 1.5); assert.equal(LATE_LEFT_SEC, 150);
+  assert.equal(edgeShares(0.2, 10, true), 5, "high edge, behind and late: 5");
+  assert.equal(edgeShares(0.2, 10, false), 15);
+  assert.equal(edgeShares(0, 10, true), 10, "a middle edge keeps the configured size");
+  assert.equal(edgeShares(-0.1, 10, true), 5);
+  // A cheap UP (ask 0.20, limit 0.28: 5 shares clear the $1 minimum) on a signal `behindBp` under the mean, `left` s before the close.
+  const cheap = (config, behindBp, left, direction = "UP") => {
+    const s = createStrategy({ limitPremium: 0.08, shares: 10, restAfterMissSec: 4, maxAsk: 0.8, ...config });
+    const now = START + 300 - left;
+    at(s, { kind: "timer", ts: START - 20 }, START - 20);
+    at(s, book(now - 1, direction === "UP" ? 0.20 : 0.82, direction === "UP" ? 0.82 : 0.20), now - 1);
+    const sign = direction === "UP" ? -1 : 1;
+    const [buy] = submits(at(s, lead(now, direction, { price: 100000 * (1 + sign * behindBp / 1e4), openMean60: 100000, vol300Bp: 1 }), now + 0.002));
+    return { buy, stage: s.exportState().rounds[0].stages[0] };
+  };
+  const late = cheap({ edgeSizing: true }, 2, 120);
+  assert.ok(late.stage.edge >= EDGE_HIGH, `precondition: a high edge ${late.stage.edge}`);
+  assert.equal(late.buy.shares, 5, "2 bp behind, 120 s left: 5 shares");
+  assert.equal(late.stage.edgeShares, 5, "and the stage records it");
+  assert.equal(cheap({ edgeSizing: true }, 2, 120, "DOWN").buy.shares, 5, "a DOWN above the mean is behind too");
+  const early = cheap({ edgeSizing: true }, 2, 160);
+  assert.ok(early.stage.edge >= EDGE_HIGH, `precondition: ${early.stage.edge}`);
+  assert.equal(early.buy.shares, 15, "150 s or more left: 15");
+  const near = cheap({ edgeSizing: true }, 1, 120);
+  assert.ok(near.stage.edge >= EDGE_HIGH, `precondition: ${near.stage.edge}`);
+  assert.equal(near.buy.shares, 15, "only 1 bp behind: 15");
+  // Off: only recorded.
+  const off = cheap({}, 2, 120);
+  assert.equal(off.buy.shares, 10, "edgeSizing off: the configured shares");
+  assert.equal(off.stage.edgeShares, 5, "the 5 it would pick is recorded");
 }
 {
   // The normal CDF saturates: a fair value of exactly 0 or 1 is recorded and restores.

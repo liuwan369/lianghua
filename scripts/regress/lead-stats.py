@@ -524,6 +524,20 @@ class ExitAndEdge(unittest.TestCase):
         self.assertAlmostEqual(e["shadow"]["actual_pnl_usd"], -1.2 - 1.2 - 6.1 + 3.9, places=6)
         self.assertEqual(e["live"]["settled"], 0)
 
+    def test_edge_tier_of_a_capped_order(self):
+        # Behind and late (2026-12-01): a high edge that picked 5 shares is its
+        # own tier, not counted with the 15-share buys.
+        from dashboard.ledger import _edge_tier
+        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 15, "shares": 10}), "high")
+        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 5, "shares": 10}), "high_capped")
+        self.assertEqual(_edge_tier({"edge": 0.0, "edge_shares": 10, "shares": 10}), "mid")
+        self.assertEqual(_edge_tier({"edge": -0.1, "edge_shares": 5, "shares": 10}), "low")
+        # A 5-share base (account 1): capped to 5 equals the base, still capped.
+        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 5, "shares": 5}), "high_capped")
+        # A 5-share pick raised to the venue's $1 minimum (6 sent): still capped.
+        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 5, "shares": 6}), "high_capped")
+        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 15, "shares": 15}), "high")
+
     def test_projection_types(self):
         with self.ledger._connect() as db:
             shadow = json.loads(db.execute("SELECT payload FROM lead_exit_shadows WHERE market_id='0xm43'").fetchone()[0])

@@ -798,6 +798,19 @@ MISSED_STATUSES = frozenset({"CANCELLED", "REJECTED", "ABANDONED"})
 TAKER_FEE_RATE = 0.07
 # Size-by-edge tiers (strategies/binance-lead.ts EDGE_HIGH / EDGE_LOW).
 EDGE_HIGH, EDGE_LOW = 0.07, -0.04
+EDGE_SHARES_HIGH = 15
+
+
+def _edge_tier(order):
+    """An order's size-by-edge tier: low / mid / high by its edge, and since
+    2026-12-01 high_capped for a high edge that picked 5, not 15 (behind the
+    line and late: binance-lead.ts LATE_BEHIND_BP). `shares` is what went out
+    (raised to the venue's minimum, or a 5-share base), so the pick is read."""
+    edge = order["edge"]
+    if edge >= EDGE_HIGH:
+        return "high_capped" if order["edge_shares"] < EDGE_SHARES_HIGH - 1e-9 else "high"
+    return "low" if edge < EDGE_LOW else "mid"
+
 LATE_BUCKETS = (("<0", None, 0), ("0-50", 0, 50), ("50-100", 50, 100), ("100-200", 100, 200),
                 ("200-400", 200, 400), (">400", 400, None))
 # Skip reasons of binance-lead.ts (decide/fund/roundReason/onEvent) and the
@@ -3022,7 +3035,8 @@ class Ledger:
         # Size by edge. Shadow (edgeSizing off): each settled filled order's
         # result scaled to the shares its edge picked (same fill, same price).
         # Live: the orders sized by edge. Tiers: low (edge < EDGE_LOW, 5
-        # shares), mid (the configured size), high (edge >= EDGE_HIGH, 15).
+        # shares), mid (the configured size), high (edge >= EDGE_HIGH, 15),
+        # high_capped (a high edge behind the line and late, 5: _edge_tier).
         sized = [o for o in settled if o.get("edge") is not None and o.get("edge_shares") is not None and o.get("shares")]
         shadow_sized = [o for o in sized if o.get("edge_sizing") is not True]
 
@@ -3031,7 +3045,7 @@ class Ledger:
             return None if value is None else value * o["edge_shares"] / o["shares"]
         tiers = {}
         for o in sized:
-            label = "high" if o["edge"] >= EDGE_HIGH else "low" if o["edge"] < EDGE_LOW else "mid"
+            label = _edge_tier(o)
             row = tiers.setdefault(label, {"settled": 0, "won": 0, "pnl_usd": None})
             row["settled"] += 1
             row["won"] += o["outcome"] == "won"

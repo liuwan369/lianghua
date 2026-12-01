@@ -49,14 +49,16 @@
   // Size by edge (edgeSizing): the fair value at the signal less the limit
   // and fee. Shadow while off: each order's result scaled to the shares its
   // edge would have picked.
-  const TIERS = [["low", "优势 < -0.04（买 5 股）"], ["mid", "中间（原股数）"], ["high", "优势 ≥ 0.07（买 15 股）"]];
+  const TIERS = [["low", "优势 < -0.04（买 5 股）"], ["mid", "中间（原股数）"], ["high", "优势 ≥ 0.07（买 15 股）"],
+    // Since 2026-12-01: a high edge still 1.5 bp behind the line with under 150 s left buys 5; shown when there are any.
+    ["high_capped", "优势 ≥ 0.07 但落后又晚（买 5 股）", true]];
   const renderEdge = (e) => {
     if (!e) return html`<p class="empty">没有数据</p>`;
     if (!e.judged) return html`<p class="empty">还没有带优势记录的单（新版本部署后开始记录）</p>`;
     const shadow = e.shadow || {}, live = e.live || {}, tiers = e.tiers || {};
     const diff = num(shadow.sized_pnl_usd) === null || num(shadow.actual_pnl_usd) === null ? null : shadow.sized_pnl_usd - shadow.actual_pnl_usd;
     return html`<div class="table-wrap"><table class="t"><thead><tr><th class="l">优势档</th><th>已出结果</th><th>胜率</th><th>盈亏</th></tr></thead><tbody>
-      ${TIERS.map(([key, text]) => html`<tr><td class="l">${text}</td><td class="num">${fmt.int(tiers[key]?.settled ?? 0)}</td><td class="num">${fmt.pct(tiers[key]?.win_rate ?? null)}</td><td class="num ${fmt.tone(tiers[key]?.pnl_usd)}">${fmt.money(tiers[key]?.pnl_usd ?? null)}</td></tr>`)}
+      ${TIERS.filter(([key, , optional]) => !optional || tiers[key]).map(([key, text]) => html`<tr><td class="l">${text}</td><td class="num">${fmt.int(tiers[key]?.settled ?? 0)}</td><td class="num">${fmt.pct(tiers[key]?.win_rate ?? null)}</td><td class="num ${fmt.tone(tiers[key]?.pnl_usd)}">${fmt.money(tiers[key]?.pnl_usd ?? null)}</td></tr>`)}
       </tbody></table></div>
       <div class="cards" style="margin-top:10px">
       ${shadow.settled ? html`${card("模拟：按优势定股", fmt.money(shadow.sized_pnl_usd), `原股数 ${fmt.money(shadow.actual_pnl_usd)} · ${fmt.int(shadow.settled)} 单`, fmt.tone(shadow.sized_pnl_usd))}

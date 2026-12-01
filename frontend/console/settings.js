@@ -40,7 +40,7 @@
   // The switches: [key, name, what it does].
   const SWITCHES = [
     ["regimePause", "行情太乱就暂停", "信号前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 就不下这个信号；刚启动不满 5 分钟算不出时也不下"],
-    ["edgeSizing", "按优势定股数", "优势 ≥ 0.07 买 15 股，< −0.04 买 5 股，其余按每场股数"],
+    ["edgeSizing", "按优势定股数", "优势 ≥ 0.07 买 15 股（信号时还落后开盘线 1.5 bp 以上、离结束不到 150 秒的买 5 股），< −0.04 买 5 股，其余按每场股数"],
     ["retrySameDirNoBand", "再试时同方向不看开盘线", "只对再试的单：信号和第一单同方向时，超出开盘线范围也买（卖价上限等其他规则照用）；样本少，建议先关着"],
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
