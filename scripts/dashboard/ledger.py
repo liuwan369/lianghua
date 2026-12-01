@@ -429,7 +429,7 @@ def _strategy_projection(value):
         result = {key: _number(source.get(key)) for key in (
             "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "openBandBp",
             "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
-            "ratchetStepUsd", "ratchetLiftUsd", "restAfterMissSec", "retryMax")}
+            "ratchetStepUsd", "ratchetLiftUsd", "restAfterMissSec", "retryMax", "minEdge")}
         venues = source.get("leadVenues")
         result["leadVenues"] = [v for v in venues if v in LEAD_VENUES] if isinstance(venues, list) else None
         result["tokyoRelay"] = source.get("tokyoRelay") if isinstance(source.get("tokyoRelay"), bool) else None

@@ -143,6 +143,10 @@ class LeadLedger(unittest.TestCase):
         self.assertEqual(view["config"]["maxAsk"], 0.8, "the round's ask cap reaches the runtime view")
         self.assertEqual(view["config"]["leadVenues"], ["bybit", "binance", "okx"], "and its signal venues")
         self.assertIs(view["config"]["tokyoRelay"], True)
+        # minEdge (user 2026-12-01: the console showed 不限 on every account).
+        self.assertIsNone(view["config"]["minEdge"], "the default: no minimum")
+        set_on = _strategy_projection({**self.data["runtime"], "config": {**self.data["runtime"]["config"], "minEdge": -0.02}})
+        self.assertEqual(set_on["config"]["minEdge"], -0.02)
         current = view["currentRound"]
         self.assertEqual((current["upTokenId"], current["downTokenId"]), (UP, DOWN))
         self.assertEqual((current["upShares"], current["downShares"]), (3, 0))
