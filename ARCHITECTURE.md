@@ -4,17 +4,18 @@
 
 ## 进程
 
-控制台和交易引擎分成两半（2026-11-21）：**控制台**（`system-dashboard-server.py`）只看数据、发命令，不碰私钥；**引擎代理**（`engine_agent.py`，每台交易机一个）管引擎进程、账户私钥、策略参数和运行记录。两者之间只走代理的 HTTP 接口（只监听本机，跨机器走 SSH 隧道）。现在两半还都在爱尔兰 `pm-ire` 上；之后每个账户一台交易机（`pm-a`、`pm-b`），`pm-ire` 只留控制台。**东京 ap-northeast-1**（`pm-tokyo`）只做转发：收 Bybit/币安/OKX 成交，签名后发给每台交易机。
+控制台和交易引擎分在不同机器上（2026-11-22 起）：**控制台**（`system-dashboard-server.py`，`pm-ire` 上每个账户一个进程）只看数据、发命令，不碰私钥；**引擎代理**（`engine_agent.py`，每台交易机一个：`pm-a` 账户 1、`pm-b` 账户 2、`pm-c` 账户 3）管引擎进程、账户私钥、策略参数和运行记录。两者之间只走代理的 HTTP 接口（代理只监听本机，控制台经 SSH 隧道连过去，接口见 [API.md](API.md)「交易机代理接口」）。**东京**（`pm-tokyo`）只做转发：收 Bybit/币安/OKX 成交，签名后发给三台交易机。
 
 ```
  浏览器 ──https──> nginx 443（basic auth，读 10 r/s、写 1 r/s）
                       │ X-PM-Authenticated
                       ▼
-        控制台 system-dashboard-server.py  127.0.0.1:18766（systemd pm-console，不含私钥）
-          │ 每秒 GET /state（缓存，网页都读缓存）；运行记录按字节复制到 data/console/replica/
-          │ 子进程: projection_worker.py ── 副本 → data/console/ledger.sqlite3
-          ▼  http://127.0.0.1:18767（同机直连；跨机器经 SSH 隧道）
-        引擎代理 engine_agent.py（systemd pm-agent，只监听本机）
+        pm-ire：控制台 system-dashboard-server.py，每个账户一个（systemd pm-console@<id>，
+          127.0.0.1:18766 / 18776 / 18786，不含私钥）
+          │ 每秒 GET /state（缓存，网页都读缓存）；运行记录按字节复制到 data/console-<id>/replica/
+          │ 子进程: projection_worker.py ── 副本 → data/console-<id>/ledger.sqlite3
+          ▼  本机 18777 / 18787 / 18797 ──SSH 隧道 pm-tunnel@pm-a/b/c──> 交易机 127.0.0.1:18767
+        pm-a / pm-b / pm-c：引擎代理 engine_agent.py（systemd pm-agent，只监听本机）
           │ 子进程: node dist/cli/account-data.js（账户只读，--max-old-space-size=160）、账户检查
           │ 启停: systemd-run --scope pm-engine-<run_id>（CPUWeight 200，Nice -5）
           ▼
@@ -27,24 +28,23 @@
 
 | 进程 | 机器 | 启动方式 | 职责 |
 |---|---|---|---|
-| 控制台 | 控制台机 | systemd `pm-console` | HTTP API、托管前端、SSE 推送、复制运行记录、账本投影；命令转给代理 |
+| 控制台 | pm-ire | systemd `pm-console@<id>`，一个账户一个 | HTTP API、托管前端、SSE 推送、复制运行记录、账本投影；命令转给代理 |
+| 隧道 | pm-ire | systemd `pm-tunnel@pm-a/pm-b/pm-c` | 把本机 18777/18787/18797 转到各交易机代理的 18767 |
 | 引擎代理 | 交易机 | systemd `pm-agent` | 启停引擎、暂停/继续、账户检查、账户读取、策略参数、按字节提供运行记录、本机 CPU（含被抢比例）和内存 |
 | 交易引擎 | 交易机 | 代理 `_start_trading`，一台一个 | 领先信号 → 策略 → 下单 → 成交 → 结算 |
-| 账本投影 | 控制台机 | 控制台拉起 `scripts/dashboard/projection_worker.py` | 读运行记录副本，写 `data/console/ledger.sqlite3` |
+| 账本投影 | pm-ire | 控制台拉起 `scripts/dashboard/projection_worker.py` | 读运行记录副本，写 `data/console-<id>/ledger.sqlite3` |
 | 账户读取 | 交易机 | 代理常驻子进程 `dist/cli/account-data.js` | 余额、挂单、持仓、成交、Data API 平仓结果 |
-| 转发 | 东京 | systemd `pm-relay` | 收 Bybit/币安/OKX 成交，`venue|id|seq|tradeTimeMs|price|tokyoRecvMs|mac` 发给每台交易机 |
+| 转发 | 东京 | systemd `pm-relay` | 收 Bybit/币安/OKX 成交，`venue|id|seq|tradeTimeMs|price|tokyoRecvMs|mac` 发给三台交易机（`relay.env` 的 `PM_RELAY_TARGET_HOST` 逗号分隔，端口 47001） |
 
 引擎下单用自己的行情 WS，市场发现只走 Gamma（`live/discovery.ts`）。
 
 引擎跑在独立 systemd scope `pm-engine-<run_id>` 里，重启代理或控制台都不会停掉引擎；代理重启后按 pid 重新接管（`results/engine-run.json`）。
 
-**代理接口**（`engine_agent.py make_handler`，`dashboard/agent.py` 是控制台这边的客户端）：`GET /state`（进程事实、已发布配置和草稿、账户快照版本、本机指标、运行记录列表、`box`、`now`）、`GET /account/snapshot`、`GET /journal?run=&offset=&tail=&max=`（只按运行编号，`tail` 是控制台副本末尾 256 字节的 sha256，对不上返回 `diverged`）、`POST /commands`、`/config/draft`、`/config/activate`、`/account/refresh`、`/reset`。回复里不含任何秘密。
+**连不上 ≠ 停了**：控制台 5 s 内没拿到 `/state`，`processRunning` 为 null，页面显示「连不上引擎机」（盘口、系统状态也一样，不写"没在运行"），启动、发布参数、清空数据一律拒绝（503）；引擎照常交易，风控在引擎里。代理报的 `box` 或钱包和控制台设的 `PM_AGENT_BOX`/`PM_ACCOUNT_WALLET` 不一致时同样拒绝所有写操作。交易机上的配置或草稿文件读不出来时，`/state` 照常回复，只把那一项写成 null 和错误原因（12-02 起），停止照样能用。
 
-**连不上 ≠ 停了**：控制台 5 s 内没拿到 `/state`，`processRunning` 为 null，页面显示「连不上引擎机」，启动、发布参数、清空数据一律拒绝（503）；引擎照常交易，风控在引擎里。代理报的 `box` 或钱包和控制台设的 `PM_AGENT_BOX`/`PM_ACCOUNT_WALLET` 不一致时同样拒绝所有写操作。
+**交易机**：`pm-a`（63.35.183.205）、`pm-b`（54.217.184.66）、`pm-c`（34.253.90.237），每台只跑 `pm-agent` 和引擎（`deploy.py engine-a|engine-b|engine-c`，按 `/root/.config/pm-system/box-id` 认机器，发错就拒绝）。pm-ire 经 `pm-tunnel@pm-a/pm-b/pm-c`（`ssh -N -F /root/.ssh/tunnels.config`）把本机 18777、18787、18797 转到各自代理的 18767（`config/accounts.json` 的 `agentUrl`）；这把隧道钥匙在交易机上只准转发 18767（`restrict,permitopen,command=/bin/false`），不能登录也不能执行命令；`HostKeyAlias` 让换 IP 时只改 `HostName` 一行。交易机防火墙（nftables）：只开 22（SSH，钥匙登录）和来自东京的 47001（TCP+UDP）。
 
-**交易机**（2026-11-22 起备好，还没有账户）：`pm-a`（63.35.183.205）、`pm-b`（54.217.184.66），每台只跑 `pm-agent` 和引擎（`deploy.py engine-a|engine-b`，按 `/root/.config/pm-system/box-id` 认机器，发错就拒绝）。控制台机经 `pm-tunnel@pm-a`、`pm-tunnel@pm-b`（`ssh -N -F /root/.ssh/tunnels.config`）把本机 18777、18787 转到各自代理的 18767；这把隧道钥匙在交易机上只准转发 18767（`restrict,permitopen,command=/bin/false`），不能登录也不能执行命令；`HostKeyAlias` 让换 IP 时只改 `HostName` 一行。交易机防火墙（nftables）：只开 22（SSH，钥匙登录）和来自东京的 47001（TCP+UDP）。
-
-**运行记录复制**（`dashboard/replica.py`）：只追加写（不改名，账本对新 inode 会判成重写），最后一行没传完整没关系（账本只读到最后一个换行）。副本落后时投影标 `stale`、`replication_behind`；上一次运行没复制完不准启动下一次，否则那段尾巴会丢。
+**运行记录复制**（`dashboard/replica.py`）：只追加写（不改名，账本对新 inode 会判成重写），最后一行没传完整没关系（账本只读到最后一个换行）。副本落后时投影标 `stale`、`replication_behind`；上一次运行没复制完不准启动下一次，否则那段尾巴会丢。副本和交易机上的不一致（`diverged`）就停止复制，投影状态是 `diverged`，启动被拒并写明要先处理这份记录（等是等不好的）。
 
 行情采集与录制（`cli/market-snapshot.ts`、`cli/market-recorder.ts`、`dashboard/market-projection.ts`）现在不在任何机器上跑：2026-11-12 停了都柏林的录制，爱尔兰不装这个服务；旧录制在本机 `E:/pm-backup/market-history/`（到 11-13）。
 
@@ -52,7 +52,7 @@
 
 ### 启动与停止
 
-启动（`POST /api/runtime/commands {action:"start", requestId, revision}` → 控制台 `strategy_control` → 代理 `POST /commands` → `_start_trading`）必须同时满足：`revision` 等于已发布的版本号（> 0）、`requestId` 是 UUID（同一个编号重发只返回当前状态）、服务器环境 `PM_TRADING_LIVE_UNLOCK=1`、账户检查通过（签名、授权、结算凭据）、没有在跑的引擎、拿到 `deployment.lock`。不选市场：引擎自己从 Gamma 发现当前场，中途启动就等下一场。启动前把旧 run 的 journal 打包进 `results/archive/<run>.tar.gz`，`results/live/` 只留最新 3 个（`prune_run_journals`）。
+启动（`POST /api/runtime/commands {action:"start", requestId, revision}` → 控制台 `strategy_control` → 代理 `POST /commands` → `_start_trading`）必须同时满足：`revision` 等于已发布的版本号（> 0）、`requestId` 是 UUID（同一个编号重发只返回当前状态）、服务器环境 `PM_TRADING_LIVE_UNLOCK=1`、账户检查通过（签名、授权、结算凭据）、没有在跑的引擎（代理记的 pid，和直接问系统有没有 `dist/cli/platform.js` 进程，两个都要没有；问不出来也不启动）、拿到 `deployment.lock`。不选市场：引擎自己从 Gamma 发现当前场，中途启动就等下一场。启动前把旧 run 的 journal 打包进 `results/archive/<run>.tar.gz`，`results/live/` 只留最新 3 个（`prune_run_journals`）。
 
 ```
 node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds <n>
@@ -81,7 +81,7 @@ node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds 
 |---|---|
 | `cli/platform.ts` | 引擎唯一入口：参数、市场发现与换轮（15 s 发现，提前 10 s 预热下一场）、策略挂载、配置/控制文件 1 s 轮询、结算调度 15 s、写 journal、停机流程 |
 | `cli/relay.ts` | 东京转发入口：三家交易所成交 → HMAC 签名 → UDP×2 + TCP 发给每台引擎机（`PM_RELAY_TARGET_HOST` 逗号分隔多个，`createRelayFanout` 每台一个发送器，一台断了不影响别的） |
-| `cli/market-snapshot.ts`、`cli/market-recorder.ts` | 行情采集与全量录制（现在不运行，留给伦敦录制机） |
+| `cli/market-snapshot.ts`、`cli/market-recorder.ts` | 行情采集与全量录制（现在不运行；伦敦录制机跑的是独立脚本 `scripts/recorder/rec.mjs`） |
 | `cli/account-data.ts` | 账户读取器入口（stdin 收只读命令，JSONL 输出） |
 | `cli/account-check.ts` | 一次性账户检查（钱包、签名、授权、余额） |
 | `platform/core.ts` | `TradingCore`：资金预留、订单状态机、成交入账、持仓、风控与停机、对账 |
@@ -96,7 +96,7 @@ node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds 
 | `live/clob/client.ts` | `ClobWrapper`：签名、下单 HTTP（超时 3 s）、撤单、心跳、连接保活（undici Agent，空闲 60 s，每 30 s 触达）；按 `/clob-markets` 的 `v` 记每个 token 走哪个交易所（V1 CTF Exchange 域 "2" / V2 ExchangeV3 域 "3"） |
 | `live/clob/wallet.ts` | 钱包、funder、签名类型 |
 | `live/feeds/polymarket.ts` | 公共行情 WS：L2 盘口、新鲜度看门狗 |
-| `live/feeds/user.ts` | 认证用户 WS：订单与成交，断线补偿 |
+| `live/feeds/user.ts` | 认证用户 WS：订单与成交，断线补偿（12-02 删掉了从没用过的 `account-event-ledger.ts`） |
 | `live/feeds/index.ts` | `FeedQueue`：同一 key 只留最新盘口；币安信号走优先通道，不合并 |
 | `live/feeds/lead-trades.ts` | 领先成交：Bybit（stream.bybit.com + stream.bytick.com）、币安 USD-M（`fstream.binance.com/market/ws/btcusdt@aggTrade`）、OKX（`BTC-USDT-SWAP`）直连，加东京转发（`relay` 编解码、监听、HMAC 校验），每家按成交编号去重、谁先到用谁（`VenueIngest`、`runLeadTrades`、`leadSignalFeed`） |
 | `live/feeds/binance-trades.ts` | `LeadSignalDetector`：每家一个，250 ms 窗口判信号；带开盘价、开盘前 60 s 均价、信号前 300 s 的信号数和每秒波动 |
@@ -125,10 +125,10 @@ node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds 
 | `dashboard/account_data.py` | 管理 account-data 子进程，缓存快照（代理每 60 秒读一次，控制台看到新成交时让它立即读） |
 | `dashboard/strategy_config.py` | binance-lead 配置与草稿持久化（默认值、校验范围同引擎）、支持的币种 |
 | `dashboard/config.py` | 配置文件锁与错误类型 |
-| `dashboard/market_snapshot.py` | 校验采集器快照 |
 | `dashboard/system_metrics.py` | 主机与进程指标（CPU 不含被抢部分，被抢单独给 `steal_percent`） |
+| `dashboard/timestamps.py` | 时间字段统一成 epoch 秒 |
 | `dashboard_account.py` | 账户配置的检查与保存，响应不含秘密 |
-| `deploy.py` | 部署（爱尔兰控制台 + 代理 + 引擎、东京转发） |
+| `deploy.py` | 部署：pm-ire 的控制台和隧道、pm-a/b/c 的代理和引擎、东京转发 |
 | `backtest.py` | 读录制行情（本机回测用） |
 
 ### `frontend/console/`
@@ -138,8 +138,8 @@ node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds 
 | `overview.html` + `overview.js` | 总览：每个账户一张卡片（状态、今日、余额、行情、引擎机 CPU 和被抢），参数对比（不同的行标黄），结果对比（买到率、胜率、每股盈亏带样本数，结算不到 20 场标黄）；每 5 s 轮询各账户自己的 `/acct/<id>/api/...` |
 | `auto-trade.html` + `live.js` | 实盘：启停命令、今日数字、信号源、当前场盘口、本场信号与下单 |
 | `stats.html` + `stats.js` | 统计：`/api/stats/lead` 的漏斗、按优势定股数、限价单（立即成交和挂着成交）、没买到的单、没买到后再试（实盘按第几次分，加关着时的模拟）、行情太乱就暂停（模拟）、晚了多少毫秒、速度分解、按信号源、跳过原因、按小时；范围本次运行 / 今天 / 7 天 / 全部。 |
-| `history.html` + `history.js` | 历史：`/api/orders/lead` 分页，按 `market_id` 合成一场一行（买单、挂单补单、反向卖单），点一行展开看每张单 |
-| `settings.html` + `settings.js` | 设置：策略参数（草稿→发布；分组：开关〔行情太乱就暂停、按优势定股数、再试时同方向不看开盘线〕、信号、什么时候买、怎么买〔每场股数、限价加价、卖价上限、挂单秒数、没买到后再试最多几次〕、风控、高级），账户（只读），系统状态，运行日志，清空统计数据。 |
+| `history.html` + `history.js` | 历史：`/api/orders/lead` 分页，按 `market_id` 合成一场一行（第一单和再试；旧版本的挂单补单、反向卖单照样显示），点一行展开看每张单 |
+| `settings.html` + `settings.js` | 设置：策略参数（草稿→发布；分组：开关〔行情太乱就暂停、按优势定股数、再试时同方向不看开盘线〕、信号、什么时候买、怎么买〔每场股数、限价加价、卖价上限、卖价下限、挂单秒数、没买到后再试最多几次〕、风控、高级），账户（只读），系统状态，运行日志，清空统计数据。 |
 | `console.css` | 全站唯一样式表 |
 | `shared/preview-core.js` | 请求（都带本账户前缀 `apiBase` = `/acct/<id>`）、转义模板 `html```、格式化（北京时间）、轮询（标签页隐藏时暂停）、侧栏（账户切换，切过去停在同一页）、每页顶部的账户标记 |
 | `shared/stream.js` | 推送客户端：登记页面的 GET，用一条 EventSource 订阅 |
@@ -154,39 +154,29 @@ journal（交易机）─> 代理 /journal ─> 控制台副本 ─> projection_
 账户读取器（交易机）─> 代理 /account/snapshot ─> 控制台缓存 ─> /api/account/snapshot、official_pnl ─> 统计与历史
 ```
 
-成交校验（`TradingCore.applyFill`）：价格不劣于限价；买单按花的钱判断（已成交成本 + 这笔 ≤ 股数 × 限价 + 0.01 USDC），因为买单签的是 USDC 上限，按更便宜的价格成交会多给股数；卖单按股数判断。FAK 从不挂单：交易所回 `matched` 后，回执列出的成交（`tradeIds`）都入账了就终结（买满为 `FILLED`，否则 `CANCELLED`，剩余作废、释放预留）；对回 `matched` 的 FAK 不发撤单（交易所会拒），还没到的成交留给账户恢复去扫。
+成交校验（`TradingCore.applyFill`）：价格不劣于限价；买单按花的钱判断（已成交成本 + 这笔 ≤ 股数 × 限价 + 0.01 USDC），因为买单签的是 USDC 上限，按更便宜的价格成交会多给股数；卖单按股数判断。执行层保留 FAK（策略不再用它下单，预签名按 FAK 的槽位存）：FAK 从不挂单：交易所回 `matched` 后，回执列出的成交（`tradeIds`）都入账了就终结（买满为 `FILLED`，否则 `CANCELLED`，剩余作废、释放预留）；对回 `matched` 的 FAK 不发撤单（交易所会拒），还没到的成交留给账户恢复去扫。
 
 签名后、POST 前把签名和载荷 fsync 到 `<state>.intent`。POST 结果不明时订单进 `UNKNOWN` 并阻断该市场，等对账，绝不为不确定的 POST 再生成一张新单。账户恢复时交易所查不到的 GTC 单，本场未结束前最多原样重发同一份已签名订单两次；FAK 单、只挂单和 binance-lead 的 GTC 从不重发（信号早已过期，`replaysPreparedOrder`）。
 
-FAK 没成交的回复（`ClobWrapper.submitOrder` 的 `fakKilled`）：交易所报 "no orders found to match with FAK order"（实盘是 HTTP 400 `{error, orderID}`，带我们签名的哈希），或 `success` + `unmatched` + makingAmount/takingAmount 为 0 + 没有 tradeIDs，网关给 `rejected`，订单直接 `REJECTED`、释放预留、不阻断市场。`delayed`（撮合还没发生）照常 `OPEN` 等用户 feed；超时、5xx、连接断开仍是 `UNKNOWN`。账户恢复里，回执拿到过、详情 404、开放订单和成交扫描里都没有、该 token 没持仓的 FAK 当场放弃（`abandonsMissingFak`），不等 `UNKNOWN_ABANDON_AFTER_SEC` 的 5 分钟。journal 的 `order` 行带 `error`（交易所原话，过 `safeErrorMessage`）。
+FAK 没成交的回复（`fakMatchedNothing`，`live/clob/client.ts`）：交易所报 "no orders found to match with FAK order"（实盘是 HTTP 400 `{error, orderID}`，带我们签名的哈希），或 `success` + `unmatched` + makingAmount/takingAmount 为 0 + 没有 tradeIDs，网关给 `rejected`，订单直接 `REJECTED`、释放预留、不阻断市场。`delayed`（撮合还没发生）照常 `OPEN` 等用户 feed；超时、5xx、连接断开仍是 `UNKNOWN`。账户恢复里，回执拿到过、详情 404、开放订单和成交扫描里都没有、该 token 没持仓的 FAK 当场放弃（`abandonsMissingFak`），不等 `UNKNOWN_ABANDON_AFTER_SEC` 的 5 分钟。journal 的 `order` 行带 `error`（交易所原话，过 `safeErrorMessage`）。
 
 ```
 Bybit ×2 / 币安 / OKX 直连 + 东京转发 ─> lead-trades 每家去重 ─> 每家一个 LeadSignalDetector ─> leadEvent（全部字段）─> 优先队列 ─> platform.publish ─> 策略 onEvent
 ```
 
-## 策略 `binance-lead`
+## 策略 `binance-lead` 的实现
 
-默认值（`BINANCE_LEAD_DEFAULTS`）：`shares 5`、`thresholdBp 2`、`windowMs 250`、`limitPremium 0.03`、`fromSec 15`、`toSec 265`、`maxAsk 0.80`、`leadVenues [bybit, binance, okx]`、`tokyoRelay true`、`directVenues [bybit, binance, okx]`、`openBandBp 0`、`openLine tick`、`restAfterMissSec 5`、`regimePause false`、`edgeSizing false`、`minEdge null`、`retryMax 0`、`retrySameDirNoBand false`、`maxQuoteAgeSeconds 2`、`maxQuoteSkewSeconds 1.5`。可选 `roundBudgetUsd`、`totalBudgetUsd`、`dailyLossUsd`。实盘配置在控制台设置页，见 [STRATEGY.md](STRATEGY.md)。
+规则、每项设置的意思和默认值都在 [STRATEGY.md](STRATEGY.md)，这里只写实现。
 
-- 开盘线（`openBandBp`、`openLine`）：`LeadSignalDetector` 按成交时间记下每场开盘价（`openPrice`，本场开始时刻或之前最后一笔成交）和开盘前 60 秒均价（`openMean60`，每整秒最后一笔成交的均价，和官方目标价的 Chainlink 60 s TWAP 同一窗口）。策略只在信号离开盘线 −openBandBp ≤ d < openBandBp 时下单（d 按信号方向取正负，单位 bp），`openLine` 选用哪条线。
-- 信号源（`leadVenues`、`tokyoRelay`、`directVenues`，引擎启动时生效）：每家交易所一个检测器，窗口里只有那一家的价格；同一笔成交从直连和东京两条线来，谁先到用谁（`line` 记 `direct`/`tokyo`）。不在 `directVenues` 里的交易所不开爱尔兰直连，只走东京；东京转发没开（或没有中继密钥）时三家都直连。实际开了直连的交易所在运行快照 `lead_direct`。
-- 按优势定股（`edgeSizing`）：`leadFairValue()` 用信号的 `price`/`openMean60`/`vol300Bp` 和剩余秒数算公允价，`decide` 算优势 = 公允价 − 限价 − 吃单费，`edgeShares()` 挑 5 / `shares` / 15；stage 记 `fair`/`edge`/`edgeShares`，开关关着时下单仍用 `shares`。`presignPrices` 返回每个限价的 `sizes`，`clob/client.ts presign` 每种股数各签一张。restore 时每张 stage 的股数必须是三种之一（认回的单例外）。
-- 优势下限（`minEdge`）：`decide` 算出 `edge` 后、定股数前判；低于就写 `round.reason`（优势 x 低于 y，等下一个信号），本场不占这次尝试。没有 `fair`（`leadFairValue` 缺开盘均价或波动，重启后前 300 s）时也不下（2026-11-28 起；之前是放行）。
-- 没买到后再试（`retryMax`，2026-11-30，默认 0；代替 11-27 的反向再试）：`decideRetry` 在本场最后一张买单 0 成交且已结束（CANCELLED / REJECTED / ABANDONED、没有在挂的），且核心里那张单不在对账中（`reconciliationPending`、没有预留、没有成交）时看下一个信号，不限方向；本场任何一张单有成交就不再试。还有次数（`stages.length − 1 < retryMax`）就走 `decide(…, retry=n)`，第一单的所有规则照用（时间窗、开盘线范围、盘口、maxAsk、行情暂停、minEdge、按优势定股、预算、余额），被挡不算用掉次数；`retrySameDirNoBand` 开着时，和第一单同方向的再试跳过开盘线范围。发出的 stage 是 `kind: "retry"`、client id `:retry<n>`，GTC，`restAfterMissSec` 后撤。没次数了（含 0）只记第一个会买的信号到 `round.retryShadow`（`at/direction/ask/nth/skip off|limit`，每场一条，不再改），收盘后写一行 `lead_retry_shadow`（`leadRetryShadowFields`，带 `limit_premium`、`config_shares`、`retry_max`）。`heldBuy(round)` = 本场有成交的那张单。恢复：`:retry<n>` 只认作本场第 n 张再试（前面正好 n 张），所以认回不会超过次数；老引擎的 `:retry`、`:rest` 读成第 1 次再试。账本：`stage retry`（和旧的 `rest`）不算漏斗的单数和买到率，盈亏算进总盈亏；场里只有它成交时官方盈亏落在它这行；统计块 `retry`。
-- 已去掉（2026-11-30）：FAK 入场和它的只挂单补单（`entryOrder`、`restShadow`、`:rest`）、反向信号卖出（`exitOnReverse`、`decideExit`/`sendExit`、`:exit`、`lead_exit_shadow`）、反向再试（`retryReverse`、`retryReverseBp`）。`RETIRED_CONFIG_KEYS` 列出这些配置键，`normalizeBinanceLeadConfig` 和控制台 `RETIRED_FIELDS` 读旧文件时丢弃；restore 丢弃旧场次的 `exitFirst`、`exit` 和旧形状的 `retryShadow`。执行层（`core.ts`、`client.ts`）的 FAK 支持保留不动。`live-settlement.ts receiptIsTrade` 仍认带交易所 `OrderFilled` 的回执是撮合不是赎回（旧卖单的场）；账本 `_apply_exit` 仍把旧卖单收回并进买单行的盈亏。
-- 行情太乱（`regimePause`）：每个信号带 `signals300`（这家检测器信号前 300 s 的信号数）和 `vol300Bp`（前 300 个整秒的每秒对数收益标准差）；`regimePause()` 判 > 12 或 > 0.89。开关开着时 `decide` 跳过这个信号，本场等下一个；关着时只在 `lead_order` 记 `regime_pause`。重启后前 300 s 没有这两个数：开关开着时不下（2026-11-28 起；11-27 22:45 账户 3 重启 4 分钟后买进了一场前 5 分钟 383 个信号的行情），关着时照常下单。
-- 信号（`LeadSignalDetector`，在 feed 一侧）：领先成交价比之前 `windowMs` 内（按成交时间）最低价高 ≥ `thresholdBp` 为 UP，比最高价低 ≥ `thresholdBp` 为 DOWN；只认本地收到时间在开盘后 `[fromSec, toSec)` 秒内的成交。检测器参数跟当前场的配置走，场与场之间跟已保存配置。
-- 一场一份配置：发现新场时复制当前配置；开场前 10 s（`CONFIG_FREEZE_SEC`）之前保存的修改还会跟进，之后冻结。
-- 只接 `now <= startsAt` 时发现的场；中途启动等下一场。
-- 当前盘口：本场最新一帧，一边没卖价也算。两边都有卖价、到达时年龄 ≤ 2 s、两边时间差 ≤ 1.5 s、两边卖价之和 ≤ 1.05 才算新鲜。行情断线、账户恢复（只限被阻断的市场）后作废，等新的一帧。
-- 下单：本场第一个"当前盘口新鲜"、这一边卖价 ≤ `maxAsk`、在开盘线范围内（开了暂停时还要不乱）的信号，买信号那一边，限价 = 卖价 + `limitPremium`（向下取到 tick，最多 0.99），`shares` 股（不到 1 美元抬到 1 美元，金额凑整到分），`clientOrderId = <instanceId>:<marketId>:1`，GTC。不合格就等下一个信号，不算本场的尝试。
-- 一场一个持仓：第一单加最多 `retryMax` 张再试，任何一张有成交就不再买；持有到结算。
-- 下单前检查：单场预算、总预算、可用资金、tick 与最小股数、费用预估。
-- 重启时未提交的 `CREATED` 意图标为 `ABANDONED`，从不补发。
-- journal 每个信号一行 `lead_signal`：信号字段、所在场次、结果（`order_submitted`/`skipped`/`no_round`/`stopping`）和本场 reason、下单的限价与卖价；再试信号被规则拦下时 reason 是这个信号自己的原因（`signalNote`：「第 n 次再试：…」「再试次数已用完」），本场 reason 仍是上一单的状态。账本把它存成事件 `lead_signal`（不建场次行、不算成交），控制台用它显示"这场为什么没下单"。
-- journal 每笔订单一行 `lead_order`（`cli/platform.ts` leadOrderFields，event_id `lead_order:<clientOrderId>`）：订单到 FILLED/CANCELLED/REJECTED 或意图 ABANDONED 时写，否则在场次结束或停机时按当时状态写。带信号来源（venue/line）、各阶段时间（毫秒 epoch：成交 `trade_time_ms` 是交易所时钟，`signal_recv_ms`/`decision_ms`/`post_sent_ms`/`ack_ms` 是本机墙钟；`ack_ms` 取订单 `venueReplyAt`，交易所的任何 HTTP 回复都算，包括 FAK 没撮合的拒绝，只用于计时，不参与 UNKNOWN 判断）、`t_*` 差值、卖价消失时间 `ask_gone_ms`（策略 stage.askGoneAtUnix：信号后本方卖价没了或高过限价的第一帧，只看下单后 10 秒）和没买满时的 `late_by_ms = ack_ms - ask_gone_ms`。`platform_settlement` 带 `winning_token_id`/`winning_side`（读到赔付向量时），控制台按 market_id 关联输赢。
-- 限价单（每一单）：同限价的普通 GTC 买单，stage `kind: "gtc"`（第一单）或 `"retry"`。交易所接受（OPEN/PARTIAL）后计时，`restAfterMissSec` 秒后撤剩余，没确认每秒重发；场次结束的收尾撤单兜底。下单走预签名：签名的订单和 FAK 一样，订单类型在 POST 里（`takePresigned` 把普通 GTC 映射到 FAK 的预签；`presignPrices` 的限价两个 token 都签，再试买对面也有）。核心：买够股数，或买单剩余预算不足 0.01 股（`buyBudgetSpent`，零头单）就是 FILLED；买单预留跟着剩余预算走、不低于未成交股数 × 限价；交易所回 matched、不在挂单列表、预算已花完、成交都已确认的单在账户恢复里直接结束（`closeSpent`，不依赖订单详情查询）。`replaysPreparedOrder` 不重发 binance-lead 的 GTC。`lead_order` 带 `taker_shares`/`maker_shares`（按成交的 isMaker 分），统计 `gtc` 块。
-- 状态行（`cli/platform.ts statusRuntime`，约 6 KB）只带控制台读的字段：`strategy_runtime.currentRound` 是当前场的完整 `getStatus()`（`config`、`stages`（本场的每张买单，含 `signal`、`askAtSignal`）、`reason`、`latest`，加上 `roundOutcome` 的 `upShares/downShares/costUsd/netIfUpUsd/netIfDownUsd`）；`rounds` 只有还在结算的其他场（有活动订单、未结算持仓或未终结成交），每场只有身份和 `upTokenId/downTokenId/upShares/downShares`，结算盈亏的 coverage 用它们；`markets` 是当前场和需要结算但没有策略场次的市场；`snapshots` 只有当前场，每边 5 档。
+- 信号（`LeadSignalDetector`，在 feed 一侧）：每家交易所一个，按成交时间判信号，同时记下每场开盘价 `openPrice` 和开盘前 60 秒均价 `openMean60`（每整秒最后一笔成交的均价，和官方目标价同一窗口），以及信号前 300 s 的信号数 `signals300` 和每秒对数收益标准差 `vol300Bp`。同一笔成交从直连和东京两条线来，谁先到用谁（`line` 记 `direct`/`tokyo`）；实际开了直连的交易所在运行快照 `lead_direct`。检测器参数跟当前场的配置走。
+- 场次：发现新场时复制当前配置，开场前 10 s（`CONFIG_FREEZE_SEC`）之前发布的修改还会跟进，之后冻结；只接 `now <= startsAt` 时发现的场。
+- `decide()` 按 STRATEGY.md 第 3 节的顺序判一个信号，不过就写 `round.reason`，不动 `round.stages`（所以被挡不算用掉机会）。过了就生成一张 stage：`kind` 是 `gtc`（第一单，client id `<instanceId>:<marketId>:1`）或 `retry`（`:retry<n>`）。公允价 `leadFairValue()`、优势、`edgeShares()`（带 `behindAndLate()`）都在这里算；stage 记 `fair`/`edge`/`edgeShares`，`edgeSizing` 关着时下单仍用 `shares`。`fund()` 查预算和余额，15 股超单场预算时退回 `shares`。
+- 再试 `decideRetry()`：本场任何一张单有成交、最后一张不是已结束（CANCELLED / REJECTED / ABANDONED）、核心里本场有在挂、对账中、有预留或有成交的买单、账户持有本场任一 token，都不再试。还有次数就调 `decide(…, retry=n)`；没次数了（含 `retryMax` 0）用同一个 `decide()` 空跑一次（不推 stage、不下单），过了才记 `round.retryShadow`（每场一条），收盘后写 `lead_retry_shadow`（`leadRetryShadowFields`）。被规则挡掉的再试信号，原因放在 `retryNote`，`signalNote()` 只给这个信号的 `lead_signal` 行用，不影响判断。
+- 撤单：每张单从交易所接受（OPEN/PARTIAL，或回复不明但已有订单号的 UNKNOWN）起计时，`restAfterMissSec` 秒后撤剩余；本场任何一张单有成交，其他还挂着的马上撤；撤单没确认 1 s 后重发（UNKNOWN 30 s）；场次结束的收尾撤单兜底。
+- 下单走预签名：`presignPrices` 按每个可能的限价、每种股数（开 `edgeSizing` 时 5 / `shares` / 15）签好，两个 token 都签（再试可能买对面）；普通 GTC 用 FAK 槽位的预签（签名的订单一样，类型在 POST 里，`takePresigned`）。核心：买够股数，或剩余预算不足 0.01 股（`buyBudgetSpent`）就是 FILLED；交易所回 matched、不在挂单列表、预算已花完、成交都确认的单在账户恢复里直接结束（`closeSpent`）。`replaysPreparedOrder` 不重发 binance-lead 的单。
+- 恢复 `restore()`：读旧状态时，`kind` 为空或 `fak` 读成 `gtc`、`rest` 读成 `retry`；client id 认 `:1`、`:retry1..3`，第 1 张再试也认旧的 `:retry`、`:rest`；丢掉 `exitFirst`、`exit`、旧形状的 `retryShadow` 和退役的配置键（`RETIRED_CONFIG_KEYS`）。`adoptOrder()` 认回只在核心里的本场订单，只认作下一张（`stages.length` 正好等于它的编号），认回的单也有按时撤单。
+- journal：每个信号一行 `lead_signal`（信号字段、场次、结果 `order_submitted`/`skipped`/`no_round`/`stopping`、原因、下单的限价和卖价）；每笔订单一行 `lead_order`（`leadOrderFields`，`event_id = lead_order:<clientOrderId>`，到终态时写，否则场次结束或停机时按当时状态写），带信号来源、各阶段时间（`trade_time_ms` 是交易所时钟，`signal_recv_ms`/`decision_ms`/`post_sent_ms`/`ack_ms` 是本机墙钟）、`t_*` 差值、卖价消失时间 `ask_gone_ms` 和没买满时的 `late_by_ms`、`taker_shares`/`maker_shares`、`retry_n`；`platform_settlement` 带 `winning_token_id`/`winning_side`。字段表见 [API.md](API.md)。
+- 状态行（`statusRuntime`，约 6 KB）只带控制台读的字段：`strategy_runtime.currentRound` 是当前场的完整 `getStatus()`（`config`、`stages`、`reason`、`latest`，加上 `roundOutcome` 的持仓和两种结果的盈亏）；`rounds` 只有还在结算的其他场；`snapshots` 只有当前场，每边 5 档。
 
 ## 风控（`platform/core.ts`）
 
@@ -209,7 +199,7 @@ Bybit ×2 / 币安 / OKX 直连 + 东京转发 ─> lead-trades 每家去重 ─
 
 ### Polymarket Protocol V2（2026-11）
 
-官方分批把新市场搬到一套新合约（[迁移指南](https://docs.polymarket.com/migrate/polymarket-v2/overview)）。11-23 起 BNB/DOGE/HYPE/SOL/XRP/ZEC 的 5/15 分钟盘是 V2；BTC 5 分钟盘只在 11-24 1:00–1:15 PM ET（北京 11-25 02:00–02:15）试过一次，正式切换日期待定。老市场（V1，CTF）照旧。引擎两种都能做（7bcfbb2，未部署）：
+官方分批把新市场搬到一套新合约（[迁移指南](https://docs.polymarket.com/migrate/polymarket-v2/overview)）。11-23 起 BNB/DOGE/HYPE/SOL/XRP/ZEC 的 5/15 分钟盘是 V2；BTC 5 分钟盘只在 11-24 1:00–1:15 PM ET（北京 11-25 02:00–02:15）试过一次，正式切换日期待定。老市场（V1，CTF）照旧。引擎两种都能做（7bcfbb2 起，已随后续版本部署，还没在 V2 市场实盘下过单）：
 
 | | V1（CTF） | V2 |
 |---|---|---|
@@ -236,7 +226,7 @@ Data API v1 在 2026-11-02 停用（410），读取改走 v2（`live/account-dat
 
 ## 磁盘上的文件
 
-`E` = `/root/pm-system/backend/engine`
+`E` = `/root/pm-system/backend/engine`。带 `E` 的在交易机上（pm-a/b/c 各一份），带 pm-ire 的在控制台机上。
 
 | 路径 | 说明 |
 |---|---|
@@ -245,31 +235,32 @@ Data API v1 在 2026-11-02 停用（410），读取改走 v2（`live/account-dat
 | `…platform-state.json.settlements.json` | 结算记录，清空数据时保留 |
 | `E/results/dashboard/binance-lead-config.json`、`binance-lead-config.draft.json` | 已发布配置、草稿，在交易机上，引擎热加载（旧的 `btc-reversal-config*.json` 不再读，留在原处） |
 | `E/results/engine-run.json` | 代理的当前 run 信息（pid、run_id、停止结果） |
-| `/root/pm-system/data/console/ledger.sqlite3`、`snapshot.json`、`heartbeat.json`、`selection.json` | 控制台的账本投影 |
-| `/root/pm-system/data/console/replica/dashboard-<run_id>.jsonl` | 运行记录的逐字节副本 |
-| `/root/pm-system/data/console/selection-run.json` | 控制台显示的 run（跟着代理的当前 run） |
-| `E/results/dashboard/ledger.sqlite3`、`E/results/dashboard-state.json` | 拆分前的旧账本和旧状态，拆分时只复制不删，留作回滚 |
+| pm-ire `/root/pm-system/data/console-<id>/ledger.sqlite3`、`snapshot.json`、`heartbeat.json`、`selection.json` | 每个账户的控制台账本投影 |
+| pm-ire `/root/pm-system/data/console-<id>/replica/dashboard-<run_id>.jsonl` | 运行记录的逐字节副本 |
+| pm-ire `/root/pm-system/data/console-<id>/selection-run.json` | 控制台显示的 run（跟着代理的当前 run） |
 | `E/results/account-history/<钱包>.json` | 账户读取器记住的订单详情 |
 | `/root/pm-system/data/dashboard/deployment.lock` | 部署与启动共用的 flock |
 | `/root/pm-releases/<rev7>-<UTC>/`（东京 `/root/pm-relay-releases/`） | 每次部署的发布目录，`before/` 里是被替换的旧文件 |
 
 行情录制（不再运行，格式供本机回测读旧数据）：每行一个盘口事件：`t` 接收时间、`a` 币、`m` marketId、`r` roundId、`q` 序号、`ue`/`de` 两边交易所时间、`ub`/`ua`/`db`/`da` 两边买一卖一、`ubl`/`ual`/`dbl`/`dal` 五档 `[价, 量]`。同一文件里还有成交行（feed 的 `last_trade_price`）：`{t,a,m,r,k:"t",tok:"u"|"d",p 价,s 量,side 吃单方向 BUY|SELL}`，盘口行没有 `k`。`zcat` 可读，正在写的当天文件末尾报 unexpected end of file 属正常。
 
-秘密只在交易机：`E/.env` 和 `/root/.config/pm-system/account.json`（钱包、签名私钥、Relayer/Builder 凭据、RPC），只有代理和引擎读；`/root/.config/pm-system/agent.env`（`PM_BOX_ID`、实盘解锁、账户 RPC、转发端口，不含密钥值）；控制台的 `/root/.config/pm-system/console.env` 只有 `PM_TRUST_ACCOUNT_PROXY`、`PM_AGENT_URL`、`PM_AGENT_BOX`、`PM_ACCOUNT_WALLET`（公开地址）；`/root/.config/pm-system/relay.key`（转发 HMAC 密钥，东京同一份）、nginx 口令 `/etc/nginx/pm-console.htpasswd`；东京 `/root/.config/pm-system/relay.env`、`relay.key`。全部 600 权限，不进源码、日志、文档、浏览器。
+秘密只在交易机：`E/.env` 和 `/root/.config/pm-system/account.json`（钱包、签名私钥、Relayer/Builder 凭据、RPC），只有代理和引擎读；`/root/.config/pm-system/agent.env`（`PM_BOX_ID`、实盘解锁、账户 RPC、转发端口，不含密钥值）；控制台机 pm-ire 每个账户一份 `/root/.config/pm-system/console-<id>.env`，只有 `PM_CONSOLE_PORT`、`PM_TRUST_ACCOUNT_PROXY`、`PM_AGENT_URL`、`PM_AGENT_BOX`、`PM_ACCOUNT_WALLET`（公开地址）；交易机的 `/root/.config/pm-system/relay.key`（转发 HMAC 密钥，东京同一份）；pm-ire 的 nginx 口令 `/etc/nginx/pm-console.htpasswd`；东京 `/root/.config/pm-system/relay.env`、`relay.key`。全部 600 权限，不进源码、日志、文档、浏览器。
 
 ## 部署与回滚
 
-`python scripts/deploy.py [ireland|engine-a|engine-b|tokyo|all]`（ireland = 控制台机 pm-ire，engine-a / engine-b = 交易机 pm-a / pm-b，各自用标记文件确认身份）：
+`python scripts/deploy.py <目标>`：`ireland`（pm-ire 的控制台和隧道）、`engine-a` / `engine-b` / `engine-c`（pm-a/b/c 的代理和引擎，按 `/root/.config/pm-system/box-id` 认机器）、`tokyo`（转发）；`all` 只是 `ireland` + `tokyo`。
 
-1. 工作区里 `backend/engine`、`frontend/console`、`scripts`、`config` 有未提交改动就拒绝。本地用 `git archive HEAD` 在 `.deploy/<rev7>-build` 构建 `dist`，按目标打包（测试目录 `regress/` 和 `src/` 不上线），经 `ssh <别名> tar xzf -` 解到发布目录，再把脚本本身用 `ssh <别名> python3 - apply` 送过去执行。
-2. 爱尔兰（`pm-ire`）：拿 `data/dashboard/deployment.lock`；有活动的 `pm-engine-*`、`dist/cli/platform.js` 进程或控制台 `processRunning` 不是 false 就拒绝。装 `pm-agent` 和 `pm-console` 两个单元，先停控制台再停代理，起的时候先代理后控制台；第一次部署时跑 `migrate_console_data.py`（只复制）。发布目录 `/root/pm-releases/<rev7>-<UTC>/`。
-3. 东京（`pm-tokyo`）：只发 `dist` 和 package 文件到 `/root/pm-relay`，发布目录 `/root/pm-relay-releases/<rev7>-<UTC>/`，单元 `config/pm-relay.service`，用 `/usr/local/bin/node`（Node 24）。
-4. 两边相同：被覆盖或删除的文件先复制到发布目录的 `before/`；只删发布范围内不再发布的文件，`results/`、`node_modules/`、`.env`、`data/` 永不触碰；`package-lock.json` 变了才 `npm ci --omit=dev`；装单元（爱尔兰在 nginx、证书、口令都在时装站点并 `nginx -t` 后重载），重启后检查（30 秒内代理 `/state` 能读、说没在跑，控制台三个地址 200；中继 active 且无 `relay_error`，`--wait-status` 等 70 秒内 `sent` > 0），失败就从 `before/` 回滚并非零退出。
+1. 工作区里 `backend/engine`、`frontend/console`、`scripts`、`config` 有未提交改动就拒绝。本地用 `git archive HEAD` 在 `.deploy/<rev7>-build` 构建 `dist`，按目标打包（`regress/` 和 `src/` 不上线，`.env`、`results/`、`data/` 不进包），经 `ssh <别名> tar xzf -` 解到发布目录，再把脚本本身用 `ssh <别名> python3 - apply` 送过去执行。
+2. pm-ire：拿 `data/dashboard/deployment.lock`；只有这台机器上有引擎进程才拒绝（交易机上的引擎照常交易，不用停）。装 `pm-console@.service`、`pm-tunnel@.service` 和 nginx 站点，停掉退役的 `pm-console`、`pm-agent` 单元；跑 `migrate_console_data.py`（只复制）。检查：三个控制台的状态、健康和页面地址 30 秒内都回 200。
+3. 交易机：有活动的 `pm-engine-*`、`dist/cli/platform.js` 进程或代理说在跑就拒绝。装 `pm-agent`。检查：30 秒内代理 `/state` 能读、`box` 对、说没在跑。
+4. 东京：只发 `dist` 和 package 文件到 `/root/pm-relay`，单元 `pm-relay.service`。检查：active 且无 `relay_error`，`--wait-status` 等 70 秒内 `sent` > 0。重启期间（约 10 秒）三台交易机只有 Bybit 直连。
+5. 都一样：被覆盖或删除的文件先复制到发布目录的 `before/`；只删发布范围内不再发布的文件，`results/`、`node_modules/`、`.env`、`data/` 永不触碰；`package-lock.json` 变了才 `npm ci --omit=dev`。部署前记下每个单元是否启用、是否在跑（`unit_states`）；检查失败就从 `before/` 恢复文件，每个单元恢复成原来的样子（原来在跑的重新启动，原来没启用的不启用），然后非零退出。发布目录 `/root/pm-releases/<rev7>-<UTC>/`（东京 `/root/pm-relay-releases/`）。
 
-一次性准备（Node 24、中继密钥、env 文件、nginx/certbot、防火墙）由 `python scripts/deploy.py setup-ireland` / `setup-tokyo` 打印，运维手动执行。
+一次性准备（Node 24、中继密钥、env 文件、nginx/certbot、防火墙、隧道钥匙）由 `setup-ireland` / `setup-tokyo` / `setup-engine` 打印，手动执行。
 
 ## 已知限制与延后
 
-- 没有自动备份（ROADMAP 4.1）。爱尔兰的账本、结算记录、状态文件只在这一块盘上；旧 run 的 journal 在 `results/archive/`，本机 `E:/pm-backup/aws-runs/` 有手动拷的一份。
+- 没有自动备份（见 ROADMAP）。控制台账本在 pm-ire，引擎状态、结算记录、运行记录在各台交易机，都只在一块盘上；旧 run 的 journal 在交易机 `results/archive/`。
 - 研究数据都在本机 `E:/pm-backup/`（录制行情到 11-13、各交易所逐笔成交、research-* 脚本和结论）；predict.fun 历史在都柏林 `pm-new:/root/pf-history/`。
-- 账本自己计算已结算盈亏的旧逻辑（`scripts/dashboard/ledger.py`）待官方数据连续稳定、没出现 `ledger` 回退后删除（ROADMAP 4.3）。
+- 账本自己计算已结算盈亏的旧逻辑（`scripts/dashboard/ledger.py`）待官方数据连续稳定、没出现 `ledger` 回退后删除（见 ROADMAP）。
+- 旧版本的记录（`stage` 为 `fak`/`rest`/`exit` 的订单、`lead_exit_shadow`）账本还会读，历史页和统计照算；引擎不再写（见 API.md「旧记录（只读）」）。
