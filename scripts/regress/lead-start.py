@@ -73,6 +73,7 @@ class LeadStart(unittest.TestCase):
         s.TRADING_ROOT = self.engine
         s.DEPLOYMENT_LOCK_PATH = root / "data" / "deployment.lock"
         s._trading_state_loaded = True
+        s._engine_process_present = lambda: False  # no engine process in a test (the OS check of _start_trading)
         s.account_config_status = lambda: {"execution_credentials_ready": True, "account_check_ready": True,
                                            "settlement_credentials_ready": True, "live_start_ready": True,
                                            "wallet": WALLET}

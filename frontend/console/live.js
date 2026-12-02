@@ -125,6 +125,7 @@
     return html`<div><h3 class="${name === "UP" ? "up" : "down"}">${DIRECTIONS[name]}</h3><table class="t"><thead><tr><th>买价</th><th>量</th><th>卖价</th><th>量</th></tr></thead><tbody>${rows.length ? rows : html`<tr><td colspan="4" class="empty">没有深度</td></tr>`}</tbody></table></div>`;
   };
   const renderBook = (book) => {
+    if (book && book.running === null) return { top: html`<p class="empty bad">连不上引擎机，看不到盘口（引擎可能还在交易）</p>`, depth: "", meta: "" };
     if (!book || book.running === false) return { top: html`<p class="empty">引擎没在运行，没有盘口</p>`, depth: "", meta: "" };
     if (!book.available) return { top: html`<p class="empty">${P.label(book.error) || "盘口暂不可用"}</p>`, depth: "", meta: "" };
     const age = num(book.ageMs);
@@ -346,7 +347,7 @@
     $("[data-round-meta]").textContent = round ? `还剩 ${fmt.countdown(round.endsAt - now / 1000)} · 开盘后第 ${Math.max(0, Math.floor(now / 1000 - round.startsAt))} 秒` : "";
     P.put($("[data-round-reason]"), round
       ? html`<p class="muted">${ROUND_STATUS[round.status] || round.status || ""}${round.reason ? ` · ${P.label(round.reason)}` : ""}</p>`
-      : html`<p class="empty">${s?.processRunning ? "引擎在等场次" : "引擎没在运行"}</p>`);
+      : html`<p class="empty">${s?.processRunning ? "引擎在等场次" : s?.processRunning === null ? "连不上引擎机" : "引擎没在运行"}</p>`);
     const book = renderBook(state.book);
     P.put($("[data-book-top]"), book.top);
     P.put($("[data-book-depth]"), book.depth || html`<p class="empty">没有深度</p>`);

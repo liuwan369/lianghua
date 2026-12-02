@@ -162,6 +162,9 @@ assert old["minEdge"] is None, "an older config buys whatever the edge"
 assert validate_config({**defaults, "minEdge": -0.02})["minEdge"] == -0.02
 for bad in ("-0.02", 2, -1.5, True, float("nan")):
     assert rejected({**defaults, "minEdge": bad}), f"minEdge={bad!r}"
+# Run length (review 2026-12-02): 0 or at least 0.1, as the agent requires at start.
+assert rejected({**defaults, "durationMinutes": 0.05}), "under 0.1 minute"
+assert validate_config({**defaults, "durationMinutes": 0.1})["durationMinutes"] == 0.1
 # Minimum ask (2026-12-02): null = off, else in (0, 1) and below maxAsk.
 assert old["minAsk"] is None, "an older config buys at any ask"
 assert validate_config({**defaults, "minAsk": 0.1})["minAsk"] == 0.1

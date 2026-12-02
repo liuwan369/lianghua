@@ -33,6 +33,25 @@ def load():
     return module
 
 
+def nginx_location(conf: str, uri: str) -> str:
+    """The body of the location nginx would choose for `uri` in the 443 server:
+    exact (=) first; else the longest prefix, and if that prefix is ^~ it wins;
+    else the first matching regex; else that longest prefix."""
+    server = conf[conf.index("listen 443"):]
+    blocks = re.findall(r"\n    location (=|\^~|~)?\s*(\S+) \{(.*?)\n    \}", server, re.S)
+    for mod, pattern, body in blocks:
+        if mod == "=" and uri == pattern:
+            return body
+    prefixes = [(len(p), mod, body) for mod, p, body in blocks if mod in ("", "^~") and uri.startswith(p)]
+    best = max(prefixes, default=None)
+    if best and best[1] == "^~":
+        return best[2]
+    for mod, pattern, body in blocks:
+        if mod == "~" and re.search(pattern, uri):
+            return body
+    return best[2] if best else ""
+
+
 class File(unittest.TestCase):
     def test_accounts_file(self):
         self.assertGreaterEqual(len(ACCOUNTS), 2)
@@ -67,8 +86,19 @@ class File(unittest.TestCase):
             stream = re.search(r"location = /acct/%s/api/stream \{(.*?)\n    \}" % account["id"], conf, re.S)
             self.assertIsNotNone(stream, f"account {account['id']}'s push stream is unbuffered")
             self.assertIn("proxy_buffering off;", stream.group(1))
-            write = re.search(r"location ~ \^/acct/%s/api/\(runtime/commands\|strategy/\|ledger/reset\) \{(.*?)\n    \}" % account["id"], conf, re.S)
-            self.assertIsNotNone(write, f"account {account['id']}'s writes are rate limited")
+            # nginx picks the longest prefix; a ^~ prefix stops the regex search,
+            # so a regex block under /acct/N/ never applies (review 2026-12-02).
+            # Every write path must land in a block with the write limit.
+            for path in ("api/runtime/commands", "api/strategy/drafts", "api/strategy/activate", "api/ledger/reset"):
+                chosen = nginx_location(conf, f"/acct/{account['id']}/{path}")
+                self.assertIn("zone=pm_console_write", chosen, f"/acct/{account['id']}/{path} is write limited")
+            for read in ("api/runtime/status", "api/strategy/config"):
+                self.assertNotIn("zone=pm_console_write", nginx_location(conf, f"/acct/{account['id']}/{read}"),
+                                 f"{read} keeps the read limit")
+            # A block that sets its own proxy_set_header inherits none: the
+            # identity headers must be repeated, or a client's X-PM-Authenticated passes.
+            for header in ("X-PM-Authenticated $remote_user", "X-Forwarded-Proto $scheme", "Host $http_host"):
+                self.assertIn(f"proxy_set_header {header};", stream.group(1), f"stream block sets {header}")
         ports = {int(p) for p in re.findall(r"proxy_pass http://127\.0\.0\.1:(\d+)", conf)}
         self.assertEqual(ports, {a["port"] for a in ACCOUNTS} | {18766}, "no stray backend")
 

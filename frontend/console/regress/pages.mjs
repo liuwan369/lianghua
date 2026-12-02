@@ -224,5 +224,34 @@ for (const [reason, words] of [["daily loss limit", "今天已止损"], ["daily 
   assert.ok(shown.includes("已结算输掉的 830 场"), "the server's count is shown");
   REPLIES["/api/account/snapshot"] = saved;
 }
+// An unreachable engine box (review 2026-12-02): the book and the health page
+// say 连不上, never 没在运行.
+{
+  const saved = JSON.parse(JSON.stringify(REPLIES));
+  REPLIES["/api/runtime/book"] = { running: null, available: false };
+  REPLIES["/api/runtime/status"] = { ...REPLIES["/api/runtime/status"], processRunning: null, status: "unknown" };
+  REPLIES["/api/diagnostics/health"].services.engine = { running: null };
+  REPLIES["/api/diagnostics/health"].leadFeed = { running: null };
+  const live = boot("live.js");
+  await wait(50);
+  const shown = text(live.html());
+  assert.ok(shown.includes("连不上引擎机，看不到盘口"), shown.slice(0, 600));
+  assert.ok(!shown.includes("引擎没在运行"), "never 没在运行 when out of reach");
+  const settings = boot("settings.js");
+  await wait(50);
+  const health = text(settings.html());
+  assert.ok(health.includes("连不上引擎机（状态未知）"), health.slice(0, 900));
+  assert.ok(!health.includes("没在运行"), "health: never 没在运行 when out of reach");
+  Object.assign(REPLIES, saved);
+}
+// A diverged journal copy (review 2026-12-02) says what it is and what to do.
+{
+  const saved = JSON.parse(JSON.stringify(REPLIES));
+  REPLIES["/api/diagnostics/health"].services.projection = { state: "diverged", stale: true };
+  const page = boot("settings.js");
+  await wait(50);
+  assert.ok(text(page.html()).includes("运行记录副本和引擎机上的不一致"), "diverged is named");
+  Object.assign(REPLIES, saved);
+}
 console.log("pages OK");
 process.exit(0);

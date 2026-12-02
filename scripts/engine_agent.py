@@ -668,6 +668,14 @@ def _start_trading(payload: dict, *, config_revision: int | None = None, request
         # could be overwritten by that stop and run unseen (review).
         if isinstance(_trading_stop_result, dict) and _trading_stop_result.get("process_stopped") is False:
             raise RuntimeError("上一次停止仍在进行，请等它完成后再启动")
+        # The saved pid can be lost (engine-run.json unwritable, /proc unreadable)
+        # while the engine still runs in its own scope; ask the OS, as /reset does
+        # (review 2026-12-02: two engines on one wallet).
+        present = _engine_process_present()
+        if present is None:
+            raise RuntimeError("无法确认是否已有交易进程，未启动")
+        if present and not (_trading_process is not None and _trading_process.poll() is not None):
+            raise RuntimeError("已有交易进程运行中（本机发现引擎进程）")
         if mode == "live":
             account_status = account_config_status()
             if (os.environ.get("PM_TRADING_LIVE_UNLOCK") != "1"
@@ -1132,13 +1140,25 @@ def account_snapshot() -> dict:
     return {key: value for key, value in snapshot.items() if key not in _ACCOUNT_HISTORY_SECTIONS}
 
 
+def _read_config(read) -> tuple[dict | None, str | None]:
+    """A config or draft read, or (None, why): a file that fails validation must
+    not take the process facts down with it (review 2026-12-02: a stale draft
+    made /state 503, the console showed 连不上引擎机 and refused stop)."""
+    try:
+        return read(), None
+    except ConfigStoreError as error:
+        return None, str(error)
+
+
 def state() -> dict:
     """GET /state: one poll gives the console everything it caches each second."""
     status = trading_status()
     reader = account_data()
     meta = reader.snapshot()
+    config, config_error = _read_config(strategy_config_store().get)
+    draft, draft_error = _read_config(strategy_config_store().get_draft)
     return {"schemaVersion": 1, "box": BOX, "now": time.time(), "status": status,
-            "config": strategy_config_store().get(), "draft": strategy_config_store().get_draft(),
+            "config": config, "configError": config_error, "draft": draft, "draftError": draft_error,
             # A changed version tells the console to fetch /account/snapshot again.
             "accountSnapshot": {"version": reader._checked, "stale": meta.get("stale") is True,
                                 "error": meta.get("error_code"), "cacheAgeSeconds": meta.get("cache_age_seconds")},
@@ -1254,6 +1274,8 @@ def make_handler():
                 self._error(400, str(exc))
             except (RuntimeError, OSError) as exc:
                 self._error(409, str(exc))
+            except Exception as exc:   # review 2026-12-02: never drop the connection
+                self._error(500, f"引擎机内部错误：{type(exc).__name__}: {exc}")
 
         def log_message(self, *_):
             return

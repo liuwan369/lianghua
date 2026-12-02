@@ -34,7 +34,7 @@
     const values = raw.map(show);
     return { key, label, values, differs: new Set(raw.map((v) => JSON.stringify(v ?? null))).size > 1 };
   });
-  const head = (accounts) => html`<thead><tr><th class="l">参数</th>${accounts.map((a) => html`<th><i class="dot" style="background:${a.color}"></i> ${a.label}</th>`)}</tr></thead>`;
+  const head = (accounts) => html`<thead><tr><th class="l">参数</th>${accounts.map((a) => html`<th><i class="dot" style="background:${P.color(a.color)}"></i> ${a.label}</th>`)}</tr></thead>`;
   const renderConfig = (rows, accounts) => html`<div class="table-wrap"><table class="t compare">${head(accounts)}<tbody>${rows.map((row) =>
     html`<tr${row.differs ? html` class="differs"` : ""}><td class="l">${row.label}</td>${row.values.map((v) => html`<td>${v}</td>`)}</tr>`)}</tbody></table></div>
     <p class="note">黄色的行是两个账户设得不一样的地方。</p>`;
@@ -64,7 +64,7 @@
     const today = item.today?.funnel || {};
     const cpu = item.health?.resources?.cpu || {};
     const balance = num(item.account?.collateral?.value);
-    return html`<div class="card account-card" style="border-top:3px solid ${item.account_meta.color}">
+    return html`<div class="card account-card" style="border-top:3px solid ${P.color(item.account_meta.color)}">
       <span><i class="dot ${tone}"></i> ${item.account_meta.label} · ${item.account_meta.box || "--"}</span>
       <strong>${state === "unreachable" ? "连不上引擎机" : halt ? halt.text : STATE_TEXT[state] || state}</strong>${halt ? html`<small class="${tone}">${halt.note}</small><br>` : ""}
       <small>今日 <b class="${fmt.tone(today.pnl_usd)}">${fmt.money(today.pnl_usd)}</b> · 下单 ${fmt.int(today.orders)} · 买到 ${fmt.int(today.filled)}</small><br>

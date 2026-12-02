@@ -250,5 +250,5 @@
   const state = { accounts: null };
   const accountLabel = () => currentAccount(state.accounts)?.label || null;
   window.PolyPreview = Object.freeze({ haltOf, config, request, api, html, esc, put, fmt, num, label, every, mount, shell, NAV, accountLabel,
-    VENUES, LINES, DIRECTIONS, ORDER_STATUS, Raw });
+    VENUES, LINES, DIRECTIONS, ORDER_STATUS, Raw, color });
 })();

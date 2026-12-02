@@ -36,6 +36,9 @@
 // 16  journal: lead_order stage "retry" with retry_n and the parent;
 //     lead_retry_shadow at the round's end, once
 // 17  presign covers both tokens (a retry may buy the other side)
+// 19  review 2026-12-02: a buy whose POST reply is unknown still gets its timed
+//     cancel; a fill on any buy pulls the round's other resting buys at once;
+//     the retry shadow is only a signal a retry would really have been sent on
 // 18  journal: a retry signal a rule declined says why (lead_signal reason),
 //     not the previous buy's state (live 2026-11-30 22:27:18, account 1);
 //     tries used up says so; the round's own reason is unchanged
@@ -572,5 +575,42 @@ for (const [status, filled] of [["FILLED", 10], ["PARTIAL", 4], ["CANCELLED", 0.
   h.lead("UP", 1);
   const event = { kind: "lead", venue: "bybit", tradeId: 3 };   // the harness's third signal
   assert.match(h.s.signalNote(event) ?? "", /再试次数已用完（最多 1 次）/, `tries used up: ${h.s.signalNote(event)}`);
+}
+// 19a a buy whose POST reply is unknown (UNKNOWN, an order id) is cancelled after the hold.
+{
+  const h = harness({ retryMax: 1 });
+  h.at(40); h.book(0.40, 0.61);
+  const [first] = submits(h.lead("UP", 1));
+  h.update(first, "UNKNOWN", 0, { httpAckAt: undefined, venueReplyAt: undefined });
+  h.at(44);
+  assert.deepEqual(cancels(h.tick()), [], "not before the hold is up");
+  h.at(46);
+  assert.deepEqual(cancels(h.tick()), [`o-${FIRST}`], "the hold runs from the order's time: cancelled at 45+");
+}
+// 19b a late fill on the first buy pulls a resting retry at once.
+{
+  const h = harness({ retryMax: 1, restAfterMissSec: 5 });
+  const first = missedUp(h);
+  const [r1] = submits(h.lead("DOWN", 1));
+  h.update(r1, "OPEN");
+  h.at(61);
+  const after = h.update(first, "CANCELLED", 3);
+  assert.deepEqual(cancels(after), [`o-${R1}`], "the round holds shares: the other buy is cancelled now, not at 65");
+  h.at(61.5);
+  assert.deepEqual(cancels(h.tick()), [], "not again within CANCEL_RETRY_SEC (1 s), as a timed cancel");
+}
+// 19c the retry shadow is a signal a retry would really have been sent on.
+{
+  const h = harness();                      // retryMax 0, maxAsk 0.65
+  missedUp(h);
+  h.book(0.45, 0.71);
+  h.lead("DOWN", 1);
+  assert.equal(h.round().retryShadow, undefined, "DOWN at 0.71 is over maxAsk: no shadow");
+  h.book(0.45, 0.56);
+  const before = h.round().reason;
+  h.lead("UP", 1);
+  assert.equal(h.round().retryShadow?.direction, "UP", "the first signal that passes every rule");
+  assert.equal(h.round().stages.length, 1, "nothing sent, no stage");
+  assert.equal(h.round().reason, before, "the round's reason is unchanged");
 }
 console.log("retry-after-miss OK");

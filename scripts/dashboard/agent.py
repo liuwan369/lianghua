@@ -142,6 +142,11 @@ class AgentClient:
         with self._lock:
             return self._snapshot
 
+    def account_snapshot_version(self):
+        """The agent's version of the cached snapshot (changes with every new one)."""
+        with self._lock:
+            return self._snapshot_version
+
     # --- writes ---
     def _guard(self) -> dict:
         view = self.view()
@@ -161,11 +166,22 @@ class AgentClient:
             # The previous run's journal must be fully copied (and so fully
             # ingested before the new run is selected), or its tail is lost.
             for run in state.get("runs") or []:
-                if not self.replica_complete(run.get("run_id")):
+                run_id = run.get("run_id")
+                if run_id in self.diverged():
+                    # Waiting does not fix this (review 2026-12-02): the copy
+                    # differs from the box's file and is no longer pulled.
+                    raise AgentUnavailable(f"运行记录 {run_id} 的副本和引擎机上的不一致，已停止复制；"
+                                           "需要先检查或重新复制这份记录，才能再启动")
+                if not self.replica_complete(run_id):
                     raise AgentUnavailable("上一次的运行记录还没复制完，稍等几秒再启动")
         return self._request("POST", "/commands", payload, timeout=WRITE_TIMEOUT)
 
     # --- replication ---
+    def diverged(self) -> list[str]:
+        """Runs whose copy differs from the box's journal (no longer pulled)."""
+        with self._lock:
+            return sorted(self._diverged)
+
     def replica_complete(self, run_id: str | None) -> bool:
         if not run_id:
             return True
@@ -195,7 +211,8 @@ class AgentClient:
             chunk["data"] = base64.b64decode(chunk.get("data") or "")
             result = self.replica.apply(run_id, chunk)
             if result["diverged"]:
-                self._diverged.add(run_id)
+                with self._lock:
+                    self._diverged.add(run_id)
                 continue
             behind = behind or result["behind"]
         return {"behind": behind, "diverged": sorted(self._diverged)}

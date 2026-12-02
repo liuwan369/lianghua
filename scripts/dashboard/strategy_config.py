@@ -160,6 +160,9 @@ def validate_config(config: dict) -> dict:
     duration = number("durationMinutes", "运行分钟数")
     if duration < 0 or duration * 60_000 > 2_147_483_647:
         raise ConfigValidationError("运行分钟数必须是非负数；持续运行请填0")
+    # The agent refuses under 0.1 at start (engine_agent.py _start_trading).
+    if 0 < duration < 0.1:
+        raise ConfigValidationError("运行分钟数必须是 0（一直运行）或至少 0.1 分钟")
     # Rounds are the natural unit: they are five minutes wide, so a minute count
     # can stop mid round and abandon a position it just opened.
     rounds = number("maxRounds", "运行场次数")

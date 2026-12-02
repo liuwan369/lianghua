@@ -60,6 +60,7 @@ class Stop(unittest.TestCase):
         s.TRADING_ROOT = self.tmp
         (self.tmp / "results").mkdir()
         s._trading_state_loaded = True
+        s._engine_process_present = lambda: False  # no engine process in a test (the OS check of _start_trading)
         s._remote_orders_empty_from_fresh_snapshot = lambda: False
         s.account_config_status = lambda: {"live_start_ready": True}
         s._trading_mode, s._trading_engine = "live", "platform"

@@ -2,7 +2,6 @@ import WebSocket from "ws";
 import type { ApiKeyCreds } from "../clob/client.js";
 import { Side, type Fill } from "../../models.js";
 import { type FeedSink, num, nowUnix, sleep } from "./index.js";
-import type { AccountEventLedger } from "../account-event-ledger.js";
 import type { TradeStatus } from "../../platform/contracts.js";
 
 const USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user";
@@ -30,8 +29,6 @@ export interface UserFeedOptions {
   verifyAuthenticated?: () => Promise<boolean>;
   /** Proxy/funder address used to identify our maker leg in authenticated trades. */
   accountAddress?: string;
-  /** Optional durable ledger for idempotent event processing and continuity gates. */
-  ledger?: AccountEventLedger;
   /** Returns true if this order id belongs to our executor. */
   isOurOrder: (orderId: string) => boolean;
   orderDirection?: (orderId: string) => "BUY" | "SELL" | undefined;
@@ -481,36 +478,22 @@ export function runUserFeed(
   const seenTrades = new Set<string>();
   const readyWaiters = new Set<() => void>();
   let connectedOnce = false;
-  let discontinuity = !(opts.ledger?.status().continuous ?? true);
+  let discontinuity = false;
   let authenticated = false;
   let gapStartUnix: number | undefined;
 
-  // Ledger ids written but not delivered: the sink threw after the append.
-  // A retry must deliver them even though the ledger now calls them duplicates.
-  const undelivered = new Set<string>();
   // The parsers mark both the trade id and "<id>:<status>[:fee:x]" as seen.
   const forgetTrade = (tradeId: string) => {
     seenTrades.delete(tradeId);
     for (const key of seenTrades) if (key.startsWith(`${tradeId}:`)) seenTrades.delete(key);
   };
   const emitEvent = (event: UserFeedEvent): void => {
-    const id = event.kind === "exchangeFill"
-      ? (event.tradeId && event.orderId ? `fill:${event.tradeId}:${event.orderId}${event.fill.status ? `:${event.fill.status}${event.fill.feeUsd != null ? `:fee:${event.fill.feeUsd}` : ""}` : ""}` : undefined)
-      : `cancel:${event.orderId}`;
-    try {
-      if (opts.ledger && id && !opts.ledger.append(id, event) && !undelivered.has(id)) return;
-    } catch (error) {
-      // Not written: forget the trade so compensation parses it again (review).
-      if (event.kind === "exchangeFill" && event.tradeId) forgetTrade(event.tradeId);
-      throw error;
-    }
     try { sink({ kind: "user", event }); }
     catch (error) {
-      if (id) undelivered.add(id);
+      // Not delivered: forget the trade so compensation parses it again.
       if (event.kind === "exchangeFill" && event.tradeId) forgetTrade(event.tradeId);
       throw error;
     }
-    if (id) undelivered.delete(id);
   };
 
   const emitRaw = (raw: unknown) => {
@@ -579,7 +562,6 @@ export function runUserFeed(
   const markContinuous = () => {
     discontinuity = false;
     gapStartUnix = undefined;
-    opts.ledger?.markResynced("authenticated account reconciliation");
     if (authenticated && activeWs?.readyState === WebSocket.OPEN) setReady(true);
   };
 
@@ -641,7 +623,6 @@ export function runUserFeed(
         let compensated = false;
         if (connectedOnce) {
           discontinuity = true;
-          opts.ledger?.markDiscontinuous("user websocket reconnect");
           setReady(false);
           if (opts.fetchRecentTrades && opts.fetchOpenOrders) {
             // Pin the gap start now: if this socket also dies, the next attempt
@@ -665,7 +646,7 @@ export function runUserFeed(
                 if (resynced === false) {
                   // The authenticated transport is usable, but the account gate
                   // remains closed until a later run obtains terminal evidence.
-                  // Do not mark the ledger continuous or replay the same order.
+                  // Do not mark the feed continuous or replay the same order.
                   if (authenticated) setReady(true);
                 } else {
                   // Declared continuous only below, once this socket is known
@@ -673,7 +654,7 @@ export function runUserFeed(
                   compensated = true;
                 }
               } catch {
-                // Stable REST lists do not prove the local ledger is current.
+                // Stable REST lists do not prove the account view is current.
                 discontinuity = true;
                 setReady(false);
                 ws.terminate();
@@ -704,7 +685,6 @@ export function runUserFeed(
           throw new Error("user websocket closed during authentication or reconnect compensation");
         }
         if (compensated) {
-          opts.ledger?.markResynced("authenticated REST trade and account compensation");
           discontinuity = false;
           gapStartUnix = undefined;
           if (authenticated) setReady(true);
@@ -755,8 +735,6 @@ export function runUserFeed(
               console.warn(`user message rejected: ${error instanceof SyntaxError ? "invalid_json" : "processing_failed"}`);
               try { setReady(false); }
               catch { console.warn("user unhealthy status notification failed"); }
-              try { opts.ledger?.markDiscontinuous("user websocket message processing failed"); }
-              catch { console.warn("user continuity marker write failed"); }
               ws.terminate();
             }
           };
@@ -843,7 +821,7 @@ export function runUserFeed(
       Date.now() - lastTransportAtMs <= maxStaleMs,
     registerOrder: (orderId: string, tradeIds: string[] = []) => {
       pending.register(orderId);
-      // A throw here (e.g. the event ledger's fsync on a full disk) was an
+      // A throw here was an
       // unhandled rejection, which ends a Node 24 process mid-round. Treat it
       // like a failed WS frame: mark the gap and reconnect (BUGS H2).
       void reconcileTrades(tradeIds).catch((error) => {
@@ -923,9 +901,8 @@ export function runUserFeed(
       const events = finalRows.flatMap((row) => parseAuthenticatedTrade(row, opts, seenTrades));
       discontinuity = false;
       gapStartUnix = undefined;
-      opts.ledger?.markResynced("explicit authenticated REST reconciliation");
       return events;
     },
-    isContinuous: () => !discontinuity && (opts.ledger?.status().continuous ?? true),
+    isContinuous: () => !discontinuity,
   };
 }

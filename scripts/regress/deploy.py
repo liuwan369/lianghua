@@ -206,6 +206,60 @@ class ConsoleBox(unittest.TestCase):
         self.assertFalse(deploy.console_healthy([200, 502, 200]))
 
 
+class Rollback(unittest.TestCase):
+    """A failed deploy puts every unit back as it was (review 2026-12-02: the
+    Ireland consoles are pm-console@1..3 from one template file, and rollback
+    left all three stopped and disabled)."""
+
+    def run_rollback(self, units, before_units):
+        calls = []
+        saved = deploy.sh
+        deploy.sh = lambda *args, **kw: calls.append(args) or ""
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root, before = Path(tmp) / "root", Path(tmp) / "before"
+                root.mkdir(); before.mkdir()
+                state = {"created": [], "npm": False, "was_active": True,
+                         # The template's file is restored by the system-file loop, not tested here.
+                         "system": {}, "links": {}, "units": before_units}
+                deploy.rollback(root, before, state, units[0], units)
+        finally:
+            deploy.sh = saved
+        return [args for args in calls if args[0] == "systemctl"]
+
+    def test_running_consoles_come_back(self):
+        units = ("pm-console@1.service", "pm-console@2.service", "pm-console@3.service")
+        calls = self.run_rollback(units, {u: {"enabled": True, "active": True} for u in units})
+        for unit in units:
+            self.assertNotIn(("systemctl", "disable", unit), calls, f"{unit} stays enabled")
+            self.assertIn(("systemctl", "restart", unit), calls, f"{unit} runs again")
+
+    def test_first_install_leaves_nothing_enabled(self):
+        units = ("pm-console@1.service",)
+        calls = self.run_rollback(units, {"pm-console@1.service": {"enabled": False, "active": False}})
+        self.assertIn(("systemctl", "disable", "pm-console@1.service"), calls)
+        self.assertNotIn(("systemctl", "restart", "pm-console@1.service"), calls)
+
+    def test_a_stopped_unit_stays_stopped(self):
+        units = ("pm-console@1.service", "pm-console@2.service")
+        calls = self.run_rollback(units, {"pm-console@1.service": {"enabled": True, "active": True},
+                                          "pm-console@2.service": {"enabled": True, "active": False}})
+        self.assertIn(("systemctl", "restart", "pm-console@1.service"), calls)
+        self.assertNotIn(("systemctl", "restart", "pm-console@2.service"), calls)
+        self.assertNotIn(("systemctl", "disable", "pm-console@2.service"), calls)
+
+    def test_state_records_each_unit(self):
+        saved = deploy.sh
+        answers = {("is-enabled", "a.service"): "enabled", ("is-active", "a.service"): "active",
+                   ("is-enabled", "b.service"): "disabled", ("is-active", "b.service"): "inactive"}
+        deploy.sh = lambda *args, **kw: answers.get((args[1], args[2]), "")
+        try:
+            self.assertEqual(deploy.unit_states(("a.service", "b.service")),
+                             {"a.service": {"enabled": True, "active": True}, "b.service": {"enabled": False, "active": False}})
+        finally:
+            deploy.sh = saved
+
+
 class RelayUnit(unittest.TestCase):
     def test_unit_text(self):
         text = (REPO / "config/pm-relay.service").read_text(encoding="utf-8")

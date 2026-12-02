@@ -77,6 +77,9 @@ const boot = (files, apiBase, replies) => {
   const low = O.compareConfig([{ account: ACCOUNTS.accounts[0], config: { config: { minAsk: 0.1 } } },
                               { account: ACCOUNTS.accounts[1], config: { config: { minAsk: null } } }]).find((row) => row.key === "minAsk");
   assert.deepEqual([...low.values], ["0.10", "不限"], "the minimum ask is compared");
+  // An account colour goes through the sanitiser (review 2026-12-02): no CSS injection from accounts.json.
+  const odd = String(O.renderConfig(rows, [{ ...ACCOUNTS.accounts[0], color: "red;background:url(x)" }, ACCOUNTS.accounts[1]]));
+  assert.ok(!odd.includes("url(x)"), "a bad colour is replaced");
   const results = String(O.renderResults([{ account: ACCOUNTS.accounts[0], stats: funnel(40, 30, 28, 17, 6.5, 140) },
                                           { account: ACCOUNTS.accounts[1], stats: funnel(8, 5, 5, 3, 1.2, 50) }], ACCOUNTS.accounts));
   const plain = text(results);

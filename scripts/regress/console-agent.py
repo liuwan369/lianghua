@@ -207,6 +207,15 @@ class ConsoleAgent(unittest.TestCase):
         self.client.command({"action": "start", "revision": 3})
         self.assertEqual(self.fake.commands[-1][0], "/commands")
 
+    def test_a_diverged_run_says_so(self):
+        # Review 2026-12-02: a diverged copy blocked every start and said 稍等几秒.
+        self.client.poll()
+        self.client._diverged.add(RUN)
+        with self.assertRaisesRegex(AgentUnavailable, "和引擎机上的不一致"):
+            self.client.command({"action": "start", "revision": 3})
+        self.assertEqual(self.client.diverged(), [RUN])
+        self.client._diverged.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

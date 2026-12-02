@@ -77,6 +77,7 @@ class Split(unittest.TestCase):
         a.DEPLOYMENT_LOCK_PATH = cls.tmp / "box" / "data" / "deployment.lock"
         a.BOX = "pm-test"
         a._trading_state_loaded = True
+        a._engine_process_present = lambda: False  # no engine process in a test (the OS check of _start_trading)
         a._account_values = lambda: {"POLYMARKET_WALLET_ADDRESS": WALLET}
         a.account_config_status = lambda: {"wallet": WALLET, "execution_credentials_ready": True, "account_check_ready": True,
                                            "settlement_credentials_ready": True, "live_start_ready": True}

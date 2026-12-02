@@ -38,6 +38,7 @@
     ["maxQuoteAgeSeconds", "盘口最大年龄（秒）", "盘口比这个旧就不下单", "0.1", "number"],
     ["maxQuoteSkewSeconds", "两边盘口时间差（秒）", "UP/DOWN 两边盘口时间相差超过这个就不下单", "0.1", "number"],
   ];
+  const PROJECTION_STATES = { catching_up: "在复制运行记录", waiting: "等待运行记录", idle: "没有运行记录", unavailable: "暂不可用" };
   // The switches: [key, name, what it does].
   const SWITCHES = [
     ["regimePause", "行情太乱就暂停", "信号前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 就不下这个信号；刚启动不满 5 分钟算不出时也不下"],
@@ -175,11 +176,13 @@
       <dt>引擎机 CPU</dt><dd>${num(r.cpu?.percent) === null ? "--" : `${r.cpu.percent.toFixed(0)}%`} · ${fmt.int(r.cpu?.cores)} 核${num(r.cpu?.steal_percent) === null ? "" : ` · 被抢 ${r.cpu.steal_percent.toFixed(1)}%`}</dd>
       <dt>引擎机内存</dt><dd>${gb(r.memory?.used_bytes)} / ${gb(r.memory?.total_bytes)}${num(r.memory?.percent) === null ? "" : ` · ${r.memory.percent.toFixed(0)}%`}</dd>
       <dt>引擎机硬盘</dt><dd>${gb(r.disk?.used_bytes)} / ${gb(r.disk?.total_bytes)}${num(r.disk?.percent) === null ? "" : ` · ${r.disk.percent.toFixed(0)}%`}</dd>
-      <dt>引擎进程</dt><dd>${s.engine?.running ? html`<span class="up">运行中</span>` : "没在运行"} · ${proc(s.engine?.process)}${s.engine?.running && s.engine?.runtimeStale ? html` · <span class="warn">运行快照过期</span>` : ""}</dd>
+      <dt>引擎进程</dt><dd>${s.engine?.running ? html`<span class="up">运行中</span>` : s.engine?.running === null ? html`<span class="bad">连不上引擎机（状态未知）</span>` : "没在运行"} · ${proc(s.engine?.process)}${s.engine?.running && s.engine?.runtimeStale ? html` · <span class="warn">运行快照过期</span>` : ""}</dd>
       <dt>账户读取</dt><dd>${s.accountBridge?.stale ? html`<span class="warn">过期</span>` : html`<span class="up">正常</span>`}${s.accountBridge?.error ? ` · ${P.label(s.accountBridge.error)}` : ""} · ${proc(s.accountBridge?.process)}</dd>
-      <dt>统计计算</dt><dd>${s.projection?.state === "ready" && !s.projection?.stale ? html`<span class="up">已追上</span>` : html`<span class="warn">${s.projection?.state || "--"}</span>`} · ${proc(s.projection?.process)}</dd>
-      ${lines.length ? lines : html`<dt>信号源</dt><dd class="muted">引擎没在运行</dd>`}
-      <dt>转发监听</dt><dd>${!feed.running ? html`<span class="muted">引擎没在运行</span>` : !feed.relayConfigured ? "本次运行没有开启" : !relay ? "没有数据" : relay.error ? html`<span class="bad">${relay.error}</span>` : relay.listening ? html`<span class="up">监听中</span> 端口 ${relay.port} · 接受 ${fmt.int(relay.accepted)} 条` : html`<span class="bad">没有监听</span>`}</dd>
+      <dt>统计计算</dt><dd>${s.projection?.state === "ready" && !s.projection?.stale ? html`<span class="up">已追上</span>`
+        : s.projection?.state === "diverged" ? html`<span class="bad">运行记录副本和引擎机上的不一致，已停止复制，需要处理后才能再启动</span>`
+        : html`<span class="warn">${PROJECTION_STATES[s.projection?.state] || s.projection?.state || "--"}</span>`} · ${proc(s.projection?.process)}</dd>
+      ${lines.length ? lines : html`<dt>信号源</dt><dd class="muted">${feed.running === null ? "连不上引擎机" : "引擎没在运行"}</dd>`}
+      <dt>转发监听</dt><dd>${feed.running === null ? html`<span class="bad">连不上引擎机</span>` : !feed.running ? html`<span class="muted">引擎没在运行</span>` : !feed.relayConfigured ? "本次运行没有开启" : !relay ? "没有数据" : relay.error ? html`<span class="bad">${relay.error}</span>` : relay.listening ? html`<span class="up">监听中</span> 端口 ${relay.port} · 接受 ${fmt.int(relay.accepted)} 条` : html`<span class="bad">没有监听</span>`}</dd>
     </dl>`;
   };
   // The engine writes notices and book gaps on its error channel

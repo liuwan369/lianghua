@@ -449,6 +449,9 @@ def apply(target, release, wait_status):
     units = t["units"]
     state = {"created": [n for n in write if n not in existing], "npm": npm,
              "was_active": sh("systemctl", "is-active", unit, check=False).strip() == "active",
+             # Each unit as it was, restored exactly on failure (Ireland's
+             # pm-console@1..3 share one template file, review 2026-12-02).
+             "units": unit_states(units),
              "system": {dest: Path(dest).is_file() for dest in system},
              "links": {link: os.readlink(link) if os.path.islink(link) else None for link in links}}
     for name in [n for n in write if n in existing] + delete:
@@ -503,10 +506,20 @@ def apply(target, release, wait_status):
         "reloaded" if links else "untouched", result), flush=True)
 
 
+def unit_states(units):
+    """Each unit's enabled/active state before a deploy touches it."""
+    return {name: {"enabled": sh("systemctl", "is-enabled", name, check=False).strip() == "enabled",
+                   "active": sh("systemctl", "is-active", name, check=False).strip() == "active"} for name in units}
+
+
 def rollback(root, before, state, unit, units=(), retired=()):
-    for name in reversed(units or (unit,)):
+    names = units or (unit,)
+    # A release from before per-unit states: a unit counts as it was if its file existed.
+    was = state.get("units") or {name: {"enabled": bool(state["system"].get("/etc/systemd/system/" + name)),
+                                        "active": state["was_active"]} for name in names}
+    for name in reversed(names):
         sh("systemctl", "stop", name, check=False)
-        if not state["system"].get("/etc/systemd/system/" + name):
+        if not was.get(name, {}).get("enabled"):
             sh("systemctl", "disable", name, check=False)   # first install: leave no enabled link behind
     for name in state["created"]:
         (root / name).unlink(missing_ok=True)
@@ -532,10 +545,9 @@ def rollback(root, before, state, unit, units=(), retired=()):
     for name in retired:
         if (before / "_system" / name).is_file():
             sh("systemctl", "enable", "--now", name, check=False)
-    if state["was_active"]:
-        for name in units or (unit,):
-            if state["system"].get("/etc/systemd/system/" + name):
-                sh("systemctl", "restart", name, check=False)
+    for name in names:
+        if was.get(name, {}).get("active"):
+            sh("systemctl", "restart", name, check=False)
 
 
 

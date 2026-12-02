@@ -620,8 +620,13 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       // Any buy of the round whose hold is up: pull what still rests (the
       // ended branch below keeps retrying once the round is over).
       if (context.now < round.endsAt) {
+        // A fill anywhere in the round (a late fill on an earlier buy while a
+        // retry rests) holds the round's one position: pull every other buy
+        // now, not at its hold (review 2026-12-02).
+        const holding = round.stages.find(stage => stage.filledShares > EPS);
         for (const stage of round.stages) {
-          if (stage.cancelAt === undefined || context.now < stage.cancelAt || !hasRemainder(stage)
+          const due = stage.cancelAt !== undefined && context.now >= stage.cancelAt;
+          if (!(due || (holding !== undefined && stage !== holding)) || !hasRemainder(stage)
             || context.account.quarantinedOrderIds?.includes(stage.orderId!) || !cancelDue(stage, context.now)) continue;
           stage.cancelRequestedAt = context.now; changed = true;
           actions.push({ kind: "cancel", orderId: stage.orderId! });
@@ -829,9 +834,13 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       if (config.retryMax > 0) this.retryNote = { venue: event.venue, tradeId: event.tradeId,
         text: `再试次数已用完（最多 ${config.retryMax} 次），本场不再买` };
       if (round.retryShadow) return { changed: false };
-      const ask = event.direction === "UP" ? round.latest?.upAsk : round.latest?.downAsk;
-      if (!unitPrice(ask)) return { changed: false };
-      round.retryShadow = { at: event.receivedAtUnix, direction: event.direction, ask, nth,
+      // Only a signal a retry would really have been sent on (every rule of
+      // decide(), as a dry run: nothing is pushed or sent; review 2026-12-02).
+      const kept = round.reason;
+      const would = this.decide(round, event, context, knownClients, nth);
+      round.reason = kept;
+      if (!would) return { changed: false };
+      round.retryShadow = { at: event.receivedAtUnix, direction: event.direction, ask: would.stage.askAtSignal, nth,
         sent: false, skip: config.retryMax > 0 ? "limit" : "off" };
       return { changed: true };
     }
@@ -986,9 +995,13 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (stage.firstFillAt === undefined && stage.filledShares > EPS) {
       stage.firstFillAt = finite(order.updatedAt) ? order.updatedAt : this.lastNow;
     }
-    if (stage.cancelAt === undefined && ["OPEN", "PARTIAL"].includes(stage.status)) {
-      // The hold runs from the venue's acceptance.
-      const accepted = finite(order.httpAckAt) ? order.httpAckAt : finite(order.updatedAt) ? order.updatedAt : this.lastNow;
+    // An UNKNOWN order (POST reply lost) may be resting on the venue: it gets
+    // the same hold (review 2026-12-02: it rested to the round's end).
+    if (stage.cancelAt === undefined && (["OPEN", "PARTIAL"].includes(stage.status)
+      || (stage.status === "UNKNOWN" && !!stage.orderId))) {
+      // The hold runs from the venue's acceptance, else the order's own time.
+      const accepted = finite(order.httpAckAt) ? order.httpAckAt : finite(order.updatedAt) ? order.updatedAt
+        : finite(order.createdAt) ? order.createdAt : this.lastNow;
       stage.cancelAt = accepted + round.config.restAfterMissSec;
     }
     this.noteAttempt(round, stage);

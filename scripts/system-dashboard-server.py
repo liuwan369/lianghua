@@ -42,6 +42,7 @@ ACCOUNT_ID = os.environ.get("PM_ACCOUNT_ID", "")
 ACCOUNTS_FILE = CONSOLE_ROOT / "config" / "accounts.json"
 _trading_lock = threading.RLock()
 _official_cache: tuple = (None, None)   # (account snapshot, round results)
+_official_version = 0                    # bumped whenever the round results are recomputed
 _official_last_good: tuple | None = None   # (round results, time) of the last complete venue read
 _ACCOUNT_HISTORY_SECTIONS = frozenset({"trades", "activity", "closed_positions", "order_history", "fees", "rewards", "reconciliation"})
 _agent: AgentClient | None = None
@@ -336,7 +337,9 @@ def _projection_snapshot(selection: tuple | None = None) -> dict:
         return {"state": "unavailable", "run_id": run_id, "stale": True}
     # The replica compares itself with itself, so a stalled copy would look
     # caught up. The agent's size of this run is the truth.
-    if not agent().replica_complete(run_id):
+    if run_id in agent().diverged():
+        view = {**view, "stale": True, "replication_behind": True, "replication_diverged": True, "state": "diverged"}
+    elif not agent().replica_complete(run_id):
         view = {**view, "stale": True, "replication_behind": True,
                 "state": "catching_up" if view.get("state") == "ready" else view.get("state")}
     return view
@@ -371,7 +374,8 @@ def trade_log_stats(selection: tuple | None = None) -> dict:
         runtime["stale"] = bool(runtime.get("stale") or view.get("stale") or not valid_times
                                 or time.time() >= expires_at)
     return {**stats, "runtime": runtime, "projection": {k: view.get(k) for k in
-             ("state", "run_id", "as_of", "age_seconds", "stale", "worker_alive", "projection_ms", "replication_behind")},
+             ("state", "run_id", "as_of", "age_seconds", "stale", "worker_alive", "projection_ms", "replication_behind",
+              "replication_diverged")},
             "pending": bool(stats.get("pending") or view.get("ingestion", {}).get("pending"))}
 
 
@@ -403,14 +407,15 @@ def _mutation_request_error(headers) -> tuple[int, str] | None:
     return None
 
 
-def _running_runtime() -> tuple[bool, dict | None, dict]:
+def _running_runtime() -> tuple[bool | None, dict | None, dict]:
     """(engine process running, its latest projected runtime, projection view).
 
     Reads the agent cache and the projection snapshot only, so a 1 s push of
-    the book stays cheap. Unknown counts as not running here: no book is shown
-    for an engine nobody can see."""
-    if agent().process_running() is not True:
-        return False, None, {}
+    the book stays cheap. No book is shown for an engine nobody can see; its
+    running stays None (unknown), never False (review 2026-12-02)."""
+    running = agent().process_running()
+    if running is not True:
+        return running, None, {}
     stats = trade_log_stats(_selection_tuple())
     runtime = stats.get("runtime") if isinstance(stats.get("runtime"), dict) else None
     return True, runtime, stats.get("projection") or {}
@@ -471,7 +476,7 @@ def runtime_book() -> dict:
             "projection": {key: projection.get(key) for key in ("state", "stale", "age_seconds")}}
 
 
-def _lead_feed_view(runtime: dict | None, running: bool) -> dict:
+def _lead_feed_view(runtime: dict | None, running: bool | None) -> dict:
     """Lead feed per venue and line from the latest runtime, plus the relay listener."""
     runtime = runtime or {}
     lines = runtime.get("lead_lines") if isinstance(runtime.get("lead_lines"), dict) else {}
@@ -483,7 +488,7 @@ def _lead_feed_view(runtime: dict | None, running: bool) -> dict:
             last = counters.get("lastAt")
             venues[venue][line] = {**counters,
                                    "lastTradeAgeSeconds": round((now_ms - last) / 1000, 3) if last else None}
-    return {"running": running, "healthy": runtime.get("lead_feed_healthy") if running else None,
+    return {"running": running, "healthy": runtime.get("lead_feed_healthy") if running is True else None,
             "venues": runtime.get("lead_venues"), "relayConfigured": runtime.get("lead_relay"),
             "direct": runtime.get("lead_direct"),
             "lines": venues, "relayListener": lines.get("relay"), "asOf": runtime.get("source_at")}
@@ -524,7 +529,7 @@ def health() -> dict:
     metric_at = _epoch(console_box.get("asOf"))
     if metric_at is None or not -1 <= time.time() - metric_at <= 15 or console_box.get("stale"):
         problems.append("resource_snapshot_stale")
-    feed = _lead_feed_view(runtime, status.get("running") is True)
+    feed = _lead_feed_view(runtime, status.get("running"))
     if feed["running"] and feed["healthy"] is False:
         problems.append("lead_feed_unhealthy")
     relay = feed.get("relayListener") or {}
@@ -558,7 +563,10 @@ def strategy_config_status() -> dict:
     view = agent().view()
     saved = (view["state"] or {}).get("config")
     if not isinstance(saved, dict):
-        raise RuntimeError("engine_box_unreachable")
+        # Reachable but the box's own config file failed to read: say so (the
+        # process facts and stop still work), not 连不上.
+        why = (view["state"] or {}).get("configError") if view["reachable"] else None
+        raise RuntimeError(why or "engine_box_unreachable")
     status = trading_status()
     runtime = (status.get("stats", {}).get("runtime") or {}).get("strategy_runtime") or {}
     active = (runtime.get("currentRound") or {}).get("configRevision") if status.get("running") else None
@@ -657,6 +665,8 @@ def _modern_runtime(status: dict) -> dict:
     process_running = status.get("running") if type(status.get("running")) is bool else None
     if process_running is True:
         state = "paused" if (runtime.get("strategy_runtime") or {}).get("paused") else runtime.get("status") or "starting"
+    elif process_running is None:
+        state = "unknown"   # the engine box is out of reach: it may be trading
     else:
         stop_reason = (status.get("stop_result") or {}).get("reason")
         state = "failed" if stop_reason in {"journal_failed", "market_end_event_failed", "process_failed"} else "stopped"
@@ -729,16 +739,19 @@ def _official_results() -> dict | None:
     """Settled round results from the venue's Data API, via the account
     reader's last snapshot (no extra request). Recomputed only when that
     snapshot changes."""
-    global _official_cache, _official_last_good
+    global _official_cache, _official_last_good, _official_version
     raw = agent().account_snapshot()
     snapshot = _account_snapshot()
-    marker = (id(raw), snapshot.get("stale") is True)
+    # The agent's snapshot version, not id(raw): a freed dict's address can be
+    # reused by the next one (review 2026-12-02).
+    marker = (agent().account_snapshot_version(), raw is None, snapshot.get("stale") is True)
     if raw is not None and _official_cache[0] == marker:
         return _official_cache[1]
     results = official_pnl.round_results(snapshot)
     if results is not None:
         _official_last_good = (results, time.time())
     _official_cache = (marker, results)
+    _official_version += 1
     return results
 
 
@@ -811,6 +824,14 @@ def _ledger_stamp() -> tuple:
         version = None
     view = _projection_snapshot()
     return (version, view.get("run_id"), view.get("state"), bool(view.get("stale")))
+
+
+def _lead_cache_key(path: str, run_id: str, range_name: str, results_version, now: float | None = None) -> tuple:
+    """A lead view's cache key: the request, the run, the venue results'
+    version, the ledger stamp, and the range's start, so "today" and "7d" move
+    at Beijing midnight even while nothing is written (review 2026-12-02)."""
+    start = _range_start(range_name, time.time() if now is None else now)
+    return (path, run_id, results_version, start, _ledger_stamp())
 
 
 def _cached_view(key: tuple, build) -> dict:
@@ -1071,7 +1092,7 @@ def make_handler(root: Path):
                         run_id, range=requested_range, limit=int(query.get("limit", ["200"])[0]),
                         before=float(before) if before is not None else None, official=results)
                 try:
-                    data = _cached_view((self.path, run_id, id(results), _ledger_stamp()), build)
+                    data = _cached_view(_lead_cache_key(self.path, run_id, requested_range, _official_version), build)
                 except KeyError:
                     self._send_json(json.dumps({"schemaVersion": 1, "available": False, "runId": run_id,
                                                 "range": requested_range, "source": "ledger", "asOf": None,
@@ -1494,6 +1515,9 @@ def make_handler(root: Path):
                                            ensure_ascii=False).encode("utf-8"), exc.status)
             except (ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
                 self._send_json(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8"), 400)
+            except Exception as exc:   # review 2026-12-02: a command may have run; say so plainly
+                self._send_json(json.dumps({"ok": False, "error": f"控制台内部错误（命令可能已执行，请刷新确认）："
+                                            f"{type(exc).__name__}: {exc}"}, ensure_ascii=False).encode("utf-8"), 500)
 
         def log_message(self, *_: object) -> None:
             return
