@@ -944,6 +944,16 @@ def _apply_exit(buys, sells):
         share = (buy.get("filled_shares") or 0) / held if held > EPS_SHARES else 0
         buy["exit_shares"] = round(sold * share, 6)
         buy["exit_proceeds_usd"] = round(proceeds * share, 6)
+        if buy["outcome"] == "pending" and sold >= held - EPS_SHARES:
+            # Every share sold before the close: the sale fixes the PnL, the
+            # winner no longer matters. The box held nothing at the close, so
+            # its settlement names no winner (live 11-22/11-23: four rounds
+            # left pending); won/lost here is the sale's sign.
+            price = buy.get("avg_fill_price") if buy.get("avg_fill_price") is not None else buy.get("limit_price")
+            if price is not None:
+                buy["pnl"] = round(buy["exit_proceeds_usd"] - buy["filled_shares"] * price - (buy.get("fee_usd") or 0), 6)
+                buy["outcome"] = "won" if buy["pnl"] > EPS_SHARES else "lost"
+            continue
         if buy.get("pnl") is None or buy["outcome"] == "pending":
             continue
         payout = buy["exit_shares"] if buy["outcome"] == "won" else 0.0

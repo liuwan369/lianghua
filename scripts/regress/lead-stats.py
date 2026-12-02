@@ -460,7 +460,7 @@ class ExitAndEdge(unittest.TestCase):
         dashboard.mkdir(parents=True)
         journal = root / "e.jsonl"
         base = R1 + 20 * 300
-        cls.rounds = [base, base + 300, base + 600, base + 900]
+        cls.rounds = [base, base + 300, base + 600, base + 900, base + 1200]
 
         def buy(n, start, direction, *, edge, edge_shares, sizing=False):
             return {**order(n, venue="bybit", line="tokyo", direction=direction, status="FILLED", filled=10, avg=0.6,
@@ -482,8 +482,13 @@ class ExitAndEdge(unittest.TestCase):
             buy(44, cls.rounds[3], "UP", edge=0.1, edge_shares=15),
             {**first_exit(44, direction="UP", round_start=cls.rounds[3], bid=None, shares=10, sent=False, skip=None),
              "first_triggered": False, "first_bid": None, "first_shares": None, "first_skip": None},
+            # E5 sold every share before the close: the box held nothing, so its
+            # settlement names no winner ("链上无该场持仓", live 11-22/11-23).
+            buy(45, cls.rounds[4], "UP", edge=0.0, edge_shares=10),
+            exit_sell(45, round_start=cls.rounds[4], direction="UP", filled=10, avg=0.5, fee=0.1),
             settlement(41, "D41", base + 1500), settlement(42, "U42", base + 1501),
-            settlement(43, "D43", base + 1502), settlement(44, "U44", base + 1503)]
+            settlement(43, "D43", base + 1502), settlement(44, "U44", base + 1503),
+            {**settlement(45, "U45", base + 1504), "winning_token_id": None, "winning_side": None}]
         write(journal, records)
         cls.ledger = Ledger(dashboard / "ledger.sqlite3")
         cls.ledger.register_run("run-e", "live", ACCOUNT, str(journal))
@@ -497,10 +502,20 @@ class ExitAndEdge(unittest.TestCase):
 
     def test_sell_is_not_a_buy(self):
         funnel = self.stats["funnel"]
-        self.assertEqual((funnel["orders"], funnel["filled"], funnel["settled"], funnel["won"]), (4, 4, 4, 2),
-                         "the two exit sells add no order")
-        # E1 -1.2, E2 -1.2, E3 -6.1, E4 +3.9
-        self.assertAlmostEqual(funnel["pnl_usd"], -1.2 - 1.2 - 6.1 + 3.9, places=6)
+        self.assertEqual((funnel["orders"], funnel["filled"], funnel["settled"]), (5, 5, 5),
+                         "the three exit sells add no order; the sold-out E5 is settled")
+        self.assertEqual(funnel["won"], 2, "E5 sold for less than it cost: not a win")
+        # E1 -1.2, E2 -1.2, E3 -6.1, E4 +3.9, E5 -1.2
+        self.assertAlmostEqual(funnel["pnl_usd"], -1.2 - 1.2 - 6.1 + 3.9 - 1.2, places=6)
+
+    def test_sold_out_round_settles_without_a_winner(self):
+        # Every share sold before the close: the sale fixes the PnL and the
+        # winner no longer matters (a winner-less settlement left it pending).
+        rows = {item["client_order_id"]: item for item in self.page["items"]}
+        self.assertEqual(rows["c45"]["outcome"], "lost", "sold below cost, the round's winner unknown")
+        self.assertAlmostEqual(rows["c45"]["pnl"], -1.2, places=6)
+        self.assertEqual((rows["c45"]["exit_shares"], rows["c45"]["exit_proceeds_usd"]), (10, 4.9))
+        self.assertEqual(rows["c45"]["pnl_source"], "ledger")
 
     def test_rows(self):
         rows = {item["client_order_id"]: item for item in self.page["items"]}
@@ -520,12 +535,12 @@ class ExitAndEdge(unittest.TestCase):
 
     def test_edge_sizing(self):
         e = self.stats["edge_sizing"]
-        self.assertEqual(e["judged"], 4)
-        self.assertEqual((e["tiers"]["low"]["settled"], e["tiers"]["mid"]["settled"], e["tiers"]["high"]["settled"]), (1, 2, 1))
-        self.assertEqual(e["shadow"]["settled"], 4)
-        # Scaled: E1/E2 x1, E3 x0.5, E4 x1.5.
-        self.assertAlmostEqual(e["shadow"]["sized_pnl_usd"], -1.2 - 1.2 - 6.1 * 0.5 + 3.9 * 1.5, places=6)
-        self.assertAlmostEqual(e["shadow"]["actual_pnl_usd"], -1.2 - 1.2 - 6.1 + 3.9, places=6)
+        self.assertEqual(e["judged"], 5)
+        self.assertEqual((e["tiers"]["low"]["settled"], e["tiers"]["mid"]["settled"], e["tiers"]["high"]["settled"]), (1, 3, 1))
+        self.assertEqual(e["shadow"]["settled"], 5)
+        # Scaled: E1/E2/E5 x1, E3 x0.5, E4 x1.5.
+        self.assertAlmostEqual(e["shadow"]["sized_pnl_usd"], -1.2 - 1.2 - 6.1 * 0.5 + 3.9 * 1.5 - 1.2, places=6)
+        self.assertAlmostEqual(e["shadow"]["actual_pnl_usd"], -1.2 - 1.2 - 6.1 + 3.9 - 1.2, places=6)
         self.assertEqual(e["live"]["settled"], 0)
 
     def test_edge_tier_of_a_capped_order(self):

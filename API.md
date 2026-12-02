@@ -151,7 +151,7 @@
 - `signals300`/`vol300_bp`：信号那家交易所信号前 300 秒的信号数和每秒对数收益标准差（bp），没有 300 秒历史时为 null；`regime_pause`：行情太乱就暂停会不会停这单，`regime_reason` 为 `signals`/`vol`/null。
 - `band_bp`：信号离开盘线多少 bp，按信号方向取正负。
 
-**旧记录（只读）**：引擎不再写、账本还会读的旧数据，历史页和统计照算。`stage` 为 `fak`（旧的吃单）、`rest`（没买到后的只挂单，`parent_client_order_id` 指向 FAK）、`exit`（反向信号卖单，`side = SELL`，`client_order_id` 以 `:exit` 结尾，带 `bid_at_signal`、`proceeds_usd`；账本给它 `order_side = SELL`、`pnl = null`、`exit_vs_hold_usd`，收回的钱并进同场买单行的 `pnl`，买单行带 `exit_shares`、`exit_proceeds_usd`，不进 `funnel`）；`rest_mode` 的 `live`/`shadow`/`off`；`rest_shadow_fill_ms`；journal 的 `lead_exit_shadow`（每场一行，存在 `lead_exit_shadows` 表）；没有 `nth` 的旧 `lead_retry_shadow`。统计里的 `rest`、`exit_first`、`switches` 三块 11-30 起不再输出。
+**旧记录（只读）**：引擎不再写、账本还会读的旧数据，历史页和统计照算。`stage` 为 `fak`（旧的吃单）、`rest`（没买到后的只挂单，`parent_client_order_id` 指向 FAK）、`exit`（反向信号卖单，`side = SELL`，`client_order_id` 以 `:exit` 结尾，带 `bid_at_signal`、`proceeds_usd`；账本给它 `order_side = SELL`、`pnl = null`、`exit_vs_hold_usd`，收回的钱并进同场买单行的 `pnl`，买单行带 `exit_shares`、`exit_proceeds_usd`，不进 `funnel`；收盘前全部卖光的场，交易机收盘时没有持仓、结算记录不写赢家，买单行按卖出算 `pnl`，`outcome` 按它的正负记 `won`/`lost`，不再一直 `pending`）；`rest_mode` 的 `live`/`shadow`/`off`；`rest_shadow_fill_ms`；journal 的 `lead_exit_shadow`（每场一行，存在 `lead_exit_shadows` 表）；没有 `nth` 的旧 `lead_retry_shadow`。统计里的 `rest`、`exit_first`、`switches` 三块 11-30 起不再输出。
 
 #### `/api/accounts`
 
