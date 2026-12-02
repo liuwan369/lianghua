@@ -169,7 +169,7 @@
     const venues = (c.leadVenues || ALL_VENUES).map((v) => VENUES[v] || v).join("/");
     const band = c.openBandBp > 0 ? `价格离${c.openLine === "mean60" ? "开盘前 60 秒均价" : "开盘那一笔"} ±${c.openBandBp} bp 以内、` : "";
     const edge = typeof c.minEdge === "number" ? `优势 ≥ ${String(c.minEdge).replace("-", "−")}、` : "";
-    return `策略：${venues} 任一家 ${c.windowMs} ms 内涨跌 ≥ ${c.thresholdBp} bp（${c.tokyoRelay ? "爱尔兰直连或东京转发，谁先到用谁" : "只用爱尔兰直连"}），在开盘后第 ${c.fromSec}–${c.toSec} 秒、${band}${edge}信号那边卖价 ≤ ${fmt.price(c.maxAsk)} 时，按卖价 + ${fmt.price(c.limitPremium)} 限价单买 ${c.edgeSizing ? `按优势 5/${c.shares}/15` : c.shares} 股，没成交的挂 ${c.restAfterMissSec} 秒；${c.retryMax > 0 ? `没买到再等信号，最多再试 ${c.retryMax} 次${c.retrySameDirNoBand ? "（和第一单同方向时不看开盘线）" : ""}，买到就停` : "一场最多一笔"}${c.regimePause ? "，行情太乱就暂停" : ""}；持有到结算。`;
+    return `策略：${venues} 任一家 ${c.windowMs} ms 内涨跌 ≥ ${c.thresholdBp} bp（${c.tokyoRelay ? "爱尔兰直连或东京转发，谁先到用谁" : "只用爱尔兰直连"}），在开盘后第 ${c.fromSec}–${c.toSec} 秒、${band}${edge}信号那边卖价${typeof c.minAsk === "number" ? `在 ${fmt.price(c.minAsk)}–${fmt.price(c.maxAsk)} 之间` : ` ≤ ${fmt.price(c.maxAsk)}`} 时，按卖价 + ${fmt.price(c.limitPremium)} 限价单买 ${c.edgeSizing ? `按优势 5/${c.shares}/15` : c.shares} 股，没成交的挂 ${c.restAfterMissSec} 秒；${c.retryMax > 0 ? `没买到再等信号，最多再试 ${c.retryMax} 次${c.retrySameDirNoBand ? "（和第一单同方向时不看开盘线）" : ""}，买到就停` : "一场最多一笔"}${c.regimePause ? "，行情太乱就暂停" : ""}；持有到结算。`;
   };
   // 本次第几场: rounds that started at or after the run started (countsTowardRoundLimit).
   const roundNumber = (startedAt, roundStart) => {

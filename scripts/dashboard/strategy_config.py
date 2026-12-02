@@ -28,7 +28,7 @@ def default_config() -> dict:
     return {"assetId": ASSET_ID, "shares": 5, "thresholdBp": 2, "windowMs": 250, "limitPremium": 0.03,
             "fromSec": 15, "toSec": 265, "maxAsk": 0.8, "leadVenues": list(LEAD_VENUES), "tokyoRelay": True,
             "directVenues": list(LEAD_VENUES), "openBandBp": 0, "openLine": "tick", "restAfterMissSec": 5, "regimePause": False,
-            "edgeSizing": False, "minEdge": None, "retryMax": 0, "retrySameDirNoBand": False,
+            "edgeSizing": False, "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False,
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
             "ratchetStepUsd": None, "ratchetLiftUsd": None,
@@ -43,7 +43,7 @@ RETRY_MAX = 3
 # engine's normalizeBinanceLeadConfig does. Any other missing field is damage.
 ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
                 "edgeSizing", "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
-                "retryMax", "retrySameDirNoBand")
+                "retryMax", "retrySameDirNoBand", "minAsk")
 # Settings the engine dropped (73fd2fd, d2bfb59). The engine ignores them in a
 # saved file, so a stored config carrying them loads without them; a submitted
 # draft with them is still rejected.
@@ -112,6 +112,11 @@ def validate_config(config: dict) -> dict:
     if not 0 <= start < end <= 300:
         raise ConfigValidationError("起止秒必须满足 0 ≤ 起始秒 < 截止秒 ≤ 300")
     within("maxAsk", "卖价上限", 0, 1, high_open=True)
+    # Minimum ask (2026-12-02): null = off, else in (0, maxAsk) (engine normalizeBinanceLeadConfig).
+    if result["minAsk"] is not None:
+        within("minAsk", "卖价下限", 0, 1, high_open=True)
+        if result["minAsk"] >= result["maxAsk"]:
+            raise ConfigValidationError("卖价下限必须小于卖价上限")
     venues = result["leadVenues"]
     if (not isinstance(venues, list) or not venues or len(set(map(str, venues))) != len(venues)
             or any(venue not in LEAD_VENUES for venue in venues)):

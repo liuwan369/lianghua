@@ -187,7 +187,7 @@ for (const [reason, words] of [["daily loss limit", "今天已止损"], ["daily 
     "<summary>高级"].map((t) => app.indexOf(t));
   assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `groups in order: ${order}`);
   for (const key of ["shares", "thresholdBp", "windowMs", "limitPremium", "maxAsk", "fromSec", "toSec", "openBandBp", "openLine", "tokyoRelay",
-    "restAfterMissSec", "regimePause", "edgeSizing", "retryMax", "retrySameDirNoBand", "roundBudgetUsd", "totalBudgetUsd",
+    "restAfterMissSec", "regimePause", "edgeSizing", "retryMax", "retrySameDirNoBand", "minAsk", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "maxRounds", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds"]) {
     assert.equal(app.split(`data-field="${key}"`).length - 1, 1, `one input for ${key}`);
   }

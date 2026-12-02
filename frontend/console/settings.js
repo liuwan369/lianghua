@@ -21,6 +21,7 @@
     ["shares", "每场股数", "第一单买多少股；按优势定股数开着时是中间那档", "1", "number"],
     ["limitPremium", "限价加价", "限价 = 信号时卖价 + 这个数", "0.01", "number"],
     ["maxAsk", "卖价上限", "卖价高于这个就不买", "0.01", "number"],
+    ["minAsk", "卖价下限", "卖价低于这个就不买、等下一个信号（实盘建议 0.10：更便宜的票几乎都输）；空 = 不限", "0.01", "optional"],
     ["restAfterMissSec", "挂单秒数", "限价单没立即成交的部分挂多少秒后撤（挂单不收手续费）；大于 0、不超过 30", "1", "number"],
     ["retryMax", "没买到后再试：最多几次", "这一单一股没买到、已撤，同一场再来合格信号（不限方向，所有规则照用）就再买一次，买到就停；0 = 不再试，最多 3；回测第 2 单最好，第 3 单很少", "1", "int"],
   ];
@@ -45,7 +46,7 @@
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
-    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "edgeSizing", "minEdge", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
+    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "edgeSizing", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"];
 
   // inputs: {<field>: string, openLine, tokyoRelay: bool, leadVenues/directVenues: string[]} -> {config, errors}
@@ -80,6 +81,8 @@
       }
     }
     check("minEdge", (v) => v === null || (v >= -1 && v <= 1), "空或 −1 到 1 之间");
+    check("minAsk", (v) => v === null || (v > 0 && v < 1), "空或 0–1 之间");
+    if (!errors.minAsk && !errors.maxAsk && config.minAsk !== null && !(config.minAsk < config.maxAsk)) errors.minAsk = "要小于卖价上限";
     check("maxRounds", (v) => Number.isInteger(v) && v >= 0 && v <= 10000, "0–10000 的整数");
     check("restAfterMissSec", (v) => v > 0 && v <= 30, "大于 0、不超过 30 秒");
     check("retryMax", (v) => Number.isInteger(v) && v >= 0 && v <= 3, "0–3 的整数");

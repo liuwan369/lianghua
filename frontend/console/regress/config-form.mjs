@@ -33,11 +33,11 @@ const S = window.PolySettings;
 
 // strategy_config.py default_config() keys.
 const SERVER_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues", "tokyoRelay",
-  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "edgeSizing", "minEdge", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
+  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "edgeSizing", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
   "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"].sort();
 const published = { assetId: "btc", shares: 5, thresholdBp: 2, windowMs: 250, limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8,
   leadVenues: ["bybit", "binance", "okx"], tokyoRelay: true, directVenues: ["bybit", "binance", "okx"], openBandBp: 5, openLine: "mean60", restAfterMissSec: 5, regimePause: false,
-  edgeSizing: false, minEdge: null, retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2,
+  edgeSizing: false, minEdge: null, minAsk: null, retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2,
   maxQuoteSkewSeconds: 1.5, roundBudgetUsd: null, totalBudgetUsd: 200, dailyLossUsd: 50, ratchetStepUsd: null, ratchetLiftUsd: null,
   durationMinutes: 0, maxRounds: 12, mode: "live" };
 
@@ -106,6 +106,13 @@ assert.deepEqual({ ...low.errors }, {});
 assert.equal(low.config.minEdge, -0.02);
 assert.equal(S.buildConfig({ ...inputs, minEdge: "" }, published).config.minEdge, null, "empty = off");
 for (const bad of ["-1.5", "2", "x"]) assert.ok("minEdge" in S.buildConfig({ ...inputs, minEdge: bad }, published).errors, `minEdge ${bad}`);
+
+// Minimum ask (2026-12-02): empty = off (null), else in (0, 1) and below the maximum ask.
+assert.equal(S.inputsFrom(published).minAsk, "", "null shows as empty");
+assert.equal(S.buildConfig({ ...inputs, minAsk: "0.10" }, published).config.minAsk, 0.1);
+assert.deepEqual({ ...S.buildConfig({ ...inputs, minAsk: "0.10" }, published).errors }, {});
+assert.equal(S.buildConfig({ ...inputs, minAsk: "" }, published).config.minAsk, null, "empty = off");
+for (const bad of ["0", "1", "-0.1", "0.9", "x"]) assert.ok("minAsk" in S.buildConfig({ ...inputs, minAsk: bad }, published).errors, `minAsk ${bad}`);
 
 // Profit ratchet (2026-11-25): step + lift, both or neither, empty = off.
 {

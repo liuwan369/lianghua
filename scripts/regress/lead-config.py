@@ -74,7 +74,7 @@ strategy_fields = {k: v for k, v in defaults.items() if k not in RUN_SETTINGS}
 for key in ("instanceId", "revision", "assetId"):
     engine_defaults.pop(key)
 assert {k: v for k, v in strategy_fields.items() if v is not None or k in engine_defaults} == engine_defaults, (strategy_fields, engine_defaults)
-assert {k for k, v in strategy_fields.items() if v is None} == {"roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd", "minEdge",
+assert {k for k, v in strategy_fields.items() if v is None} == {"roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd", "minEdge", "minAsk",
                                                                 "ratchetStepUsd", "ratchetLiftUsd"}
 assert defaults["assetId"] == "btc" and defaults["mode"] == "live"
 assert defaults["durationMinutes"] == 0 and defaults["maxRounds"] == 0
@@ -139,7 +139,7 @@ for extra in ("triggerPrice", "stageShares", "firstTriggerFromSec", "confirmatio
     assert rejected({**defaults, extra: 0}), f"{extra} is not a binance-lead field"
 ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
          "edgeSizing", "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
-         "retryMax", "retrySameDirNoBand")
+         "retryMax", "retrySameDirNoBand", "minAsk")
 for missing in defaults:
     if missing in ADDED:
         continue                     # added after a revision was published: backfilled, below
@@ -162,6 +162,12 @@ assert old["minEdge"] is None, "an older config buys whatever the edge"
 assert validate_config({**defaults, "minEdge": -0.02})["minEdge"] == -0.02
 for bad in ("-0.02", 2, -1.5, True, float("nan")):
     assert rejected({**defaults, "minEdge": bad}), f"minEdge={bad!r}"
+# Minimum ask (2026-12-02): null = off, else in (0, 1) and below maxAsk.
+assert old["minAsk"] is None, "an older config buys at any ask"
+assert validate_config({**defaults, "minAsk": 0.1})["minAsk"] == 0.1
+for bad in (0, 1, -0.1, "0.1", True, float("nan")):
+    assert rejected({**defaults, "minAsk": bad}), f"minAsk={bad!r}"
+assert rejected({**defaults, "maxAsk": 0.65, "minAsk": 0.7}), "minAsk must be below maxAsk"
 # Retry after a miss (2026-11-30): off in an older config; an integer 0..3.
 assert old["retryMax"] == 0 and old["retrySameDirNoBand"] is False, "an older config never retries"
 assert validate_config({**defaults, "retryMax": 2})["retryMax"] == 2

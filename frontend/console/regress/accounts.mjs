@@ -74,6 +74,9 @@ const boot = (files, apiBase, replies) => {
   const edge = O.compareConfig([{ account: ACCOUNTS.accounts[0], config: { config: { minEdge: -0.02 } } },
                                { account: ACCOUNTS.accounts[1], config: { config: { minEdge: null } } }]).find((row) => row.key === "minEdge");
   assert.deepEqual([...edge.values], ["≥ −0.02", "不限"], "the edge minimum is compared");
+  const low = O.compareConfig([{ account: ACCOUNTS.accounts[0], config: { config: { minAsk: 0.1 } } },
+                              { account: ACCOUNTS.accounts[1], config: { config: { minAsk: null } } }]).find((row) => row.key === "minAsk");
+  assert.deepEqual([...low.values], ["0.10", "不限"], "the minimum ask is compared");
   const results = String(O.renderResults([{ account: ACCOUNTS.accounts[0], stats: funnel(40, 30, 28, 17, 6.5, 140) },
                                           { account: ACCOUNTS.accounts[1], stats: funnel(8, 5, 5, 3, 1.2, 50) }], ACCOUNTS.accounts));
   const plain = text(results);

@@ -429,7 +429,7 @@ def _strategy_projection(value):
         result = {key: _number(source.get(key)) for key in (
             "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "openBandBp",
             "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
-            "ratchetStepUsd", "ratchetLiftUsd", "restAfterMissSec", "retryMax", "minEdge")}
+            "ratchetStepUsd", "ratchetLiftUsd", "restAfterMissSec", "retryMax", "minEdge", "minAsk")}
         venues = source.get("leadVenues")
         result["leadVenues"] = [v for v in venues if v in LEAD_VENUES] if isinstance(venues, list) else None
         result["tokyoRelay"] = source.get("tokyoRelay") if isinstance(source.get("tokyoRelay"), bool) else None
@@ -815,8 +815,8 @@ LATE_BUCKETS = (("<0", None, 0), ("0-50", 0, 50), ("50-100", 50, 100), ("100-200
                 ("200-400", 200, 400), (">400", 400, None))
 # Skip reasons of binance-lead.ts (decide/fund/roundReason/onEvent) and the
 # core's risk halt, by bucket. First match wins, in this order.
-SKIP_BUCKETS = ("already_attempted", "paused", "mid_round_start", "time_window", "band", "ask_too_high", "book", "budget",
-                "other")
+SKIP_BUCKETS = ("already_attempted", "paused", "mid_round_start", "time_window", "band", "ask_too_high", "ask_too_low", "book",
+                "budget", "other")
 SKIP_RULES = (
     # binance-lead roundReason: an older engine's texts, and since 2026-11-30 the
     # latest buy's state ("买涨，..."), a retry's prefixed with its place. A
@@ -827,6 +827,7 @@ SKIP_RULES = (
     ("time_window", ("不在本场",)),
     ("band", ("超出 ±", "开盘价未知", "开盘前 60 秒均价未知")),
     ("ask_too_high", ("高于上限", "高于最高限价")),
+    ("ask_too_low", ("低于下限",)),
     ("book", ("没有当前盘口", "一边没有卖价", "不新鲜", "行情恢复中")),
     ("budget", ("预算", "可用余额不足", "daily loss")),
 )

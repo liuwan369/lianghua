@@ -103,6 +103,8 @@ for (const piece of ["限价单买 按优势 5/10/15 股", "没买到再等信�
 // The edge minimum (2026-11-24): named when set, absent when null.
 assert.ok(!plain.includes("优势"), plain);
 assert.ok(L.strategyNote({ ...base, minEdge: -0.02 }).includes("优势 ≥ −0.02"), "the edge minimum shows");
+// The minimum ask (2026-12-02): the ask range when set.
+assert.ok(L.strategyNote({ ...base, minAsk: 0.1 }).includes("卖价在 0.10–"), "the minimum ask shows");
 
 console.log("sources OK");
 process.exit(0);

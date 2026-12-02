@@ -25,6 +25,13 @@ export interface BinanceLeadConfig {
   toSec: number;
   /** Highest ask (inclusive) of the signal's side that is bought (user 2026-10-26). */
   maxAsk: number;
+  /** Minimum ask (user 2026-12-02, null = off): a signal whose side's ask is
+   * below this is not bought; the round waits for a later signal, as with
+   * maxAsk. The fair value overrates these cheap tickets, so minEdge lets them
+   * through: live 11-18..12-02, ask < 0.10 with minEdge -0.02 still buying:
+   * filled 83, won 3, -64.0, both halves and 11 of 13 days negative
+   * (E:/pm-backup/live/day-1202/min_ask.py). */
+  minAsk: number | null;
   /** Venues whose USDT perpetual trades signal, each with its own detector
    * (non-empty, unique). Read when the engine starts. */
   leadVenues: LeadVenue[];
@@ -209,7 +216,7 @@ export interface BinanceLeadOptions {
 export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze({
   instanceId: "binance-lead", assetId: "btc", revision: "1", shares: 5, thresholdBp: 2, windowMs: 250,
   limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_VENUES], tokyoRelay: true,
-  directVenues: [...LEAD_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, edgeSizing: false, minEdge: null,
+  directVenues: [...LEAD_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, edgeSizing: false, minEdge: null, minAsk: null,
   retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
 /** Every config field; anything else in a saved config (retired settings) is dropped. */
@@ -397,6 +404,9 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
   if (!finite(config.fromSec) || !finite(config.toSec) || config.fromSec < 0 || config.fromSec >= config.toSec
     || config.toSec > 300) throw new Error("fromSec/toSec must satisfy 0 <= fromSec < toSec <= 300");
   if (!unitPrice(config.maxAsk)) throw new Error("maxAsk must be in (0, 1)");
+  if (config.minAsk !== null && !(unitPrice(config.minAsk) && config.minAsk < config.maxAsk)) {
+    throw new Error("minAsk must be null or in (0, maxAsk)");
+  }
   if (!Array.isArray(config.leadVenues) || !config.leadVenues.length
     || config.leadVenues.some((venue, k) => !LEAD_VENUES.includes(venue) || config.leadVenues.indexOf(venue) !== k)) {
     throw new Error(`leadVenues must be a non-empty list of distinct venues from ${LEAD_VENUES.join(", ")}`);
@@ -724,6 +734,9 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     // +0.004 a share (t 0.15). Keep the round's attempt for a later signal.
     if (ask > config.maxAsk + EPS) {
       round.reason = `卖价 ${priceText(ask)} 高于上限 ${priceText(config.maxAsk)}，等下一个信号`; return undefined;
+    }
+    if (config.minAsk !== null && ask < config.minAsk - EPS) {
+      round.reason = `卖价 ${priceText(ask)} 低于下限 ${priceText(config.minAsk)}，等下一个信号`; return undefined;
     }
     if (config.regimePause) {
       // Without both measures (under 300 s of history: the first 5 min after a

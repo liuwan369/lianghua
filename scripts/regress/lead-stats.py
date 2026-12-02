@@ -304,7 +304,8 @@ class LeadStats(unittest.TestCase):
 
     def test_skips(self):
         self.assertEqual(self.stats["skips"], {"time_window": 1, "band": 1, "ask_too_high": 1, "book": 2,
-                                               "budget": 2, "paused": 1, "mid_round_start": 0, "already_attempted": 1, "other": 2})
+                                               "budget": 2, "paused": 1, "mid_round_start": 0, "already_attempted": 1, "ask_too_low": 0,
+                                               "other": 2})
         for reason, bucket in (("卖价 0.995 高于最高限价 0.99，等下一个信号", "ask_too_high"),
                                ("本场开盘价未知（行情在本场中途才连上），等下一个信号", "band"),
                                ("信号到达时没有当前盘口，等下一个信号", "book"), ("行情恢复中，等待新盘口", "book"),
@@ -319,7 +320,10 @@ class LeadStats(unittest.TestCase):
                                # A declined retry signal names its own rule (2026-11-30), by that rule.
                                ("第 1 次再试：卖价 0.70 高于上限 0.65，等下一个信号", "ask_too_high"),
                                ("第 2 次再试：离开盘线 -5.1 bp，超出 ±4 bp，等下一个信号", "band"),
-                               ("再试次数已用完（最多 2 次），本场不再买", "already_attempted")):
+                               ("再试次数已用完（最多 2 次），本场不再买", "already_attempted"),
+                               # The minimum ask (2026-12-02) counts with the maximum.
+                               ("卖价 0.09 低于下限 0.10，等下一个信号", "ask_too_low"),
+                               ("第 1 次再试：卖价 0.05 低于下限 0.10，等下一个信号", "ask_too_low")):
             self.assertEqual(_skip_bucket(reason), bucket, reason)
 
     def test_by_hour_utc8(self):
