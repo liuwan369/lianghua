@@ -26,19 +26,36 @@ const bybitFrame = (seq, i, p, T) => JSON.stringify({ topic: "publicTrade.BTCUSD
 
 // --- 1. parsers and products ---
 {
-  assert.deepEqual(leadPerpProducts("btc"), { bybit: "BTCUSDT", binance: "btcusdt", okx: "BTC-USDT-SWAP" });
+  assert.deepEqual(leadPerpProducts("btc"), { bybit: "BTCUSDT", binance: "btcusdt", okx: "BTC-USDT-SWAP", "binance-spot": "btcusdt" }, "four feeds: Binance spot included");
   assert.deepEqual(binanceTradeUrls("btcusdt"), ["wss://fstream.binance.com/market/ws/btcusdt@aggTrade"], "the /market path");
   assert.deepEqual(okxTradeUrls(), ["wss://ws.okx.com:8443/ws/v5/public"]);
   const out = [];
+  // size and side (relay 2026-12-04): BTC on every feed, B when the taker
+  // bought. Binance `m: false` means the buyer was the taker, so B; OKX `sz`
+  // is contracts (1 = 0.01 BTC) and is converted here.
   parseBinanceFrame(binanceFrame(5_123_456_789, "80000.10", T0), "BTCUSDT", out);
-  assert.deepEqual(out, [{ venue: "binance", id: 5_123_456_789, price: 80000.1, tradeTimeMs: T0 }]);
+  assert.deepEqual(out, [{ venue: "binance", id: 5_123_456_789, price: 80000.1, tradeTimeMs: T0,
+    size: 0.01, side: "B" }]);
   out.length = 0;
-  // OKX: several trades per push, newest first as OKX sends them -> id order
+  // Binance `m: true`: the buyer was the maker, so the taker sold.
+  parseBinanceFrame(JSON.stringify({ e: "aggTrade", E: T0 + 2, s: "BTCUSDT", a: 1, p: "80000", q: "0.25",
+    f: 1, l: 1, T: T0, m: true }), "BTCUSDT", out);
+  assert.deepEqual(out, [{ venue: "binance", id: 1, price: 80000, tradeTimeMs: T0, size: 0.25, side: "S" }]);
+  out.length = 0;
+  // OKX: several trades per push, newest first as OKX sends them -> id order.
+  // sz "0.01" is 0.01 contracts = 0.0001 BTC.
   parseOkxFrame(okxFrame([902, 80002, T0 + 2], [901, 80001, T0 + 1], [900, 80000, T0]), "BTC-USDT-SWAP", out);
   assert.deepEqual(out, [
-    { venue: "okx", id: 900, price: 80000, tradeTimeMs: T0 },
-    { venue: "okx", id: 901, price: 80001, tradeTimeMs: T0 + 1 },
-    { venue: "okx", id: 902, price: 80002, tradeTimeMs: T0 + 2 }]);
+    { venue: "okx", id: 900, price: 80000, tradeTimeMs: T0, size: 0.0001, side: "B" },
+    { venue: "okx", id: 901, price: 80001, tradeTimeMs: T0 + 1, size: 0.0001, side: "B" },
+    { venue: "okx", id: 902, price: 80002, tradeTimeMs: T0 + 2, size: 0.0001, side: "B" }]);
+  out.length = 0;
+  // OKX sell side.
+  parseOkxFrame(JSON.stringify({ arg: { channel: "trades", instId: "BTC-USDT-SWAP" },
+    data: [{ instId: "BTC-USDT-SWAP", tradeId: "950", px: "80000", sz: "100", side: "sell", ts: String(T0), count: "1" }] }),
+    "BTC-USDT-SWAP", out);
+  assert.deepEqual(out, [{ venue: "okx", id: 950, price: 80000, tradeTimeMs: T0, size: 1, side: "S" }],
+    "100 contracts = 1 BTC, taker sell");
   out.length = 0;
   for (const noise of ["pong", JSON.stringify({ event: "subscribe", arg: { channel: "trades", instId: "BTC-USDT-SWAP" }, connId: "a1" }),
     JSON.stringify({ event: "error", code: "60012", msg: "Invalid request" }), "not json",
@@ -47,8 +64,10 @@ const bybitFrame = (seq, i, p, T) => JSON.stringify({ topic: "publicTrade.BTCUSD
     parseOkxFrame(noise, "BTC-USDT-SWAP", out);
   }
   assert.deepEqual(out, [], "OKX pong / acks / errors / other instruments carry no trades");
+  // Bybit `v` is already BTC; `S: "Buy"` is a taker buy.
   parseBybitFrame(bybitFrame(10, "uuid-a", "80000.5", T0), "BTCUSDT", out);
-  assert.deepEqual(out, [{ venue: "bybit", id: "uuid-a", seq: 10, price: 80000.5, tradeTimeMs: T0 }]);
+  assert.deepEqual(out, [{ venue: "bybit", id: "uuid-a", seq: 10, price: 80000.5, tradeTimeMs: T0,
+    size: 0.01, side: "B" }]);
   out.length = 0;
   parseBinanceFrame(JSON.stringify({ result: null, id: 1 }), "BTCUSDT", out);
   assert.deepEqual(out, []);

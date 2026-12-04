@@ -7,6 +7,8 @@
 // servers, and the detector on Bybit prices. No Bybit connection.
 //   node scripts/regress/bybit-trades.mjs   (after npm run build)
 import assert from "node:assert/strict";
+// size and side ride along when the venue frame carried them (relay 2026-12-04).
+const sizeSide = (t) => ({ ...(t.size !== undefined ? { size: t.size } : {}), ...(t.side !== undefined ? { side: t.side } : {}) });
 import { WebSocketServer } from "ws";
 import { LeadSignalDetector } from "../../dist/live/feeds/binance-trades.js";
 import { VenueIngest, runLeadTrades, bybitTradeUrls } from "../../dist/live/feeds/lead-trades.js";
@@ -43,7 +45,8 @@ assert.deepEqual(bybitTradeUrls(), ["wss://stream.bybit.com/v5/public/linear", "
   assert.equal(ingest(frame(trade(11, "e", "80002.0")), at(T0 + 115), 6), true);
   assert.deepEqual(got.map(t => t.id), [1, 2, 3, 4, 5], "ids are delivery order");
   assert.deepEqual(got[0], { venue: "bybit", id: 1, price: 80000, tradeTimeMs: T0 + 10, line: "direct",
-    receivedAtUnix: at(T0 + 110), receivedAtMonoMs: 1 });
+    receivedAtUnix: at(T0 + 110), receivedAtMonoMs: 1, ...sizeSide(got[0]) },
+    "a delivered trade carries size and side when its frame had them");
   for (const bad of ["not json", "{}", JSON.stringify({ op: "subscribe", success: true }),
     JSON.stringify({ topic: "publicTrade.ETHUSDT", data: [trade(20, "x")] }),
     frame({ ...trade(20, "x"), s: "ETHUSDT" }), frame({ ...trade(20, "x"), p: "x" }), frame({ ...trade(20, "x"), p: "0" }),

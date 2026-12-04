@@ -44,7 +44,9 @@ try {
     const T = 1_800_000_020_123;
     const bybit = encodeRelay(key, { venue: "bybit", id: "9d1e-uuid", seq: 834185528852, price: 80000.5, tradeTimeMs: T }, T + 30);
     const [body, mac] = [bybit.slice(0, bybit.lastIndexOf("|")), bybit.slice(bybit.lastIndexOf("|") + 1)];
-    assert.equal(body, `bybit|9d1e-uuid|834185528852|${T}|80000.5|${T + 30}`);
+    // Eight fields since the taker size and side were added: a trade without
+    // them encodes two empty fields.
+    assert.equal(body, `bybit|9d1e-uuid|834185528852|${T}|80000.5|${T + 30}||`);
     assert.equal(mac, createHmac("sha256", Buffer.from(KEY_HEX, "hex")).update(body).digest("hex").slice(0, 16), "mac = HMAC-SHA256 hex[0:16]");
     assert.deepEqual(decodeRelay(bybit, key), { venue: "bybit", id: "9d1e-uuid", seq: 834185528852, price: 80000.5, tradeTimeMs: T, tokyoRecvMs: T + 30 });
     const okx = encodeRelay(key, { venue: "okx", id: 1234567890, price: 80001, tradeTimeMs: T }, T + 5);

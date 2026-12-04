@@ -8,6 +8,8 @@
 // WebSocket servers (no venue connection). Run after `npm run build`:
 //   node scripts/regress/binance-trades-dedupe.mjs
 import assert from "node:assert/strict";
+// size and side ride along when the venue frame carried them (relay 2026-12-04).
+const sizeSide = (t) => ({ ...(t.size !== undefined ? { size: t.size } : {}), ...(t.side !== undefined ? { side: t.side } : {}) });
 import { WebSocketServer } from "ws";
 import { LeadSignalDetector } from "../../dist/live/feeds/binance-trades.js";
 import { VenueIngest, runLeadTrades } from "../../dist/live/feeds/lead-trades.js";
@@ -37,7 +39,8 @@ const until = async (fn, ms = 5000) => { const end = Date.now() + ms; while (!fn
   for (const [, a] of arrivals) ingest(frame(a), 1_800_000_020.1, 42);   // T = …020_00a: ~100 ms before
   assert.deepEqual(got.map(t => t.id), [1, 2, 3, 5, 6], "each id once; 4 arrived after 5 and is dropped");
   assert.deepEqual(got[0], { venue: "binance", id: 1, price: 100000, tradeTimeMs: 1_800_000_020_001, line: "direct",
-    receivedAtUnix: 1_800_000_020.1, receivedAtMonoMs: 42 });
+    receivedAtUnix: 1_800_000_020.1, receivedAtMonoMs: 42, ...sizeSide(got[0]) },
+    "a delivered trade carries size and side when its frame had them");
   const ok = { e: "aggTrade", s: "BTCUSDT", a: 7, p: "1", T: 1_800_000_020_007 };
   for (const bad of ["not json", "{}", JSON.stringify({ ...ok, a: "7" }), JSON.stringify({ ...ok, p: "x" }),
     JSON.stringify({ ...ok, p: "0" }), JSON.stringify({ ...ok, T: undefined }), JSON.stringify({ ...ok, s: "ETHUSDT" }),

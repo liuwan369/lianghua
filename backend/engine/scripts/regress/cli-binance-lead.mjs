@@ -45,7 +45,8 @@ try {
   const feed = leadFeedFor(read.config, params, "btc", undefined);
   assert.deepEqual(Object.keys(feed.detectors), ["bybit", "binance", "okx"]);
   assert.notEqual(feed.detectors.bybit, feed.detectors.okx, "a detector per venue");
-  assert.deepEqual(feed.products, { bybit: "BTCUSDT", binance: "btcusdt", okx: "BTC-USDT-SWAP" });
+  // Four feeds since 9dd1f7a: the relay also carries Binance spot.
+  assert.deepEqual(feed.products, { bybit: "BTCUSDT", binance: "btcusdt", okx: "BTC-USDT-SWAP", "binance-spot": "btcusdt" });
   assert.equal(feed.relay, false, "no relay key: direct lines only");
   assert.equal(typeof feed.feed, "function");
   assert.equal(feed.stats(), null, "no stats before the feed runs");
