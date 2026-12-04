@@ -166,7 +166,7 @@ export class LeadSignalDetector {
     this.base = this.head = this.next;
     this.append(t, p);
     const openMean60 = leadOpenMean60(g => this.secondPrice(g), roundMs / 1000);
-    const regime = this.regime(t);
+    const regime = this.regime(t, true);
     return { direction, price: p, refPrice, moveBp: move * 1e4, tradeId: trade.id, tradeTimeMs: t,
       ...(this.openPrice !== undefined ? { openPrice: this.openPrice } : {}),
       ...(openMean60 !== undefined ? { openMean60 } : {}),
@@ -175,17 +175,27 @@ export class LeadSignalDetector {
       receivedAtUnix: trade.receivedAtUnix, receivedAtMonoMs: trade.receivedAtMonoMs };
   }
 
+  /** The open line and the regime measures at trade time t, as a signal of
+   * this detector would carry them, without counting a signal. The flow
+   * recorder stamps its signals with them, so both sources are judged on the
+   * same open line and the same market measures. */
+  measures(t: number): { openMean60?: number; signals300?: number; vol300Bp?: number } {
+    const openMean60 = leadOpenMean60(g => this.secondPrice(g), Math.floor(t / 300_000) * 300);
+    return { ...(openMean60 !== undefined ? { openMean60 } : {}), ...this.regime(t, false) };
+  }
+
   /** Signals in the 300 s before t (this one not yet counted) and the std of
    * 1 s log returns over the 300 whole seconds before t (research-1115
-   * regime.py: the same grid as the backtest). Records this signal. */
-  private regime(t: number): { signals300?: number; vol300Bp?: number } {
+   * regime.py: the same grid as the backtest). With `record` this signal is
+   * counted for the next one. */
+  private regime(t: number, record: boolean): { signals300?: number; vol300Bp?: number } {
     const from = t - REGIME_WINDOW_SEC * 1000;
     let k = 0;
     while (k < this.signalTimes.length && this.signalTimes[k]! < from) k += 1;
     if (k) this.signalTimes.splice(0, k);
     const covered = this.historyStartSec !== undefined && this.historyStartSec * 1000 <= from;
     const signals300 = this.signalTimes.length;
-    this.signalTimes.push(t);
+    if (record) this.signalTimes.push(t);
     if (!covered) return {};
     const end = Math.floor(t / 1000), start = end - REGIME_WINDOW_SEC;
     let prev = this.secondPrice(start), n = 0, sum = 0, sumSq = 0;

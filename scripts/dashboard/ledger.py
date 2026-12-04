@@ -142,6 +142,9 @@ EVENT_KINDS = frozenset({"quote", "fill", "taker", "cancel", "resolved", "reset"
 LEAD_OUTCOMES = frozenset({"order_submitted", "skipped", "no_round", "stopping"})
 # contracts.ts LEAD_VENUES / LeadLine.
 LEAD_VENUES = ("bybit", "binance", "okx")
+# Feeds the relay carries for the taker-flow sum only (contracts.ts
+# LEAD_VENUES minus LEAD_SIGNAL_VENUES): shown with the lines, never a 2 bp venue.
+FLOW_ONLY_VENUES = ("binance-spot",)
 LEAD_LINES = ("direct", "tokyo")
 # lead_order (cli/platform.ts leadOrderFields): one record per order.
 # binance-lead LeadRetryShadow.skip: "off" / "limit" (retry after a miss);
@@ -513,7 +516,7 @@ def _lead_lines(value):
         return None
     venues = {}
     for venue, lines in (value.get("venues") or {}).items() if isinstance(value.get("venues"), dict) else ():
-        if venue not in LEAD_VENUES or not isinstance(lines, dict):
+        if venue not in LEAD_VENUES + FLOW_ONLY_VENUES or not isinstance(lines, dict):
             continue
         venues[venue] = {line: {key: _number(counters.get(key)) for key in (
             "frames", "trades", "delivered", "lastAt", "leadSumMs", "leadCount", "leadMeanMs")}
@@ -549,6 +552,12 @@ def _runtime_projection(value, mode):
     direct = value.get("lead_direct")
     result["lead_direct"] = [v for v in direct if v in LEAD_VENUES] if isinstance(direct, list) else None
     result["lead_lines"] = _lead_lines(value.get("lead_lines"))
+    # The flow recorder's counters (flow-shadow.ts stats): rows held, capped
+    # rounds, dropped rows, samples waiting. Null when it is off.
+    flow = value.get("lead_flow")
+    result["lead_flow"] = ({key: _number(flow.get(key)) for key in ("rounds", "rows", "capped", "droppedRows", "pending")}
+                           | {"flowOnly": [v for v in flow.get("flowOnly") or [] if v in FLOW_ONLY_VENUES]}
+                           if isinstance(flow, dict) else None)
     snapshots = value.get("snapshots") if isinstance(value.get("snapshots"), list) else []
     # Keep the accepted paired snapshot lossless enough for the read-only
     # market DTO. Never rebuild it from the legacy token books below.

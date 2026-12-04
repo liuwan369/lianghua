@@ -86,6 +86,10 @@ export interface FlowShadowContext {
   roundAt: (ts: number) => { marketId: string; roundId: string; startsAt: number; endsAt: number } | undefined;
   /** The round's latest asks, as the strategy sees them. */
   asksFor: (marketId: string) => { upAsk?: number; downAsk?: number } | undefined;
+  /** The open line (60 s pre-open mean) and the regime measures at a trade
+   * time, from the signalling venue's 2 bp detector. Called only when a flow
+   * signal fires (~10 us), never per trade. */
+  measuresAt?: (venue: string, tradeTimeMs: number) => { openMean60?: number; signals300?: number; vol300Bp?: number } | undefined;
   /** Fair value and edge for a signal, or undefined when they cannot be computed. */
   edgeFor: (row: Pick<FlowShadowRow, "direction" | "leadPrice" | "ask"> & { secondsLeft: number; vol300Bp?: number; openMean60?: number })
     => { fair: number; edge: number } | undefined;
@@ -96,14 +100,20 @@ export interface FlowShadowContext {
  * hundred more (live median 770 ms). The console compares this ask with the
  * signal's ask + the limit premium. */
 export const ASK_AFTER_MS = 600;
-/** Rows kept per round across all sources: a quiet round has a handful, a wild
- * one can have hundreds. Beyond this the round stops recording and says so. */
-export const MAX_ROWS_PER_ROUND = 400;
+/** Rows kept per round AND per source. The cap is per source because the 2 bp
+ * rule fires hundreds of times in a wild round (London 11-25: 728 rows in two
+ * rounds): one shared cap let it crowd the flow rows out of exactly the rounds
+ * where the two most need comparing. A flow set fires a few times a round
+ * (p99 well under this); the 2 bp rule's first rows, the ones a round's first
+ * buy is judged on, are always kept. */
+export const MAX_ROWS_PER_ROUND = 200;
 
 export class FlowShadowRecorder {
   private readonly rounds = new Map<string, FlowShadowRound>();
   /** Rounds whose rows were dropped for the cap, so the console can tell. */
   private readonly capped = new Set<string>();
+  /** Rows per source per open round, for the per-source cap. */
+  private readonly perSource = new Map<string, Map<string, number>>();
   /** Rows waiting for their ask-after sample, oldest first; read from
    * `pendingHead` (no shift, which would copy the queue on every trade). */
   private pending: { row: FlowShadowRow; dueMs: number }[] = [];
@@ -151,7 +161,12 @@ export class FlowShadowRecorder {
       signal.venue, signal.price);
     row.netBtc = signal.netBtc;
     row.windowTrades = signal.trades;
-    this.finish(row, round, undefined, signal.tradeTimeMs);
+    // Binance spot runs no 2 bp detector: measure on the Binance perp, the
+    // same price; the others on their own detector.
+    const measures = this.context.measuresAt?.(signal.venue === "binance-spot" ? "binance" : signal.venue, signal.tradeTimeMs);
+    if (measures?.signals300 !== undefined) row.signals300 = measures.signals300;
+    if (measures?.vol300Bp !== undefined) row.vol300Bp = measures.vol300Bp;
+    this.finish(row, round, measures?.openMean60, signal.tradeTimeMs);
   }
 
   private base(source: string, round: { marketId: string; roundId: string; startsAt: number },
@@ -176,14 +191,20 @@ export class FlowShadowRecorder {
       ...(row.vol300Bp !== undefined ? { vol300Bp: row.vol300Bp } : {}),
       ...(openMean60 !== undefined ? { openMean60 } : {}) });
     if (edge) { row.fair = edge.fair; row.edge = edge.edge; }
-    const stored = this.rounds.get(round.marketId) ?? { marketId: round.marketId, roundId: round.roundId,
-      startsAt: round.startsAt, endsAt: round.endsAt, rows: [] };
-    this.rounds.set(round.marketId, stored);
-    if (stored.rows.length >= MAX_ROWS_PER_ROUND) {
+    let stored = this.rounds.get(round.marketId);
+    if (!stored) {
+      stored = { marketId: round.marketId, roundId: round.roundId, startsAt: round.startsAt, endsAt: round.endsAt, rows: [] };
+      this.rounds.set(round.marketId, stored);
+      this.perSource.set(round.marketId, new Map());
+    }
+    const counts = this.perSource.get(round.marketId)!;
+    const used = counts.get(row.source) ?? 0;
+    if (used >= MAX_ROWS_PER_ROUND) {
       this.capped.add(round.marketId);
       this.droppedRows += 1;
       return;
     }
+    counts.set(row.source, used + 1);
     stored.rows.push(row);
     this.pending.push({ row, dueMs: nowMs + ASK_AFTER_MS });
   }
@@ -204,14 +225,16 @@ export class FlowShadowRecorder {
     }
   }
 
-  /** The rounds that have ended, with their rows; they leave the recorder. */
-  take(nowUnix: number): FlowShadowRound[] {
-    const done: FlowShadowRound[] = [];
+  /** The rounds that have ended, with their rows and whether the cap cut
+   * them; they leave the recorder. */
+  take(nowUnix: number): (FlowShadowRound & { capped: boolean })[] {
+    const done: (FlowShadowRound & { capped: boolean })[] = [];
     for (const [marketId, round] of this.rounds) {
       if (nowUnix < round.endsAt + 1) continue;
-      done.push(round);
+      done.push({ ...round, capped: this.capped.has(marketId) });
       this.rounds.delete(marketId);
       this.capped.delete(marketId);
+      this.perSource.delete(marketId);
     }
     if (done.length) {
       const keep = new Set(this.rounds.keys());

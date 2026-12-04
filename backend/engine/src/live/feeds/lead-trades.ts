@@ -21,7 +21,7 @@ import { readFileSync } from "node:fs";
 import net from "node:net";
 import WebSocket from "ws";
 import { LEAD_VENUES, type LeadLine, type LeadVenue } from "../../platform/contracts.js";
-import type { AggTrade, LeadSignalDetector } from "./binance-trades.js";
+import type { AggTrade, LeadSignal, LeadSignalDetector } from "./binance-trades.js";
 import type { LeadPerpProducts } from "./btc.js";
 import type { FeedEvent } from "./index.js";
 
@@ -614,6 +614,9 @@ export function createRelayFanout(targets: readonly { host: string; port: number
 
 export interface LeadTradesOptions {
   venues: readonly LeadVenue[];
+  /** Feeds taken from the relay only, for the taker-flow recorder (Binance
+   * spot): they never reach a 2 bp detector and open no direct line. */
+  flowOnlyVenues?: readonly LeadVenue[];
   /** The venues that also get their direct lines; absent = every venue. */
   directVenues?: readonly LeadVenue[];
   products: LeadPerpProducts;
@@ -649,6 +652,10 @@ export function runLeadTrades(options: LeadTradesOptions, onTrade: (trade: AggTr
       void lineLoop(line, ingest, controller.signal, sockets);
     }
   }
+  // Relay-only feeds: deduplicated like the rest, no direct line.
+  for (const venue of options.flowOnlyVenues ?? []) {
+    if (!ingests[venue]) ingests[venue] = new VenueIngest(venue, options.products[venue], onTrade);
+  }
   const relay = options.relay ? startRelayListener(options.relay, (trade, receivedAtUnix, receivedAtMonoMs) => {
     ingests[trade.venue]?.relayed(trade, receivedAtUnix, receivedAtMonoMs);
   }) : undefined;
@@ -668,7 +675,9 @@ export function runLeadTrades(options: LeadTradesOptions, onTrade: (trade: AggTr
         return now - ingest.lastAt("direct") < IDLE_MS || now - ingest.lastAt("tokyo") < IDLE_MS;
       });
     },
-    stats: () => ({ venues: Object.fromEntries(options.venues.map(venue => [venue, ingests[venue]!.stats()])),
+    // The flow-only feeds too: a dead fourth feed must show, not vanish.
+    stats: () => ({ venues: Object.fromEntries([...options.venues, ...(options.flowOnlyVenues ?? [])]
+      .filter(venue => ingests[venue]).map(venue => [venue, ingests[venue]!.stats()])),
       relay: relay?.stats() ?? null }),
     ready: relay?.ready ?? Promise.resolve(),
   };
@@ -677,12 +686,18 @@ export function runLeadTrades(options: LeadTradesOptions, onTrade: (trade: AggTr
 /** The ConnectOptions.leadFeed producer: every venue's trades through that
  * venue's own detector, signals out as lead feed events (S = local receive
  * time). `stats` reads the running feed's lines. */
-export function leadSignalFeed(detectors: Partial<Record<LeadVenue, LeadSignalDetector>>, options: LeadTradesOptions) {
+export function leadSignalFeed(detectors: Partial<Record<LeadVenue, LeadSignalDetector>>, options: LeadTradesOptions,
+  /** Sees every delivered trade of every feed after its detector (the flow
+   * recorder); its errors never reach the feed. */
+  tap?: (trade: AggTrade, signal: LeadSignal | undefined) => void) {
   let control: LeadTradesControl | undefined;
   return {
     feed: (sink: (event: FeedEvent) => void): LeadTradesControl => (control = runLeadTrades(options, trade => {
       const signal = detectors[trade.venue]?.push(trade, trade.receivedAtUnix);
       if (signal) sink({ kind: "lead", ...signal });
+      if (tap) {
+        try { tap(trade, signal); } catch { /* Recording never stops the feed. */ }
+      }
     })),
     stats: (): LeadLinesStats | null => control?.stats() ?? null,
   };

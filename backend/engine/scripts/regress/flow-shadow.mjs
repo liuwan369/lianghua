@@ -10,7 +10,8 @@
 //  5  every set counts all four feeds (Binance spot included); the custom set
 //     comes from the config beside the fixed ones
 //  6  a round's rows leave on take(); memory does not grow with the run
-//  7  a round's rows are capped, and the round says it was capped
+//  7  rows are capped per source, so a flood of one never crowds out another;
+//     the round says it was capped
 //  8  no round at that time: nothing recorded, no throw
 //
 //   node scripts/regress/flow-shadow.mjs
@@ -154,21 +155,27 @@ const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20 }];
   assert.ok(stats.pending <= 1, `pending samples bounded: ${stats.pending}`);
 }
 
-// 7 a round's rows are capped and the round says so.
+// 7 the cap is per source: a flood of 2 bp signals cannot crowd out a flow row.
 {
-  // Eight sets with the same gate, so one burst records eight rows and the cap
-  // is reached well inside the round's 300 s (a burst needs 1.1 s for the
-  // cooldown, so one set alone could not fill it).
-  const many = Array.from({ length: 8 }, (_, k) => ({ id: `s${k}`, windowMs: 500, minNetBtc: 20 }));
-  const h = harness({ sets: many });
-  for (let k = 0; k < 60; k += 1) {
-    h.trade(40_000 + k * 1100, 20, "B");          // 60 bursts x 8 sets = 480 rows
+  const h = harness({ sets: ONE });
+  for (let k = 0; k < MAX_ROWS_PER_ROUND + 50; k += 1) {
+    h.rec.onLeadSignal({ direction: "UP", price: 60030, refPrice: 60000, moveBp: 5, venue: "bybit", line: "direct",
+      tradeId: k, tradeTimeMs: T + 40_000 + k, receivedAtUnix: R + 40 + k / 1000, receivedAtMonoMs: 1 });
   }
+  // After the flood, a flow burst still records.
+  h.trade(200_000, 20, "B");
   const stats = h.rec.stats();
   assert.equal(stats.capped, 1, "the round is marked capped");
-  assert.ok(stats.droppedRows >= 20, `dropped rows counted: ${stats.droppedRows}`);
-  const [round] = h.rec.take(R + 100_000);
-  assert.equal(round.rows.length, MAX_ROWS_PER_ROUND, "never more than the cap");
+  assert.equal(stats.droppedRows, 50, "the 2 bp rows over the cap are counted");
+  const [round] = h.rec.take(R + 301);
+  const by = {};
+  for (const row of round.rows) by[row.source] = (by[row.source] ?? 0) + 1;
+  assert.equal(by.lead2bp, MAX_ROWS_PER_ROUND, "2 bp rows stop at the cap");
+  assert.equal(by.w200n20, 1, "the flow row is kept despite the flood");
+  // The 2 bp rows kept are the round's FIRST ones, the ones its first buy is judged on.
+  const kept = round.rows.filter(r => r.source === "lead2bp").map(r => r.tradeTimeMs);
+  assert.equal(kept[0], T + 40_000, "the first 2 bp signal is kept");
+  assert.equal(kept[kept.length - 1], T + 40_000 + MAX_ROWS_PER_ROUND - 1, "the later ones are the dropped ones");
 }
 
 // 8 outside a round: nothing recorded, no throw.
