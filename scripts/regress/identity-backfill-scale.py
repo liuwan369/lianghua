@@ -10,7 +10,10 @@ behind; the page showed every feed line "23938 秒前" and the box unreachable.
 - a row already carrying the round's identity is not rewritten;
 - a row projected before the map (condition id only) still gets the slug and
   round, and its market bucket is merged into the slug's;
-- the backfill cost does not grow with the run's already-mapped rows.
+- the backfill cost does not grow with the run's already-mapped rows: it
+  reads identity_pending (rows still missing a slug, round or market id),
+  never the run; a row leaves the list once complete;
+- a database from before the list fills it once from its incomplete rows.
 
 Run:  python scripts/regress/identity-backfill-scale.py
 """
@@ -92,6 +95,7 @@ def main():
           f"8000 rows -> {big_n} encodes {big_t*1000:.0f} ms")
     assert big_n <= small_n + 5, f"re-encodes grow with the run: {small_n} -> {big_n}"
     assert big_n < 50, f"a new round re-encodes the run's rows: {big_n}"
+    assert big_t < max(0.05, small_t * 3), f"time grows with the run: {small_t*1000:.0f} -> {big_t*1000:.0f} ms"
 
     # 2. A row projected before its round's map still gets the slug and round.
     with tempfile.TemporaryDirectory() as tmp:
@@ -113,10 +117,40 @@ def main():
             order = json.loads(db.execute("SELECT payload FROM order_details").fetchone()[0])
             trade = json.loads(db.execute("SELECT payload FROM trade_details").fetchone()[0])
             markets = [tuple(x) for x in db.execute("SELECT market, round_id, fills FROM markets WHERE run_id='run1'")]
+            pending = db.execute("SELECT COUNT(*) FROM identity_pending").fetchone()[0]
         for name, row in (("fill event", fill), ("order", order), ("trade", trade)):
             assert row.get("market") == f"btc-updown-5m-{r}", f"{name} gets the slug: {row}"
             assert row.get("round_id") == str(r), f"{name} gets the round: {row}"
         assert markets == [(f"btc-updown-5m-{r}", str(r), 1)], f"one market bucket, under the slug: {markets}"
+        assert pending == 0, f"completed rows leave the list: {pending} left"
+
+    # 3. An older database (no list yet) is listed once, then backfilled.
+    with tempfile.TemporaryDirectory() as tmp:
+        journal = Path(tmp) / "j.jsonl"
+        r = R0
+        early_fill = {"event": "fill", "recv_ts": r + 41, "event_id": "f1", "trade_id": "t1", "order_id": "o1",
+                      "market_id": f"0xm{r}", "asset_id": "btc", "side": "UP", "token_id": "1", "shares": 5,
+                      "price": 0.6, "trade_status": "CONFIRMED"}
+        journal.write_text("".join(json.dumps(x) + "\n" for x in (signal(1, r), early_fill)))
+        led = Ledger(Path(tmp) / "ledger.sqlite3")
+        led.register_run("run1", "live", "0xabc", str(journal), 1)
+        led.ingest("run1")
+        with led._connect() as db:               # as a database written before the list existed
+            db.execute("DELETE FROM identity_pending")
+            db.execute("DELETE FROM projection_migrations WHERE name='identity_pending_v1'")
+        led = Ledger(Path(tmp) / "ledger.sqlite3")
+        with led._connect() as db:
+            listed = db.execute("SELECT tbl FROM identity_pending ORDER BY tbl").fetchall()
+        # The signal and the fill came before any map: both name only the condition id.
+        assert sorted(x[0] for x in listed) == ["events", "events", "trade_details"],             f"the migration lists the signal, the fill and its trade: {[tuple(x) for x in listed]}"
+        with journal.open("a") as fh:
+            fh.write(json.dumps(status(r + 60, [r])) + "\n")
+        led.ingest("run1")
+        with led._connect() as db:
+            fill = json.loads(db.execute("SELECT payload FROM events WHERE kind='fill'").fetchone()[0])
+            left = db.execute("SELECT COUNT(*) FROM identity_pending").fetchone()[0]
+        assert fill.get("market") == f"btc-updown-5m-{r}" and fill.get("round_id") == str(r), fill
+        assert left == 0, f"{left} left"
     print("identity-backfill-scale OK")
 
 

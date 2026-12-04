@@ -95,6 +95,14 @@ CREATE INDEX IF NOT EXISTS trade_market ON trade_details(run_id,json_extract(pay
 CREATE INDEX IF NOT EXISTS trade_economic_id ON trade_details(run_id,json_extract(payload,'$.trade_id'),json_extract(payload,'$.order_id'));
 CREATE INDEX IF NOT EXISTS order_economic_id ON order_details(run_id,json_extract(payload,'$.client_order_id'));
 CREATE TABLE IF NOT EXISTS projection_migrations (name TEXT PRIMARY KEY);
+-- Rows written before their market's runtime map (no slug, round or market
+-- id): the only rows a new map can backfill. A row that has all three never
+-- enters; a backfill that completes one removes it.
+CREATE TABLE IF NOT EXISTS identity_pending (
+ run_id TEXT NOT NULL, tbl TEXT NOT NULL, rowkey INTEGER NOT NULL,
+ market_id TEXT, market TEXT, round_id TEXT,
+ PRIMARY KEY(run_id, tbl, rowkey)
+);
 CREATE TABLE IF NOT EXISTS lead_orders (
  run_id TEXT NOT NULL REFERENCES runs(run_id), client_order_id TEXT NOT NULL,
  market_id TEXT, round_start REAL, recv_ts REAL NOT NULL, payload TEXT NOT NULL,
@@ -1052,6 +1060,21 @@ class Ledger:
                             self._refresh_settlement(db, row[0], row[1], row[2])
                         except (ValueError, TypeError, KeyError, sqlite3.Error):
                             continue
+                # identity_pending (2026-12-04) lists rows a later market map
+                # may complete. A database from before it lists none: fill it
+                # once from the rows still missing a slug, round or market id
+                # (a status line's map only backfills listed rows now).
+                if not db.execute("SELECT 1 FROM projection_migrations WHERE name='identity_pending_v1'").fetchone():
+                    for table, key in (("events", "id"), ("order_details", "rowid"), ("trade_details", "rowid")):
+                        db.execute(f"""INSERT OR IGNORE INTO identity_pending
+                            SELECT run_id, '{table}', {key}, json_extract(payload,'$.market_id'),
+                                   json_extract(payload,'$.market'), json_extract(payload,'$.round_id') FROM {table}
+                            WHERE (json_extract(payload,'$.market_id') IS NOT NULL OR json_extract(payload,'$.market') IS NOT NULL
+                                   OR json_extract(payload,'$.round_id') IS NOT NULL)
+                              AND NOT (json_extract(payload,'$.market_id') IS NOT NULL AND json_extract(payload,'$.round_id') IS NOT NULL
+                                       AND json_extract(payload,'$.market') IS NOT NULL
+                                       AND json_extract(payload,'$.market') != json_extract(payload,'$.market_id'))""")
+                    db.execute("INSERT INTO projection_migrations VALUES('identity_pending_v1')")
                 # Keep identity backfill independent from the older settlement
                 # migration marker. Existing databases may already have the
                 # settlement marker while still lacking round_id projections.
@@ -1402,6 +1425,21 @@ class Ledger:
         return rowid
 
     @staticmethod
+    def _note_pending(db, run_id, table, key, event):
+        """List a row a later market map may still complete (no slug, round or
+        market id yet), or drop it from the list once it has all three. A row
+        with no market id, slug or round at all names no market: nothing can
+        ever map it."""
+        market_id, market, round_id = event.get("market_id"), event.get("market"), event.get("round_id")
+        complete = bool(market_id and round_id and market and market != market_id)
+        if complete or not (market_id or market or round_id):
+            db.execute("DELETE FROM identity_pending WHERE run_id=? AND tbl=? AND rowkey=?", (run_id, table, key))
+        else:
+            db.execute("INSERT INTO identity_pending VALUES(?,?,?,?,?,?) ON CONFLICT(run_id,tbl,rowkey) DO UPDATE SET "
+                       "market_id=excluded.market_id,market=excluded.market,round_id=excluded.round_id",
+                       (run_id, table, key, market_id, market, round_id))
+
+    @staticmethod
     def _backfill_identity(db, run_id, market_id, asset_id=None):
         """Backfill events emitted before the first platform_status snapshot."""
         if not asset_id:
@@ -1500,38 +1538,30 @@ class Ledger:
             after = (event.get("asset_id"), event.get("market_id"), event.get("market"), event.get("round_id"))
             return (json.dumps(event, allow_nan=False), before != after)
 
-        # Only rows naming this market (its condition id, slug or round) can
-        # change: _apply_identity matches nothing else. Reading every row of the
-        # run here cost 53 s and ~300 MB a round on a 17 h run (account 2,
-        # 2026-12-03) and starved the console under its memory limit. A row
-        # whose market is already the canonical slug with its round set is done.
-        names = sorted({value for value in (
+        # Only rows still missing part of their identity can change, and they
+        # are listed in identity_pending as they are written (_note_pending):
+        # this reads that list, never the run. Reading every row of the run
+        # here cost 53 s and ~300 MB a round on a 17 h run (account 2,
+        # 2026-12-03) and starved the console under its memory limit.
+        names = {value for value in (
             _identity_value(asset_id, market_id), _identity_value(asset_id, old_key),
-            _identity_value(asset_id, canonical), market_id, old_key, canonical) if isinstance(value, str) and value})
-        marks = ",".join("?" for _ in names)
-        # The raw text test first (instr, 0.7 s over 279 MB on pm-ire): a row
-        # naming the market or round has the string in its JSON; json_extract
-        # alone parsed every row (3.9 s cold).
-        needles = [*names, *([round_id] if round_id else [])]
-        literal = "(" + " OR ".join("instr(payload,?)>0" for _ in needles) + ")"
-        mentions = (f"{literal} AND (json_extract(payload,'$.market_id') IN ({marks}) OR json_extract(payload,'$.market') IN ({marks})"
-                    + (" OR json_extract(payload,'$.round_id')=?" if round_id else "") + ")")
-        done = ("NOT (json_extract(payload,'$.market')=? AND json_extract(payload,'$.round_id') IS NOT NULL "
-                "AND json_extract(payload,'$.market_id') IS NOT NULL)")
-        scope = [*needles, *names, *names, *([round_id] if round_id else []), _identity_value(asset_id, canonical)]
-        for row in db.execute(f"SELECT id,payload FROM events WHERE run_id=? AND {mentions} AND {done}",
-                              (run_id, *scope)).fetchall():
+            _identity_value(asset_id, canonical), market_id, old_key, canonical) if isinstance(value, str) and value}
+        for pending in db.execute("SELECT tbl,rowkey,market_id,market,round_id FROM identity_pending WHERE run_id=?",
+                                  (run_id,)).fetchall():
+            if not (pending["market_id"] in names or pending["market"] in names
+                    or (round_id and pending["round_id"] == round_id)):
+                continue
+            table, key = pending["tbl"], pending["rowkey"]
+            where = "id=?" if table == "events" else "rowid=?"
+            row = db.execute(f"SELECT payload FROM {table} WHERE {where}", (key,)).fetchone()
+            if row is None:
+                db.execute("DELETE FROM identity_pending WHERE run_id=? AND tbl=? AND rowkey=?", (run_id, table, key))
+                continue
             payload, changed = update_payload(row["payload"])
             if changed:
-                db.execute("UPDATE events SET payload=?,asset_id=? WHERE id=?", (payload, _asset_from(json.loads(payload)) or "", row["id"]))
-        for table, where in (("order_details", f"run_id=? AND {mentions} AND {done}"),
-                             ("trade_details", f"run_id=? AND {mentions} AND {done}")):
-            if not Ledger._has_table(db, table):
-                continue
-            for row in db.execute(f"SELECT rowid,payload FROM {table} WHERE {where}", (run_id, *scope)).fetchall():
-                payload, changed = update_payload(row["payload"])
-                if changed:
-                    db.execute(f"UPDATE {table} SET payload=?,asset_id=? WHERE rowid=?", (payload, _asset_from(json.loads(payload)) or "", row["rowid"]))
+                db.execute(f"UPDATE {table} SET payload=?,asset_id=? WHERE {where}",
+                           (payload, _asset_from(json.loads(payload)) or "", key))
+            Ledger._note_pending(db, run_id, table, key, json.loads(payload))
         # A settlement can arrive before the status snapshot and initially be
         # keyed by condition id. Move it to the canonical slug without losing
         # the already projected status or payout evidence.
@@ -1750,11 +1780,12 @@ class Ledger:
                     asset_id = projected.get("asset_id") or ""
                     if stable_id:
                         stable_id = _economic_key(projected, stable_id)
-                    inserted = db.execute("INSERT OR IGNORE INTO events(run_id,byte_offset,kind,stable_id,asset_id,payload) VALUES(?,?,?,?,?,?)",
-                                          (run_id, record_offset, kind, stable_id, asset_id, json.dumps(projected, allow_nan=False))).rowcount
-                    if not inserted:
+                    cursor_row = db.execute("INSERT OR IGNORE INTO events(run_id,byte_offset,kind,stable_id,asset_id,payload) VALUES(?,?,?,?,?,?)",
+                                            (run_id, record_offset, kind, stable_id, asset_id, json.dumps(projected, allow_nan=False)))
+                    if not cursor_row.rowcount:
                         db.execute("UPDATE runs SET duplicate_records=duplicate_records+1 WHERE run_id=?", (run_id,))
                         continue
+                    self._note_pending(db, run_id, "events", cursor_row.lastrowid, projected)
                     result["inserted"] += 1
                     self._accumulate(db, run_id, projected)
                     self._bump_version(db)
@@ -1909,6 +1940,9 @@ class Ledger:
                 updated_at=excluded.updated_at,payload=excluded.payload""",
                        (run_id, order_key, asset_id, int(accepted or bool(prior and prior["accepted"])),
                         int(cancelled or bool(prior and prior["cancelled"])), updated_at, payload))
+            rowid = db.execute("SELECT rowid FROM order_details WHERE run_id=? AND client_order_id=?",
+                               (run_id, order_key)).fetchone()[0]
+            Ledger._note_pending(db, run_id, "order_details", rowid, json.loads(payload))
         if market:
             db.execute("INSERT OR IGNORE INTO markets(run_id,market,asset_id,round_id) VALUES(?,?,?,?)",
                        (run_id, market_key, asset_id, event.get("round_id")))
@@ -1975,6 +2009,9 @@ class Ledger:
                            (item.get("round_id"), sign * (amount or 0), item.get("time") or 0, run_id, asset_id, market_key))
         db.execute("INSERT INTO trade_details(run_id,trade_id,order_id,asset_id,payload) VALUES(?,?,?,?,?) ON CONFLICT(run_id,trade_id,order_id) DO UPDATE SET payload=excluded.payload,asset_id=excluded.asset_id",
                    (run_id, trade_key, order_key, asset_id, json.dumps(event, allow_nan=False)))
+        rowid = db.execute("SELECT rowid FROM trade_details WHERE run_id=? AND trade_id=? AND order_id=?",
+                           (run_id, trade_key, order_key)).fetchone()[0]
+        Ledger._note_pending(db, run_id, "trade_details", rowid, event)
         for item in (prior, event):
             if item and item.get("market"):
                 Ledger._refresh_settlement(db, run_id, _market_key(db, run_id, item), asset_id)
