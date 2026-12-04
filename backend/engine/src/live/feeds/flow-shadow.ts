@@ -251,3 +251,65 @@ export class FlowShadowRecorder {
       pending: this.pending.length - this.pendingHead };
   }
 }
+
+/** The official winner of an ended round, from Gamma's closed listing
+ * (`outcomePrices` "1"/"0" against `outcomes`), or undefined while it is not
+ * resolved yet. The same source the console's official results come from. */
+export function gammaWinner(row: Record<string, unknown> | undefined): "UP" | "DOWN" | undefined {
+  if (!row || row.closed !== true) return undefined;
+  const parse = (value: unknown): unknown => typeof value === "string" ? JSON.parse(value) : value;
+  let outcomes: unknown, prices: unknown;
+  try { outcomes = parse(row.outcomes); prices = parse(row.outcomePrices); } catch { return undefined; }
+  if (!Array.isArray(outcomes) || !Array.isArray(prices) || outcomes.length !== 2 || prices.length !== 2) return undefined;
+  const won = prices.findIndex(price => String(price) === "1");
+  if (won < 0 || prices.findIndex(price => String(price) === "0") !== 1 - won) return undefined;
+  const name = String(outcomes[won]).toLowerCase();
+  return name === "up" || name === "yes" ? "UP" : name === "down" || name === "no" ? "DOWN" : undefined;
+}
+
+/** Holds ended rounds until their official result is known, then hands them
+ * on with it. Asks once a round per ASK_EVERY_MS, gives up after GIVE_UP_MS
+ * (written without a winner, so the console can tell it was unknown, not
+ * lost). Never more than one request in flight. */
+export class FlowResultQueue {
+  static readonly ASK_EVERY_MS = 30_000;
+  static readonly GIVE_UP_MS = 30 * 60_000;
+  private readonly waiting: { round: FlowShadowRound & { capped: boolean }; since: number; askedAt: number }[] = [];
+  private busy = false;
+
+  constructor(private readonly lookup: (marketId: string) => Promise<Record<string, unknown> | undefined>,
+    private readonly write: (round: FlowShadowRound & { capped: boolean }, winner: "UP" | "DOWN" | null) => void) {}
+
+  add(round: FlowShadowRound & { capped: boolean }, nowMs: number): void {
+    this.waiting.push({ round, since: nowMs, askedAt: -Infinity });
+  }
+
+  get size(): number { return this.waiting.length; }
+
+  /** Call often (the strategy timer); does at most one lookup at a time. */
+  poll(nowMs: number): void {
+    if (this.busy) return;
+    const index = this.waiting.findIndex(item => nowMs - item.askedAt >= FlowResultQueue.ASK_EVERY_MS);
+    if (index < 0) return;
+    const item = this.waiting[index]!;
+    if (nowMs - item.since >= FlowResultQueue.GIVE_UP_MS) {
+      this.waiting.splice(index, 1);
+      this.write(item.round, null);
+      return;
+    }
+    item.askedAt = nowMs;
+    this.busy = true;
+    this.lookup(item.round.marketId).then(row => {
+      const winner = gammaWinner(row);
+      if (winner === undefined) return;
+      const at = this.waiting.indexOf(item);
+      if (at >= 0) this.waiting.splice(at, 1);
+      this.write(item.round, winner);
+    }, () => { /* Retried on a later poll. */ }).finally(() => { this.busy = false; });
+  }
+
+  /** Shutdown: every round still waiting is written without a winner. */
+  flush(): void {
+    for (const item of this.waiting.splice(0)) this.write(item.round, null);
+  }
+}

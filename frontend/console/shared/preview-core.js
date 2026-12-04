@@ -193,6 +193,7 @@
   // --- page shell ---
   const NAV = [
     { key: "overview", icon: "◫", label: "总览", href: "overview.html" },
+    { key: "flow", icon: "⇄", label: "信号对比", href: "flow.html" },
     { key: "live", icon: "↗", label: "实盘", href: "auto-trade.html" },
     { key: "stats", icon: "▤", label: "统计", href: "stats.html" },
     { key: "history", icon: "☰", label: "历史", href: "history.html" },

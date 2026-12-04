@@ -6,7 +6,8 @@ import { Command, CommanderError } from "commander";
 import { LeadSignalDetector, type AggTrade, type LeadSignal, type LeadSignalParams } from "../live/feeds/binance-trades.js";
 import { leadPerpProducts } from "../live/feeds/btc.js";
 import { leadSignalFeed, readRelayKey, type RelayListenerOptions } from "../live/feeds/lead-trades.js";
-import { FlowShadowRecorder, flowSets, type FlowShadowRound } from "../live/feeds/flow-shadow.js";
+import { FlowResultQueue, FlowShadowRecorder, flowSets, type FlowShadowRound } from "../live/feeds/flow-shadow.js";
+import { gammaMarketRow } from "../platform/live-settlement.js";
 import type { AssetId, CoreState, HardLimits, LeadVenue, MarketBookSnapshot, MarketInfo, OrderRecord, SettlementResult,
   TradeFill, TradingEvent, TradingMode } from "../platform/contracts.js";
 import { PlatformJournal } from "../platform/journal.js";
@@ -835,9 +836,10 @@ export function createLeadRetryShadowLog(rounds: () => readonly Readonly<LeadRou
  * lead_flow_round:<marketId>. One line a round, not one a signal, keeps the
  * journal small (~300 lines a day). Rounds that ended before the run started
  * are never written. */
-export function leadFlowRoundFields(round: FlowShadowRound, capped: boolean): Record<string, unknown> {
+export function leadFlowRoundFields(round: FlowShadowRound, capped: boolean,
+  winner: "UP" | "DOWN" | null = null): Record<string, unknown> {
   return { market_id: round.marketId, round_id: round.roundId, round_start: round.startsAt, round_end: round.endsAt,
-    capped, rows: round.rows.map(row => ({
+    capped, winner, rows: round.rows.map(row => ({
       source: row.source, direction: row.direction, trade_time_ms: row.tradeTimeMs,
       received_at: row.receivedAtUnix, sec_since_open: row.secSinceOpen, venue: row.venue, lead_price: row.leadPrice,
       net_btc: row.netBtc ?? null, window_trades: row.windowTrades ?? null, move_bp: row.moveBp ?? null,
@@ -909,6 +911,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
   let leadFeed: ReturnType<typeof leadFeedFor> | undefined;
   let leadOrders: ReturnType<typeof createLeadOrderLog> | undefined;
   let flowRecorder: FlowShadowRecorder | undefined;
+  let flowResultQueue: FlowResultQueue | undefined;
   let syncDetector: ((config: Readonly<BinanceLeadConfig>) => void) | undefined;
   let strategyConfig = options.strategyConfigFile ? readStrategyConfig(options.strategyConfigFile) : undefined;
   if (strategyConfig) {
@@ -1138,7 +1141,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       leadVenues: leadFeed ? Object.keys(leadFeed.detectors) : null,
       leadRelay: leadFeed ? leadFeed.relay : null, leadDirect: leadFeed ? leadFeed.direct : null,
       leadLines: leadFeed?.stats() ?? null,
-      leadFlow: flowRecorder ? { ...flowRecorder.stats(), flowOnly: leadFeed?.flowOnly ?? [] } : null });
+      leadFlow: flowRecorder ? { ...flowRecorder.stats(), flowOnly: leadFeed?.flowOnly ?? [],
+        awaitingResult: flowResultQueue?.size ?? 0 } : null });
     journal?.write("platform_status", { runtime });
     const reason = signalReason ?? null, printedAtMs = Date.now();
     if (!statusStdoutDue(lastStdoutStatus, status, reason, printedAtMs)) return;
@@ -1218,6 +1222,11 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         relayListenerFromEnv(), flowTap);
       flowRecorder = flow;
       const flowStartedAt = Date.now() / 1000;
+      const flowResults = flow ? new FlowResultQueue(marketId => gammaMarketRow(marketId),
+        (round, winner) => journal?.write("lead_flow_round",
+          { ...leadFlowRoundFields(round, round.capped, winner), engine_ts: Date.now() / 1000 },
+          `lead_flow_round:${round.marketId}`)) : undefined;
+      flowResultQueue = flowResults;
       // Every venue's detector runs the running round's parameters (frozen
       // 10 s before its open), the saved ones between rounds. A hot reload or a
       // new round reaches them on the next event; every round's close has its own timer.
@@ -1247,14 +1256,15 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         try { orderLog.observe(event, context.now); } catch { /* Observability is outside execution. */ }
         if (event.kind === "lead" || event.kind === "timer") {
           try { retryLog.observe(context.now); } catch { /* Observability is outside execution. */ }
-          // Ended rounds' flow rows, once a round: one line each.
-          if (flow && event.kind === "timer") {
+          // Ended rounds' flow rows: held until the official result is known
+          // (Gamma, a minute or two after the close), then one line each.
+          if (flow && flowResults && event.kind === "timer") {
             try {
               for (const round of flow.take(context.now)) {
                 if (round.endsAt <= flowStartedAt || !round.rows.length) continue;
-                journal?.write("lead_flow_round", { ...leadFlowRoundFields(round, round.capped), engine_ts: Date.now() / 1000 },
-                  `lead_flow_round:${round.marketId}`);
+                flowResults.add(round, Date.now());
               }
+              flowResults.poll(Date.now());
             } catch { /* Observability is outside execution. */ }
           }
         }
@@ -1689,6 +1699,14 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       reportError("state_close", "platform_state_close_failed");
     }
     try { leadOrders?.flush(); } catch { /* Observability is outside execution. */ }
+    // Rounds still waiting for their official result are written without it
+    // (winner null), so a stop never loses the last rounds' flow rows.
+    try {
+      if (flowRecorder && flowResultQueue) {
+        for (const round of flowRecorder.take(Number.POSITIVE_INFINITY)) if (round.rows.length) flowResultQueue.add(round, Date.now());
+        flowResultQueue.flush();
+      }
+    } catch { /* Observability is outside execution. */ }
     try { summary(primaryFailure ? "failed" : "stopped"); }
     catch (error) { primaryFailure ??= error; }
     try { await journal?.close(); }

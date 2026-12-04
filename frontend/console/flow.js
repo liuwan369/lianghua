@@ -1,0 +1,196 @@
+"use strict";
+// 信号源对比 (2026-12-04): the taker-flow sets and the 2 bp rule, all
+// accounts on one page. Each account's console answers /api/stats/flow from its
+// own ledger. The boxes watch the same market with the same detectors, so their
+// rows are near-copies: one account is shown at a time (never summed, which
+// would count a round three times), and the accounts table shows they agree.
+// Every source is judged on the same rounds, the same gates and the round's
+// official result, so the only difference left is the source.
+// Recorded only: nothing here placed an order.
+(() => {
+  const P = window.PolyPreview;
+  const { html, fmt, num } = P;
+  const SMALL = 30;   // fewer judged rounds than this: the rates are noise
+  const NAMES = {
+    lead2bp: "2bp（现在实盘用的）", w200n20: "成交流 0.2 秒 / 20 BTC", w500n30: "成交流 0.5 秒 / 30 BTC",
+    w100n40: "成交流 0.1 秒 / 40 BTC", w500n40: "成交流 0.5 秒 / 40 BTC", w200n30: "成交流 0.2 秒 / 30 BTC",
+    custom: "成交流 自定义",
+  };
+  const name = (source, config) => (source === "custom" && num(config?.flowCustomWindowMs) !== null
+    ? `成交流 自定义 ${config.flowCustomWindowMs / 1000} 秒 / ${config.flowCustomNetBtc} BTC` : NAMES[source] || source);
+  const signed = (value, digits = 3) => (num(value) === null ? "--" : `${value >= 0 ? "+" : ""}${value.toFixed(digits)}`);
+  // One account's answer in a fixed order: 2 bp first, then the sets.
+  const ORDER = Object.keys(NAMES);
+  const rank = (source) => (ORDER.indexOf(source) === -1 ? 99 : ORDER.indexOf(source));
+  const sorted = (answer) => [...(answer?.sources || [])].sort((a, b) => rank(a.source) - rank(b.source));
+
+  // The gates the page applies, each starting from the live config key of the
+  // same name. regimePause is a switch; the rest are numbers, empty = not applied.
+  const GATES = [
+    ["fromSec", "开盘后从第几秒"], ["toSec", "到第几秒为止"], ["openBandBp", "开盘线范围 ±bp（空=不限）"],
+    ["minAsk", "卖价下限（空=不限）"], ["maxAsk", "卖价上限"], ["limitPremium", "限价加价"], ["minEdge", "优势下限（空=不限）"],
+  ];
+  // A live config -> the gate values (openBandBp 0 means off there).
+  const gatesFrom = (config) => {
+    const out = {};
+    for (const [key] of GATES) {
+      const v = num(config?.[key]);
+      out[key] = v === null || (key === "openBandBp" && v === 0) ? "" : String(v);
+    }
+    out.regimePause = config?.regimePause === true;
+    return out;
+  };
+
+  const halves = (row) => {
+    const a = num(row.first_half), b = num(row.second_half);
+    if (a === null || b === null) return "--";
+    const agree = (a > 0 && b > 0) || (a < 0 && b < 0);
+    return html`<span class="${agree ? (a > 0 ? "up" : "down") : "muted"}">${signed(a)} / ${signed(b)}</span>${agree ? "" : html` <small class="muted">不一致</small>`}`;
+  };
+  const sample = (n) => (num(n) !== null && n < SMALL ? "small-sample" : "");
+
+  const renderMain = (answer, config) => {
+    if (!answer) return html`<p class="empty">读不到这个账户</p>`;
+    const rows = sorted(answer);
+    if (!rows.length) return html`<p class="empty">还没有判过的场。引擎开着「成交流模拟记录」跑起来以后，每场结束、官方结果出来（约 1~2 分钟）这里就有数。${num(answer.rounds_unknown) ? ` 现在有 ${answer.rounds_unknown} 场在等结果。` : ""}</p>`;
+    const lead = rows.find((r) => r.source === "lead2bp");
+    return html`<div class="table-wrap"><table class="t compare">
+      <thead><tr><th class="l">信号源</th><th>判过的场</th><th>方向对</th><th>比 2bp</th><th>买到率（估）</th><th>卖价中位</th><th>每股</th><th>只算买到的每股</th><th>买到的合计（每场 5 股）</th><th>前半 / 后半</th></tr></thead>
+      <tbody>${rows.map((t) => html`<tr${t.source === "lead2bp" ? html` class="differs"` : ""}>
+        <td class="l">${name(t.source, config)}</td>
+        <td><span class="${sample(t.rounds)}">${fmt.int(t.rounds)}</span></td>
+        <td>${fmt.pct(t.win_rate)} <small class="muted">±${num(t.win_ci) === null ? "--" : (t.win_ci * 100).toFixed(1)}</small></td>
+        <td>${t.source === "lead2bp" || num(lead?.win_rate) === null || num(t.win_rate) === null ? ""
+          : html`<span class="${fmt.tone(t.win_rate - lead.win_rate)}">${signed((t.win_rate - lead.win_rate) * 100, 1)} 点</span>`}</td>
+        <td>${fmt.pct(t.fill_rate)} <small class="muted">${fmt.int(t.fill_known)} 场有数</small></td>
+        <td>${fmt.price(t.ask_median)}</td>
+        <td><span class="${fmt.tone(t.per_share)}">${signed(t.per_share)}</span></td>
+        <td><span class="${fmt.tone(t.per_share_filled)}">${signed(t.per_share_filled)}</span></td>
+        <td><span class="${fmt.tone(t.pnl_filled_5)}">${fmt.money(t.pnl_filled_5)}</span></td>
+        <td>${halves(t)}</td></tr>`)}</tbody></table></div>
+      <p class="note">每个信号源一场只取<b>第一个</b>过了上面条件的信号（和实盘一样一场一笔），按这一场的<b>官方结果</b>判对错；还没出结果的场不算。
+      「买到率」是估的：信号后 600 毫秒的卖价还在限价（卖价 + 加价）以内就算买得到。真实买到率要实盘才知道，11-23 校准过一次：回测说 83%，实盘 57%，所以这一列只拿来横着比。
+      「每股」是按限价买、扣吃单费、拿到结算的纸面盈亏，没买到的也算。前后两半同号才算数，判过不到 ${SMALL} 场的标黄。</p>`;
+  };
+
+  const renderVs = (answer, config) => {
+    const flows = sorted(answer).filter((r) => r.source !== "lead2bp");
+    if (!flows.length) return html`<p class="empty">还没有成交流信号</p>`;
+    return html`<div class="table-wrap"><table class="t compare">
+      <thead><tr><th class="l">信号源</th><th>两边都出信号的场</th><th>它先出</th><th>先出多少（中位）</th><th>方向一样</th><th>这些场它对</th><th>这些场 2bp 对</th><th>只有它出的场</th><th>其中它对</th></tr></thead>
+      <tbody>${flows.map((t) => {
+        const v = t.vs_2bp || {};
+        return html`<tr><td class="l">${name(t.source, config)}</td>
+          <td><span class="${sample(v.both)}">${fmt.int(v.both)}</span></td>
+          <td>${fmt.int(v.earlier)} <small class="muted">${num(v.both) ? fmt.pct(v.earlier / v.both) : ""}</small></td>
+          <td>${fmt.ms(v.earlier_ms_median)}</td>
+          <td>${num(v.both) ? fmt.pct(v.same_direction / v.both) : "--"}</td>
+          <td>${fmt.pct(v.this_win_rate)}</td>
+          <td>${fmt.pct(v.lead_win_rate)}</td>
+          <td><span class="${sample(v.only_this)}">${fmt.int(v.only_this)}</span></td>
+          <td>${fmt.pct(v.only_this_win_rate)}</td></tr>`;
+      })}</tbody></table></div>
+      <p class="note">同一场里两边都出了信号：按交易所成交时间比谁先、谁的方向对。「只有它出的场」是 2bp 这一场没出过条件的信号、它出了的，也就是它多挑出来的场。
+      研究里同一笔行情成交流只比 2bp 早几毫秒（实盘 207 单中位 8 毫秒），要看的主要是它挑的场准不准。</p>`;
+  };
+
+  const BANDS = [[15, 25], [25, 40], [40, 60], [60, null]];
+  const renderNet = (answer, config) => {
+    const flows = sorted(answer).filter((r) => r.source !== "lead2bp");
+    if (!flows.length) return html`<p class="empty">还没有成交流信号</p>`;
+    const cell = (t, low) => {
+      const b = (t.by_net || []).find((x) => x.from === low);
+      return b ? html`<td>${fmt.pct(b.win_rate)} <small class="${sample(b.rounds) || "muted"}">${fmt.int(b.rounds)} 场</small><br><small class="${fmt.tone(b.per_share)}">每股 ${signed(b.per_share)}</small></td>` : html`<td class="muted">--</td>`;
+    };
+    return html`<div class="table-wrap"><table class="t compare">
+      <thead><tr><th class="l">信号源</th>${BANDS.map(([low, high]) => html`<th>净量 ${low}${high ? `~${high}` : " 以上"} BTC</th>`)}</tr></thead>
+      <tbody>${flows.map((t) => html`<tr><td class="l">${name(t.source, config)}</td>${BANDS.map(([low]) => cell(t, low))}</tr>`)}</tbody></table></div>
+      <p class="note">按信号那一刻窗口里的净吃单量（买量减卖量）分档。如果<b>净量越大每股越赚</b>，样本够、前后两半也一样，以后可以按净量定股数。</p>`;
+  };
+
+  // Each account's 2 bp and 0.2 s / 20 BTC rows side by side: the boxes record
+  // the same market, so these should be close; a box far off has a problem.
+  const renderAccounts = (answers, accounts, current) => html`<div class="table-wrap"><table class="t compare">
+    <thead><tr><th class="l">账户</th><th>判过的场</th><th>在等结果的场</th><th>2bp 方向对</th><th>成交流 0.2 秒 / 20 BTC 方向对</th><th>状态</th></tr></thead>
+    <tbody>${accounts.map((a, k) => {
+      const answer = answers[k];
+      const of = (source) => (answer?.sources || []).find((s) => s.source === source);
+      const rate = (s) => (s ? html`${fmt.pct(s.win_rate)} <small class="muted">${fmt.int(s.won)}/${fmt.int(s.rounds)}</small>` : "--");
+      return html`<tr${a.id === current ? html` class="differs"` : ""}><td class="l"><i class="dot" style="background:${P.color(a.color)}"></i> ${a.label} · ${a.box || "--"}</td>
+        <td>${answer ? fmt.int(answer.rounds_judged) : "--"}</td>
+        <td>${answer ? fmt.int(answer.rounds_unknown) : "--"}</td>
+        <td>${rate(of("lead2bp"))}</td><td>${rate(of("w200n20"))}</td>
+        <td>${answer === null ? html`<span class="down">读不到</span>` : answer.available === false ? html`<span class="muted">还没有记录</span>` : "正常"}</td></tr>`;
+    })}</tbody></table></div>
+    <p class="note">黄色那行是上面正在看的账户，点上面的账户名切换。三台引擎机看的是同一个市场、同一套规则，记录应该差不多；某台差很多说明它那段时间行情断过或没开。每个账户都按上面同一组条件算。</p>`;
+
+  window.PolyFlow = Object.freeze({ NAMES, GATES, gatesFrom, name, sorted, renderMain, renderVs, renderNet, renderAccounts });
+
+  const root = P.mount("flow", "信号源对比", "成交流（四路吃单量）和 2bp 规则放一起比。只记录，不下单。", html`
+    <section class="panel"><div class="panel-head"><h2>条件</h2><span class="actions seg" data-pick></span><span class="panel-meta" data-asof></span></div>
+      <div class="form">${GATES.map(([key, label]) => html`<label class="field"><span>${label}</span><input type="number" step="any" data-gate="${key}"></label>`)}
+        <label class="field"><span>看最近</span><select data-days><option value="1">1 天</option><option value="3">3 天</option><option value="7" selected>7 天</option></select></label>
+        <div class="field"><span>行情太乱就暂停</span><div class="checks"><label><input type="checkbox" data-regime> 按它过滤</label></div></div></div>
+      <p class="note">打开时填的是这个账户现在实盘的设置。改了立刻重算，用的是同一批记录，不用重新跑。 <button type="button" class="btn small" data-reset>恢复成实盘设置</button></p></section>
+    <section class="panel"><div class="panel-head"><h2>每个信号源</h2></div><div data-main></div></section>
+    <section class="panel"><div class="panel-head"><h2>和 2bp 比</h2></div><div data-vs></div></section>
+    <section class="panel"><div class="panel-head"><h2>按净量分档</h2></div><div data-net></div></section>
+    <section class="panel"><div class="panel-head"><h2>各账户</h2></div><div data-accounts></div></section>`);
+  if (!root) return;
+  const $ = (selector) => root.querySelector(selector);
+  const fetchJson = async (id, path) => {
+    try {
+      const response = await window.fetch(`/acct/${encodeURIComponent(id)}${path}`, { headers: { Accept: "application/json" } });
+      return response.ok ? await response.json() : null;
+    } catch { return null; }
+  };
+  let accounts = null;
+  let current = null;          // the account shown
+  const configs = new Map();   // account id -> its live config
+  const fill = (values) => {
+    for (const [key] of GATES) $(`[data-gate="${key}"]`).value = values[key];
+    $("[data-regime]").checked = values.regimePause;
+  };
+  const query = () => {
+    const params = new URLSearchParams({ days: $("[data-days]").value });
+    for (const [key] of GATES) {
+      const raw = $(`[data-gate="${key}"]`).value.trim();
+      if (raw !== "" && Number.isFinite(Number(raw))) params.set(key, raw);
+    }
+    if ($("[data-regime]").checked) params.set("regimePause", "1");
+    return params.toString();
+  };
+  const configOf = async (id) => {
+    if (!configs.has(id)) configs.set(id, (await fetchJson(id, "/api/strategy/config"))?.config || null);
+    return configs.get(id);
+  };
+  const load = async () => {
+    if (!accounts) {
+      const listed = await P.api.accounts().catch(() => null);
+      accounts = listed?.accounts || [];
+      current = accounts.some((a) => a.id === listed?.current) ? listed.current : accounts[0]?.id ?? null;
+      // The gates start from the live settings, once; switching accounts keeps them.
+      if (current) fill(gatesFrom(await configOf(current)));
+    }
+    const q = query();
+    const answers = await Promise.all(accounts.map((a) => fetchJson(a.id, `/api/stats/flow?${q}`)));
+    const answer = answers[accounts.findIndex((a) => a.id === current)] ?? null;
+    const config = current ? await configOf(current) : null;
+    P.put($("[data-pick]"), accounts.length > 1 ? accounts.map((a) => html`<button type="button" data-account="${a.id}" class="${a.id === current ? "active" : ""}">${a.label}</button>`) : "");
+    P.put($("[data-main]"), renderMain(answer, config));
+    P.put($("[data-vs]"), renderVs(answer, config));
+    P.put($("[data-net]"), renderNet(answer, config));
+    P.put($("[data-accounts]"), renderAccounts(answers, accounts, current));
+    $("[data-asof]").textContent = `更新于 ${fmt.time(Date.now() / 1000)}`;
+  };
+  // A round lands every 5 minutes; once a minute is plenty (the console caches the answer).
+  const refresh = P.every(60_000, load);
+  for (const input of root.querySelectorAll("[data-gate], [data-days], [data-regime]")) input.addEventListener("change", () => refresh());
+  $("[data-reset]").addEventListener("click", async () => { fill(gatesFrom(await configOf(current))); refresh(); });
+  $("[data-pick]").addEventListener("click", (event) => {
+    const id = event.target?.closest?.("[data-account]")?.dataset.account;
+    if (!id || id === current) return;
+    current = id;
+    refresh();
+  });
+})();

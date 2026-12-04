@@ -38,6 +38,7 @@
 | `/api/accounts` | 见下文 |
 | `/api/stats/lead?range=run\|today\|7d\|all` | 领先策略统计，见下文 |
 | `/api/orders/lead?range=&limit=200&before=` | 领先单列表，见下文 |
+| `/api/stats/flow?days=&fromSec=&toSec=&openBandBp=&minAsk=&maxAsk=&limitPremium=&minEdge=&regimePause=1` | 信号源对比（成交流各组和 2bp），见下文 |
 | `/api/metrics/summary?range=run\|today\|month\|all&runId=&assetId=&marketId=&roundId=` | 统计：`fill_count`、`order_count`、`fill_notional`、`fees`、`settled_pnl`/`pnl`、`settled_wins`/`settled_losses`、`win_rate`、`unsettled_cost`、`unsettled_rounds`、`exposed_pnl`、`pending_settlements`、`pnl_source`、`pnl_source_error`、`pnl_source_as_of` |
 | `/api/rounds?runId=&roundId=&beforeRoundId=&limit=` | 按场次聚合：投入、份额、手续费、均价、`status`、`settled`、`pnl`、`pnlSource`；官方已结算的场次 `status="已结算"` |
 | `/api/rounds/{roundId}/orders?marketId=&limit=&offset=` | 该场订单 `orders[]`（含 `fills`）、`total` |
@@ -131,7 +132,7 @@
                   off: {...}, limit: {...}}}}
 ```
 
-`retry`：一场里再试的单（`lead_order` 的 `stage = retry`，`retry_n` 是第几次）。它们不算漏斗的单数和买到率（漏斗只数每场第一单），盈亏算进 `funnel.pnl_usd`。`shadow` 只读带 `nth` 的 `lead_retry_shadow`（2026-11-30 起）。`edge_sizing.tiers` 是 `low`/`mid`/`high`，12-01 起加 `high_capped`（优势高但落后又晚买 5 股，只在有这种单时出现），每档 `settled`、`won`、`win_rate`、`pnl_usd`；`shadow`（`settled`、`actual_pnl_usd`、`sized_pnl_usd`）、`live`（`settled`、`pnl_usd`）。`regime`：`judged`、`would_pause`、`would_pause_rate`、`by_signals`、`by_vol`、`paused_*`、`kept_*`、`net_if_paused_usd`。
+`retry`：一场里再试的单（`lead_order` 的 `stage = retry`，`retry_n` 是第几次）。它们不算漏斗的单数和买到率（漏斗只数每场第一单），盈亏算进 `funnel.pnl_usd`。`shadow` 只读带 `nth` 的 `lead_retry_shadow`（2026-11-30 起）。按优势定股数的 `edge_sizing` 块 12-04 起不再输出。`regime`：`judged`、`would_pause`、`would_pause_rate`、`by_signals`、`by_vol`、`paused_*`、`kept_*`、`net_if_paused_usd`。
 
 分位数用相邻秩线性插值，没有数据为 null。`skips` 数 `outcome` 为 `skipped`/`stopping` 的信号，入账时按原因归类一次存进 `lead_signals.bucket`（`dashboard/ledger.py` `SKIP_RULES`，对应 `binance-lead.ts` 的中文原因）：`time_window`「不在本场」；`band`「超出 ±」「开盘价未知」「开盘前 60 秒均价未知」；`ask_too_high`「高于上限」「高于最高限价」；`ask_too_low`「低于下限」（2026-12-02 起）；`book`「没有当前盘口」「一边没有卖价」「不新鲜」「行情恢复中」；`budget`「预算」「可用余额不足」「daily loss」；`paused`「已暂停新增交易」；`mid_round_start`「中途启动」「错过本场开始」；`already_attempted`「本场已尝试」「本场已买到」「已下单（FAK）」和 2026-11-30 起的「买涨，」「买跌，」「次再试（」「再试次数已用完」（被规则拦下的再试信号写成「第 n 次再试：<原因>」，按那条规则归类）；其余 `other`（如「交易所规则暂不可用」「停机中」）。
 
@@ -152,6 +153,25 @@
 - `band_bp`：信号离开盘线多少 bp，按信号方向取正负。
 
 **旧记录（只读）**：引擎不再写、账本还会读的旧数据，历史页和统计照算。`stage` 为 `fak`（旧的吃单）、`rest`（没买到后的只挂单，`parent_client_order_id` 指向 FAK）、`exit`（反向信号卖单，`side = SELL`，`client_order_id` 以 `:exit` 结尾，带 `bid_at_signal`、`proceeds_usd`；账本给它 `order_side = SELL`、`pnl = null`、`exit_vs_hold_usd`，收回的钱并进同场买单行的 `pnl`，买单行带 `exit_shares`、`exit_proceeds_usd`，不进 `funnel`；收盘前全部卖光的场，交易机收盘时没有持仓、结算记录不写赢家，买单行按卖出算 `pnl`，`outcome` 按它的正负记 `won`/`lost`，不再一直 `pending`）；`rest_mode` 的 `live`/`shadow`/`off`；`rest_shadow_fill_ms`；journal 的 `lead_exit_shadow`（每场一行，存在 `lead_exit_shadows` 表）；没有 `nth` 的旧 `lead_retry_shadow`。统计里的 `rest`、`exit_first`、`switches` 三块 11-30 起不再输出。
+
+#### `/api/stats/flow`
+
+成交流信号源的模拟记录（2026-12-04，只记录不下单）对 2bp 规则，账本 `flow_signals` 表里算（`ledger.flow_compare`）。`days` 0.25~7，默认 7。条件都从查询参数来，不传就不套（`fromSec` 30、`toSec` 265、`maxAsk` 0.65、`limitPremium` 0.04 有默认值）：信号在 `[fromSec, toSec)`，`-openBandBp <= band_bp < openBandBp`，`minAsk <= ask <= maxAsk`，`regimePause=1` 时挡掉 `signals300 > 12` 或 `vol300_bp > 0.89` 的，`edge >= minEdge`。参数不是有限数字回 400 `invalid_flow_query`。按查询和账本版本缓存，每分钟最多重算一次。
+
+```
+{available, since, to, gates, rounds_unknown,   // 还没官方结果的场（不算输）
+ rounds_judged,                                 // 至少一个来源有信号、有结果的场
+ sources: [{source,                             // lead2bp | w200n20 | w500n30 | w100n40 | w500n40 | w200n30 | custom
+   rounds, won, win_rate, win_ci,               // 每场只取第一个过了条件的信号，按官方结果判
+   ask_median, fill_rate, fill_known,           // 信号后 600 ms 卖价 <= 限价算买得到；fill_known 是有这个卖价的场数
+   per_share, t, per_share_filled, pnl_filled_5,// 按限价（卖价 + 加价）买、扣吃单费的纸面每股；只算买得到的；买得到的 5 股合计
+   first_half, second_half,                     // 按场次时间分前后两半的每股
+   vs_2bp: {both, only_this, earlier, earlier_ms_median, same_direction,
+            this_win_rate, lead_win_rate, only_this_win_rate},   // 只有成交流各组有
+   by_net: [{from, to, rounds, won, win_rate, per_share, …}]}]}   // 净量 15~25、25~40、40~60、60 以上，只有成交流各组有
+```
+
+journal 的 `lead_flow_round`（`cli/platform.ts leadFlowRoundFields`，每场一行，`event_id = lead_flow_round:<marketId>`）：`market_id, round_id, round_start, round_end, winner`（`UP`/`DOWN`，30 分钟没拿到官方结果为 null）`, capped`（有来源到了每场 200 条的上限）`, rows[]`；每行 `source, direction, trade_time_ms, received_at, sec_since_open, venue, lead_price, net_btc, window_trades, move_bp, ask, other_ask, band_bp, signals300, vol300_bp, fair, edge, ask_after, ask_after_at_ms`。
 
 #### `/api/accounts`
 
@@ -179,6 +199,8 @@
 | `/api/orders/lead` | 3 |
 | `/api/rounds`、`/api/events`、`/api/diagnostics/health` | 5 |
 | `/api/metrics/summary`、`/api/stats/lead` | 10 |
+
+`/api/stats/flow` 不走推送，页面每 60 s 直接请求。
 
 `/api/runtime/book` 在 `ledger.sqlite3`/WAL/`snapshot.json` 变了就重渲染（每条状态行都会变）。其余账本类路径（`/api/rounds`、`/api/fills`、`/api/settlements`、`/api/events`、`/api/metrics/*`、`/api/stats/lead`、`/api/orders/lead`）看账本的 `data_version`（每次信号、订单、成交、结算等业务写入加一，状态行不加）和投影状态，没变就不重渲染；`/api/stats/lead`、`/api/orders/lead`、`/api/rounds`、`/api/events`、`/api/fills` 的账本部分也按它缓存在内存里，`asOf`/`stale` 每次现取。账户快照看控制台从代理拿到的快照有没有换新。推送断开时 `shared/stream.js` 让页面退回普通轮询。
 

@@ -95,6 +95,21 @@ CREATE INDEX IF NOT EXISTS trade_market ON trade_details(run_id,json_extract(pay
 CREATE INDEX IF NOT EXISTS trade_economic_id ON trade_details(run_id,json_extract(payload,'$.trade_id'),json_extract(payload,'$.order_id'));
 CREATE INDEX IF NOT EXISTS order_economic_id ON order_details(run_id,json_extract(payload,'$.client_order_id'));
 CREATE TABLE IF NOT EXISTS projection_migrations (name TEXT PRIMARY KEY);
+-- lead_flow_round (cli/platform.ts leadFlowRoundFields): every taker-flow and
+-- 2 bp signal of a round, one row each, typed so the comparison page is one
+-- query. Its own table, never the events table: a signal a row there grew the
+-- ledgers past pm-ire's memory (12-04). Rows older than FLOW_KEEP_DAYS go
+-- (_prune_flow_signals); the journal on the box keeps them all.
+CREATE TABLE IF NOT EXISTS flow_signals (
+ run_id TEXT NOT NULL, market_id TEXT NOT NULL, round_id TEXT, round_start REAL NOT NULL,
+ seq INTEGER NOT NULL, source TEXT NOT NULL, direction TEXT NOT NULL,
+ trade_time_ms REAL, received_at REAL, sec_since_open REAL, venue TEXT,
+ net_btc REAL, window_trades INTEGER, move_bp REAL, ask REAL, other_ask REAL, band_bp REAL,
+ signals300 REAL, vol300_bp REAL, fair REAL, edge REAL, ask_after REAL, capped INTEGER NOT NULL DEFAULT 0,
+ winner TEXT,
+ PRIMARY KEY(run_id, market_id, seq)
+);
+CREATE INDEX IF NOT EXISTS flow_signal_time ON flow_signals(round_start);
 -- Rows written before their market's runtime map (no slug, round or market
 -- id): the only rows a new map can backfill. A row that has all three never
 -- enters; a backfill that completes one removes it.
@@ -138,6 +153,10 @@ INSERT OR IGNORE INTO data_version VALUES(1, 0);
 # the events table after 17 h (2026-11-14).
 EVENT_KINDS = frozenset({"quote", "fill", "taker", "cancel", "resolved", "reset", "stopped", "unresolved", "error",
                          "order", "settlement", "lead_signal", "lead_order", "lead_exit_shadow", "lead_retry_shadow"})
+# A round's flow rows (cli/platform.ts leadFlowRoundFields): projected into
+# flow_signals, never into the events table.
+FLOW_SOURCES_RE = re.compile(r"(lead2bp|w\d{2,4}n\d{2,4}|custom)\Z")
+FLOW_KEEP_DAYS = 7
 # lead_signal (cli/platform.ts leadJournalFields): what the strategy did with one lead signal.
 LEAD_OUTCOMES = frozenset({"order_submitted", "skipped", "no_round", "stopping"})
 # contracts.ts LEAD_VENUES / LeadLine.
@@ -1268,6 +1287,51 @@ class Ledger:
         finally:
             db.close()
 
+    @staticmethod
+    def _accept_flow_round(db, run_id, record):
+        """lead_flow_round -> flow_signals, one row a signal. A restart may
+        write the round again: its rows replace the earlier ones. True when
+        something was written."""
+        market_id = _text(record.get("market_id"))
+        round_start = _number(record.get("round_start"))
+        rows = record.get("rows")
+        if not market_id or round_start is None or not isinstance(rows, list):
+            db.execute("UPDATE runs SET invalid_records=invalid_records+1 WHERE run_id=?", (run_id,))
+            return False
+        capped = 1 if record.get("capped") is True else 0
+        # The round's official winner (Gamma), or null when it was not known
+        # in time: unknown is never counted as a loss.
+        winner = record.get("winner") if record.get("winner") in ("UP", "DOWN") else None
+        values = []
+        for seq, row in enumerate(rows[:2000]):
+            if not isinstance(row, dict):
+                continue
+            source, direction = row.get("source"), row.get("direction")
+            if not isinstance(source, str) or not FLOW_SOURCES_RE.match(source) or direction not in ("UP", "DOWN"):
+                continue
+            window = _number(row.get("window_trades"))
+            values.append((run_id, market_id, _text(record.get("round_id")), round_start, seq, source, direction,
+                           *(_number(row.get(k)) for k in ("trade_time_ms", "received_at", "sec_since_open")),
+                           _text(row.get("venue")), _number(row.get("net_btc")),
+                           int(window) if window is not None else None,
+                           *(_number(row.get(k)) for k in ("move_bp", "ask", "other_ask", "band_bp", "signals300",
+                                                           "vol300_bp", "fair", "edge", "ask_after")), capped, winner))
+        db.execute("DELETE FROM flow_signals WHERE run_id=? AND market_id=?", (run_id, market_id))
+        db.executemany("INSERT INTO flow_signals VALUES(" + ",".join("?" * 24) + ")", values)
+        return bool(values)
+
+    def _prune_flow_signals(self, now=None):
+        """Drop flow rows of rounds older than FLOW_KEEP_DAYS (the comparison
+        page reads the last week; the trading box keeps every journal line)."""
+        cut = (time.time() if now is None else now) - FLOW_KEEP_DAYS * 86400
+        try:
+            with self._connect() as db:
+                if not self._has_table(db, "flow_signals"):
+                    return 0
+                return db.execute("DELETE FROM flow_signals WHERE round_start < ?", (cut,)).rowcount
+        except sqlite3.Error:
+            return 0
+
     def _prune_signal_events(self, now=None):
         """Keep each run's newest SIGNAL_EVENTS_KEPT lead_signal events.
 
@@ -1283,6 +1347,7 @@ class Ledger:
         if now - getattr(self, "_signals_pruned_at", -1e9) < SIGNAL_PRUNE_EVERY_SEC:
             return 0
         self._signals_pruned_at = now
+        self._prune_flow_signals()
         removed = 0
         try:
             with self._connect() as db:
@@ -1790,6 +1855,10 @@ class Ledger:
                             db.execute("INSERT OR IGNORE INTO latency_samples VALUES(?,?,?,?,?)",
                                        (run_id, metric, record_offset, at, duration))
                             latency_metrics.add(metric)
+                        continue
+                    if kind == "lead_flow_round":
+                        if self._accept_flow_round(db, run_id, record):
+                            self._bump_version(db)
                         continue
                     if kind == "platform_status":
                         runtime = _runtime_projection(record.get("runtime"), run["mode"])
@@ -3284,6 +3353,128 @@ class Ledger:
                 "funnel": funnel, "misses": misses, "late_by_ms": late_by, "latency": latency,
                 "by_source": {"rows": rows, "lines": lines}, "skips": skips, "by_hour": hours, "gtc": gtc, "regime": regime,
                 "retry": retry}
+
+    def flow_compare(self, *, since=None, gates=None, now=None):
+        """GET /api/stats/flow: every signal source (the taker-flow sets and
+        the 2 bp rule), each round's FIRST signal that passes the gates, judged
+        against the round's official result.
+
+        Every source is judged on the same rounds and the same gates, so the
+        only difference left is the source. A source takes at most one buy a
+        round (as live), its first passing signal; the round counts only when
+        its winner is known. Per source: rounds, direction right, the ask,
+        whether it would fill (the ask 600 ms later still at or under the
+        limit), paper PnL a share at ask + premium with the taker fee, and the
+        two halves by time. Also how it compares with the 2 bp rule on the
+        rounds both took, and by net size for the flow sets.
+
+        `gates`: fromSec, toSec, openBandBp (|band| over it is skipped), minAsk,
+        maxAsk, limitPremium, regimePause (skip > 12 signals or > 0.89 bp a
+        second), minEdge. None = not applied."""
+        g = {"fromSec": 30, "toSec": 265, "openBandBp": None, "minAsk": None, "maxAsk": 0.65,
+             "limitPremium": 0.04, "regimePause": False, "minEdge": None, **(gates or {})}
+        now = time.time() if now is None else now
+        since = now - FLOW_KEEP_DAYS * 86400 if since is None else since
+        with self._connect() as db:
+            if not self._has_table(db, "flow_signals"):
+                return {"available": False, "sources": [], "gates": g}
+            rows = db.execute("""SELECT market_id, round_start, seq, source, direction, trade_time_ms, sec_since_open,
+                net_btc, ask, band_bp, signals300, vol300_bp, edge, ask_after, winner FROM flow_signals
+                WHERE round_start >= ? AND winner IS NOT NULL ORDER BY round_start, market_id, seq""", (since,)).fetchall()
+            unknown = db.execute("SELECT COUNT(DISTINCT market_id) FROM flow_signals WHERE round_start >= ? AND winner IS NULL",
+                                 (since,)).fetchone()[0]
+
+        def passes(r):
+            if r["sec_since_open"] is None or not (g["fromSec"] <= r["sec_since_open"] < g["toSec"]):
+                return False
+            if g["openBandBp"] is not None and (r["band_bp"] is None or not (-g["openBandBp"] <= r["band_bp"] < g["openBandBp"])):
+                return False
+            if r["ask"] is None or r["ask"] > g["maxAsk"] + 1e-9:
+                return False
+            if g["minAsk"] is not None and r["ask"] < g["minAsk"] - 1e-9:
+                return False
+            if g["regimePause"] and ((r["signals300"] or 0) > 12 or (r["vol300_bp"] or 0) > 0.89):
+                return False
+            if g["minEdge"] is not None and (r["edge"] is None or r["edge"] < g["minEdge"]):
+                return False
+            return True
+
+        # Each source's first passing signal per round.
+        first = {}
+        for r in rows:
+            key = (r["source"], r["market_id"])
+            if key not in first and passes(r):
+                first[key] = r
+        premium = g["limitPremium"]
+
+        def score(r):
+            limit = round(min(0.99, r["ask"] + premium), 2)
+            won = r["direction"] == r["winner"]
+            fee = TAKER_FEE_RATE * limit * (1 - limit)
+            fills = r["ask_after"] is None or r["ask_after"] <= limit + 1e-9
+            return {"won": won, "limit": limit, "per": (1 - limit - fee) if won else -(limit + fee),
+                    "fills": fills, "known_fill": r["ask_after"] is not None}
+
+        by_source = {}
+        for (source, market), r in first.items():
+            by_source.setdefault(source, []).append((r, score(r)))
+        starts = sorted({r["round_start"] for r in first.values()})
+        mid = starts[len(starts) // 2] if starts else None
+        lead = {market: r for (source, market), r in first.items() if source == "lead2bp"}
+
+        def summarize(items):
+            if not items:
+                return None
+            n = len(items)
+            won = sum(1 for _, s in items if s["won"])
+            filled = [(r, s) for r, s in items if s["fills"]]
+            per = [s["per"] for _, s in items]
+            per_filled = [s["per"] for _, s in filled]
+            mean = sum(per) / n
+            sd = (sum((x - mean) ** 2 for x in per) / (n - 1)) ** 0.5 if n > 1 else 0.0
+            return {"rounds": n, "won": won, "win_rate": won / n,
+                    "win_ci": 1.96 * ((won / n) * (1 - won / n) / n) ** 0.5,
+                    "ask_median": sorted(r["ask"] for r, _ in items)[n // 2],
+                    "fill_rate": sum(1 for _, s in items if s["known_fill"] and s["fills"])
+                    / max(1, sum(1 for _, s in items if s["known_fill"])),
+                    "fill_known": sum(1 for _, s in items if s["known_fill"]),
+                    "per_share": mean, "t": mean / (sd / n ** 0.5) if sd else 0.0,
+                    "per_share_filled": sum(per_filled) / len(per_filled) if per_filled else None,
+                    "pnl_filled_5": round(sum(per_filled) * 5, 4)}
+
+        sources = []
+        for source in sorted(by_source, key=lambda name: (name != "lead2bp", name)):
+            items = by_source[source]
+            entry = {"source": source, **(summarize(items) or {})}
+            if mid is not None:
+                entry["first_half"] = (summarize([x for x in items if x[0]["round_start"] < mid]) or {}).get("per_share")
+                entry["second_half"] = (summarize([x for x in items if x[0]["round_start"] >= mid]) or {}).get("per_share")
+            if source != "lead2bp":
+                both = [(r, s) for r, s in items if r["market_id"] in lead]
+                earlier = [r["trade_time_ms"] - lead[r["market_id"]]["trade_time_ms"] for r, _ in both
+                           if r["trade_time_ms"] is not None and lead[r["market_id"]]["trade_time_ms"] is not None]
+                lead_on_same = [score(lead[r["market_id"]]) for r, _ in both]
+                entry["vs_2bp"] = {
+                    "both": len(both), "only_this": len(items) - len(both),
+                    "earlier": sum(1 for d in earlier if d < 0),
+                    "earlier_ms_median": sorted(-d for d in earlier if d < 0)[len([d for d in earlier if d < 0]) // 2]
+                    if any(d < 0 for d in earlier) else None,
+                    "same_direction": sum(1 for r, _ in both if r["direction"] == lead[r["market_id"]]["direction"]),
+                    "this_win_rate": sum(1 for _, s in both if s["won"]) / len(both) if both else None,
+                    "lead_win_rate": sum(1 for s in lead_on_same if s["won"]) / len(lead_on_same) if lead_on_same else None,
+                    "only_this_win_rate": (sum(1 for r, s in items if r["market_id"] not in lead and s["won"])
+                                           / (len(items) - len(both))) if len(items) > len(both) else None}
+                # By net size: does a bigger burst win more (the case for sizing by it)?
+                bands = ((15, 25), (25, 40), (40, 60), (60, None))
+                entry["by_net"] = []
+                for low, high in bands:
+                    band = [(r, s) for r, s in items if r["net_btc"] is not None
+                            and abs(r["net_btc"]) >= low and (high is None or abs(r["net_btc"]) < high)]
+                    if band:
+                        entry["by_net"].append({"from": low, "to": high, **summarize(band)})
+            sources.append(entry)
+        return {"available": True, "since": since, "to": now, "gates": g, "rounds_unknown": unknown,
+                "rounds_judged": len({market for (_, market) in first}), "sources": sources}
 
     def lead_orders_page(self, run_id, *, range="run", limit=200, before=None, official=None, now=None):
         """GET /api/orders/lead: lead orders newest first, with the round's

@@ -100,6 +100,8 @@ node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds 
 | `live/feeds/index.ts` | `FeedQueue`：同一 key 只留最新盘口；币安信号走优先通道，不合并 |
 | `live/feeds/lead-trades.ts` | 领先成交：Bybit（stream.bybit.com + stream.bytick.com）、币安 USD-M（`fstream.binance.com/market/ws/btcusdt@aggTrade`）、OKX（`BTC-USDT-SWAP`）直连，加东京转发（`relay` 编解码、监听、HMAC 校验），每家按成交编号去重、谁先到用谁（`VenueIngest`、`runLeadTrades`、`leadSignalFeed`） |
 | `live/feeds/binance-trades.ts` | `LeadSignalDetector`：每家一个，250 ms 窗口判信号；带开盘价、开盘前 60 s 均价、信号前 300 s 的信号数和每秒波动 |
+| `live/feeds/flow-signal.ts` | `FlowSignalDetector`：成交流信号（窗口内净吃单量 ≥ 阈值），参数检查 `normalizeFlowParams` |
+| `live/feeds/flow-shadow.ts` | `FlowShadowRecorder`：成交流各组和 2bp 信号的模拟记录（只记录）；`FlowResultQueue` 收盘后向 Gamma 要官方结果再写 journal |
 | `live/feeds/btc.ts` | 各币在交易所的代码 |
 | `live/orderbook.ts` | 本地 L2 盘口副本 |
 | `live/discovery.ts` | 通过 Gamma 发现 5 分钟盘；按 `version` 取编号（`v1` 读 `clobTokenIds`，`v2` 读 `positionIds`，其他版本拒绝） |
@@ -118,7 +120,7 @@ node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds 
 | `dashboard/replica.py` | 运行记录按字节复制（控制台副本 + 代理那头读取），对不上就停 |
 | `migrate_console_data.py` | 一次性：把控制台的账本和运行选择从 `backend/engine/results` 复制到 `data/console`（只复制、不删）；多账户后 `data/console` 改名成账户 1 的 `data/console-1` |
 | `dashboard/push.py` | `PushHub`：SSE 推送，按路径节奏重渲染 |
-| `dashboard/ledger.py` | 账本：journal 解析与查询（场次、订单、成交、结算、统计）；`_strategy_projection` 投影 binance-lead 的 getStatus，`platform_status` 只覆盖 `platform_runtime`（每个 run 一行，不进事件表）；`lead_signal` 进事件表，同时把 outcome 和跳过原因分类存进 `lead_signals`，最近 20 条随运行快照给控制台；`data_version` 每次业务写入加一，控制面按它缓存统计；写入时还缺场次名、场次号或市场号的行记进 `identity_pending`，状态行带来新场次的市场映射时只回填这张表里的行，补全了就删掉；不扫整个运行（12-03 一场要 53 秒、300 MB，撞上控制台的 400 MB 内存上限）。旧账本第一次打开时从现有行补出这张表（迁移 `identity_pending_v1`）。事件表里的 `lead_signal` 每个运行只留最新 1000 条（`SIGNAL_EVENTS_KEPT`，每分钟最多删一次，删完 `VACUUM`）：页面只读最新 20 条，统计读 `lead_signals`（全部保留）；原始信号都在交易机的 journal 里 |
+| `dashboard/ledger.py` | 账本：journal 解析与查询（场次、订单、成交、结算、统计）；`_strategy_projection` 投影 binance-lead 的 getStatus，`platform_status` 只覆盖 `platform_runtime`（每个 run 一行，不进事件表）；`lead_signal` 进事件表，同时把 outcome 和跳过原因分类存进 `lead_signals`，最近 20 条随运行快照给控制台；`data_version` 每次业务写入加一，控制面按它缓存统计；写入时还缺场次名、场次号或市场号的行记进 `identity_pending`，状态行带来新场次的市场映射时只回填这张表里的行，补全了就删掉；不扫整个运行（12-03 一场要 53 秒、300 MB，撞上控制台的 400 MB 内存上限）。旧账本第一次打开时从现有行补出这张表（迁移 `identity_pending_v1`）。事件表里的 `lead_signal` 每个运行只留最新 1000 条（`SIGNAL_EVENTS_KEPT`，每分钟最多删一次，删完 `VACUUM`）：页面只读最新 20 条，统计读 `lead_signals`（全部保留）；原始信号都在交易机的 journal 里。`lead_flow_round` 不进事件表，每场的行写进 `flow_signals`（同一场再写一次就整场替换），只留 7 天（`FLOW_KEEP_DAYS`，和信号清理一起每分钟最多一次）；`flow_compare()` 读它，条件在读的时候套 |
 | `dashboard/projection_worker.py` | 投影子进程，不读账户配置 |
 | `dashboard/read_model.py` | 拉起并读取投影快照 |
 | `dashboard/official_pnl.py` | 从 Data API 结果按场次算官方盈亏 |
@@ -136,6 +138,7 @@ node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds 
 | 文件 | 职责 |
 |---|---|
 | `overview.html` + `overview.js` | 总览：每个账户一张卡片（状态、今日、余额、行情、引擎机 CPU 和被抢），参数对比（不同的行标黄），结果对比（买到率、胜率、每股盈亏带样本数，结算不到 20 场标黄）；每 5 s 轮询各账户自己的 `/acct/<id>/api/...` |
+| `flow.html` + `flow.js` | 信号对比：成交流各组和 2bp 比（`/api/stats/flow`），条件从当前账户的实盘设置填起、可改；一次看一个账户（三台记的是同一个市场，不相加），下面一张表列各账户的场数和胜率看是否一致；每 60 s 轮询 |
 | `auto-trade.html` + `live.js` | 实盘：启停命令、今日数字、信号源、当前场盘口、本场信号与下单 |
 | `stats.html` + `stats.js` | 统计：`/api/stats/lead` 的漏斗、限价单（立即成交和挂着成交）、没买到的单、没买到后再试（实盘按第几次分，加关着时的模拟）、行情太乱就暂停（模拟）、晚了多少毫秒、速度分解、按信号源、跳过原因、按小时；范围本次运行 / 今天 / 7 天 / 全部。 |
 | `history.html` + `history.js` | 历史：`/api/orders/lead` 分页，按 `market_id` 合成一场一行（第一单和再试；旧版本的挂单补单、反向卖单照样显示），点一行展开看每张单 |
@@ -170,12 +173,13 @@ Bybit ×2 / 币安 / OKX 直连 + 东京转发 ─> lead-trades 每家去重 ─
 
 - 信号（`LeadSignalDetector`，在 feed 一侧）：每家交易所一个，按成交时间判信号，同时记下每场开盘价 `openPrice` 和开盘前 60 秒均价 `openMean60`（每整秒最后一笔成交的均价，和官方目标价同一窗口），以及信号前 300 s 的信号数 `signals300` 和每秒对数收益标准差 `vol300Bp`。同一笔成交从直连和东京两条线来，谁先到用谁（`line` 记 `direct`/`tokyo`）；实际开了直连的交易所在运行快照 `lead_direct`。检测器参数跟当前场的配置走。
 - 场次：发现新场时复制当前配置，开场前 10 s（`CONFIG_FREEZE_SEC`）之前发布的修改还会跟进，之后冻结；只接 `now <= startsAt` 时发现的场。
-- `decide()` 按 STRATEGY.md 第 3 节的顺序判一个信号，不过就写 `round.reason`，不动 `round.stages`（所以被挡不算用掉机会）。过了就生成一张 stage：`kind` 是 `gtc`（第一单，client id `<instanceId>:<marketId>:1`）或 `retry`（`:retry<n>`）。公允价 `leadFairValue()`、优势、`edgeShares()`（带 `behindAndLate()`）都在这里算；stage 记 `fair`/`edge`/`edgeShares`，`edgeSizing` 关着时下单仍用 `shares`。`fund()` 查预算和余额，15 股超单场预算时退回 `shares`。
+- `decide()` 按 STRATEGY.md 第 3 节的顺序判一个信号，不过就写 `round.reason`，不动 `round.stages`（所以被挡不算用掉机会）。过了就生成一张 stage：`kind` 是 `gtc`（第一单，client id `<instanceId>:<marketId>:1`）或 `retry`（`:retry<n>`）。公允价 `leadFairValue()` 和优势在这里算，stage 记 `fair`/`edge`；股数一律是 `shares`（按优势定股数 12-04 删掉，旧状态里带 `edgeShares` 的 stage 照样能恢复）。`fund()` 查预算和余额。
 - 再试 `decideRetry()`：本场任何一张单有成交、最后一张不是已结束（CANCELLED / REJECTED / ABANDONED）、核心里本场有在挂、对账中、有预留或有成交的买单、账户持有本场任一 token，都不再试。还有次数就调 `decide(…, retry=n)`；没次数了（含 `retryMax` 0）用同一个 `decide()` 空跑一次（不推 stage、不下单），过了才记 `round.retryShadow`（每场一条），收盘后写 `lead_retry_shadow`（`leadRetryShadowFields`）。被规则挡掉的再试信号，原因放在 `retryNote`，`signalNote()` 只给这个信号的 `lead_signal` 行用，不影响判断。
 - 撤单：每张单从交易所接受（OPEN/PARTIAL，或回复不明但已有订单号的 UNKNOWN）起计时，`restAfterMissSec` 秒后撤剩余；本场任何一张单有成交，其他还挂着的马上撤；撤单没确认 1 s 后重发（UNKNOWN 30 s）；场次结束的收尾撤单兜底。
 - 下单走预签名：`presignPrices` 按每个可能的限价签好（每个限价一种股数），两个 token 都签（再试可能买对面）；普通 GTC 用 FAK 槽位的预签（签名的订单一样，类型在 POST 里，`takePresigned`）。核心：买够股数，或剩余预算不足 0.01 股（`buyBudgetSpent`）就是 FILLED；交易所回 matched、不在挂单列表、预算已花完、成交都确认的单在账户恢复里直接结束（`closeSpent`）。`replaysPreparedOrder` 不重发 binance-lead 的单。
 - 恢复 `restore()`：读旧状态时，`kind` 为空或 `fak` 读成 `gtc`、`rest` 读成 `retry`；client id 认 `:1`、`:retry1..3`，第 1 张再试也认旧的 `:retry`、`:rest`；丢掉 `exitFirst`、`exit`、旧形状的 `retryShadow` 和退役的配置键（`RETIRED_CONFIG_KEYS`）。`adoptOrder()` 认回只在核心里的本场订单，只认作下一张（`stages.length` 正好等于它的编号），认回的单也有按时撤单。
 - journal：每个信号一行 `lead_signal`（信号字段、场次、结果 `order_submitted`/`skipped`/`no_round`/`stopping`、原因、下单的限价和卖价）；每笔订单一行 `lead_order`（`leadOrderFields`，`event_id = lead_order:<clientOrderId>`，到终态时写，否则场次结束或停机时按当时状态写），带信号来源、各阶段时间（`trade_time_ms` 是交易所时钟，`signal_recv_ms`/`decision_ms`/`post_sent_ms`/`ack_ms` 是本机墙钟）、`t_*` 差值、卖价消失时间 `ask_gone_ms` 和没买满时的 `late_by_ms`、`taker_shares`/`maker_shares`、`retry_n`；`platform_settlement` 带 `winning_token_id`/`winning_side`。字段表见 [API.md](API.md)。
+- 成交流信号源（2026-12-04，只记录，不下单）：`flowShadow` 开着时，`leadFeedFor()` 给行情流加一个分接（`leadSignalFeed` 的 `tap`，出错只吞掉不影响下单），东京转发多收币安现货（`binance-spot`，只进成交流、不判 2bp 信号、不算行情健康，`flowOnlyVenues`）。四路成交按成交编号去重后进 `FlowShadowRecorder`（`live/feeds/flow-shadow.ts`）：5 组固定参数加 1 组自定义（`flowCustomWindowMs`/`flowCustomNetBtc`），每组一个 `FlowSignalDetector`（`live/feeds/flow-signal.ts`：定长环形数组，窗口内净吃单量 ≥ 阈值出信号，同方向 1 s 冷却），每笔成交约 250 ns。2bp 信号也同时记下来做对照。每个信号记：场次、开盘后秒数、方向、净量、当时两边卖价、开盘线偏离、`signals300`/`vol300Bp`（`LeadSignalDetector.measures()`，只读不记）、公允价和优势，600 ms 后再记一次这一边的卖价（估能不能买到）。每场每个来源最多 200 条（`MAX_ROWS_PER_ROUND`）。收盘后 `take()` 交给 `FlowResultQueue`：每 30 s 问一次 Gamma 的官方结果（同时只有一个请求），拿到就写一行 `lead_flow_round`（`leadFlowRoundFields`，`event_id = lead_flow_round:<marketId>`），30 分钟还没结果就以 `winner = null` 写；停机时把没结果的都写出去。`flowLive` 现在只能是关。
 - 状态行（`statusRuntime`，约 6 KB）只带控制台读的字段：`strategy_runtime.currentRound` 是当前场的完整 `getStatus()`（`config`、`stages`、`reason`、`latest`，加上 `roundOutcome` 的持仓和两种结果的盈亏）；`rounds` 只有还在结算的其他场；`snapshots` 只有当前场，每边 5 档。
 
 ## 风控（`platform/core.ts`）

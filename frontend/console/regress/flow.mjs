@@ -1,0 +1,116 @@
+// 信号源对比 (flow.js, 2026-12-04):
+// - the page is in the nav;
+// - the gates start from the account's live settings (openBandBp 0 = off ->
+//   empty), and every account is asked with the same query;
+// - one account is shown at a time (never summed); 2 bp first, then the sets;
+//   the custom set is named by its settings;
+// - small samples are flagged; the halves say when they disagree;
+// - vs 2 bp and the net bands show what the answer holds;
+// - an account that cannot be read says so.
+//
+// Run:  node frontend/console/regress/flow.mjs
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const text = (markup) => String(markup).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+const ACCOUNTS = { schemaVersion: 1, current: "2", accounts: [
+  { id: "1", label: "账户 1", color: "#3b82f6", box: "pm-a" }, { id: "2", label: "账户 2", color: "#f59e0b", box: "pm-b" }] };
+const CONFIG = { savedRevision: 4, config: { fromSec: 30, toSec: 265, openBandBp: 0, minAsk: 0.1, maxAsk: 0.65,
+  limitPremium: 0.04, minEdge: null, regimePause: false, flowCustomWindowMs: 300, flowCustomNetBtc: 25 } };
+const entry = (source, rounds, won, extra = {}) => ({ source, rounds, won, win_rate: won / rounds, win_ci: 0.05,
+  ask_median: 0.45, fill_rate: 0.8, fill_known: rounds, per_share: 0.021, t: 1.2, per_share_filled: 0.03,
+  pnl_filled_5: 4.2, first_half: 0.02, second_half: -0.01, ...extra });
+const ANSWER = (k) => ({ schemaVersion: 1, available: true, rounds_unknown: 2, rounds_judged: 120 + k, gates: {}, sources: [
+  entry("custom", 50, 30),
+  entry("w200n20", 100, 60, { vs_2bp: { both: 70, only_this: 30, earlier: 40, earlier_ms_median: 12, same_direction: 63,
+    this_win_rate: 0.6, lead_win_rate: 0.55, only_this_win_rate: 0.5 },
+    by_net: [{ from: 15, to: 25, rounds: 60, won: 33, win_rate: 0.55, per_share: -0.01 }, { from: 60, to: null, rounds: 12, won: 9, win_rate: 0.75, per_share: 0.2 }] }),
+  entry("lead2bp", 110, 55, { first_half: 0.01, second_half: 0.02 }),
+  entry("w100n40", 12, 8)] });
+
+const boot = (replies) => {
+  const requests = [];
+  const nodes = new Map();
+  const node = (selector) => {
+    // The days <select> starts on its selected option, as in the browser.
+    if (!nodes.has(selector)) nodes.set(selector, { innerHTML: "", value: selector === "[data-days]" ? "7" : "", checked: false, textContent: "", listeners: {},
+      addEventListener(type, fn) { this.listeners[type] = fn; } });
+    return nodes.get(selector);
+  };
+  const root = { querySelector: node, querySelectorAll: () => [] };
+  // The page polls once a minute: its timers must not keep the test running.
+  const later = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; };
+  const window = { location: { search: "", href: "http://x/acct/2/console/flow.html", pathname: "/acct/2/console/flow.html" },
+    setTimeout: later, clearTimeout, setInterval: () => 0, clearInterval, URLSearchParams, URL, AbortController, console,
+    __POLY_PREVIEW_CONFIG__: { apiBase: "/acct/2", account: "2" },
+    document: { hidden: false, addEventListener() {}, querySelector: (s) => (s === "#app" ? { set innerHTML(v) {}, querySelector: node, querySelectorAll: () => [] } : null) } };
+  window.fetch = async (url) => {
+    const path = String(url);
+    requests.push(path);
+    const key = Object.keys(replies).find((prefix) => path.startsWith(prefix));
+    if (key && replies[key] === "fail") return { ok: false, status: 503, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(replies[key] ?? { available: false })) };
+  };
+  window.window = window;
+  const context = vm.createContext(window);
+  for (const file of ["shared/preview-core.js", "flow.js"]) {
+    vm.runInContext(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"), context, { filename: file });
+  }
+  return { window, requests, node, root };
+};
+
+// --- the pieces ---
+{
+  const { window } = boot({});
+  const F = window.PolyFlow;
+  assert.ok(window.PolyPreview.NAV.some((item) => item.key === "flow" && item.href === "flow.html"), "the page is in the nav");
+  const gates = F.gatesFrom(CONFIG.config);
+  assert.equal(gates.openBandBp, "", "openBandBp 0 is off: empty, not applied");
+  assert.equal(gates.minEdge, "", "minEdge null: empty");
+  assert.equal(gates.minAsk, "0.1");
+  assert.equal(gates.maxAsk, "0.65");
+  assert.equal(F.gatesFrom({ ...CONFIG.config, openBandBp: 4, regimePause: true }).openBandBp, "4");
+  assert.equal(F.gatesFrom({ ...CONFIG.config, regimePause: true }).regimePause, true);
+  assert.deepEqual([...F.sorted(ANSWER(0)).map((s) => s.source)], ["lead2bp", "w200n20", "w100n40", "custom"], "2 bp first, then the sets in order");
+  assert.equal(F.name("custom", CONFIG.config), "成交流 自定义 0.3 秒 / 25 BTC", "the custom set is named by its settings");
+
+  const main = String(F.renderMain(ANSWER(0), CONFIG.config));
+  const plain = text(main);
+  assert.ok(plain.indexOf("2bp") < plain.indexOf("0.2 秒 / 20 BTC"), "2 bp row first");
+  assert.ok(plain.includes("60.0%") && plain.includes("+10.0 点"), `w200n20 60% vs 2 bp 50%: ${plain}`);
+  assert.match(main, /class="small-sample">12</, "12 rounds are flagged as a small sample");
+  assert.ok(plain.includes("不一致"), "halves of opposite sign are marked");
+  assert.ok(plain.includes("600 毫秒") && plain.includes("官方结果"), "the note says how fills and results are judged");
+  assert.ok(text(F.renderMain({ available: false, sources: [], rounds_unknown: 3 }, null)).includes("3 场在等结果"), "empty with rounds waiting");
+  assert.ok(text(F.renderMain(null, null)).includes("读不到"));
+
+  const vs = text(F.renderVs(ANSWER(0), CONFIG.config));
+  assert.ok(vs.includes("70") && vs.includes("57.1%") && vs.includes("12 ms") && vs.includes("90.0%"), `vs 2 bp: ${vs}`);
+  assert.ok(!vs.includes("2bp（现在实盘用的）"), "the 2 bp rule is not compared with itself");
+  const net = text(F.renderNet(ANSWER(0), CONFIG.config));
+  assert.ok(net.includes("净量 60 以上 BTC") && net.includes("75.0%") && net.includes("+0.200"), `net bands: ${net}`);
+
+  const accounts = text(F.renderAccounts([ANSWER(0), null], ACCOUNTS.accounts, "2"));
+  assert.ok(accounts.includes("120") && accounts.includes("读不到"), `accounts: ${accounts}`);
+  assert.ok(accounts.includes("55/110"), "each account's 2 bp row");
+}
+
+// --- the page: one query for every account, the current one shown ---
+{
+  const { requests, node } = boot({ "/acct/2/api/accounts": ACCOUNTS, "/acct/2/api/strategy/config": CONFIG,
+    "/acct/1/api/stats/flow": ANSWER(1), "/acct/2/api/stats/flow": ANSWER(2) });
+  for (let i = 0; i < 20 && !node("[data-accounts]").innerHTML; i += 1) await new Promise((r) => setTimeout(r, 5));
+  const flows = requests.filter((r) => r.includes("/api/stats/flow"));
+  assert.equal(flows.length, 2, `both accounts asked: ${requests.join(" ")}`);
+  assert.equal(new Set(flows.map((r) => r.split("?")[1])).size, 1, "with the same gates");
+  const q = new URLSearchParams(flows[0].split("?")[1]);
+  assert.equal(q.get("minAsk"), "0.1", "from the live settings");
+  assert.equal(q.get("openBandBp"), null, "an empty gate is not sent");
+  assert.equal(q.get("regimePause"), null);
+  assert.equal(q.get("days"), "7");
+  assert.ok(text(node("[data-accounts]").innerHTML).includes("122"), "account 2's judged rounds");
+  assert.match(node("[data-accounts]").innerHTML, /class="differs"[^>]*>[\s\S]*?账户 2/, "the shown account is marked");
+  assert.ok(text(node("[data-main]").innerHTML).includes("自定义 0.3 秒"), "the main table is drawn");
+}
+console.log("flow page ok");

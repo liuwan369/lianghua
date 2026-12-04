@@ -1,0 +1,157 @@
+"""The taker-flow comparison (2026-12-04): lead_flow_round journal lines ->
+the flow_signals table -> flow_compare().
+
+- a round's rows land in flow_signals, typed, never in the events table;
+- a restart that writes the round again replaces its rows;
+- rows older than FLOW_KEEP_DAYS go;
+- a source takes its FIRST passing signal of a round, judged against the
+  round's official winner; a round without a winner is counted apart, never
+  as a loss;
+- the gates (window, band, ask range, regime, edge) are applied at read time,
+  so the same rows answer any setting;
+- paper PnL a share at ask + premium with the taker fee; the fill estimate is
+  the ask 600 ms later at or under the limit;
+- vs the 2 bp rule: rounds both took, who was earlier, and the win rate of each
+  on those same rounds; by net size for the flow sets.
+
+Run:  python scripts/regress/flow-compare.py
+"""
+import json, sys, tempfile, time, unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import dashboard.ledger as ledger_module  # noqa: E402
+from dashboard.ledger import FLOW_KEEP_DAYS, Ledger  # noqa: E402
+
+NOW = 1_800_100_000.0
+R = 1_800_000_000
+
+
+def row(source, direction, sec, ask, *, band=1.0, net=None, signals=4, vol=0.5, edge=0.05, after=None, ttm=None):
+    return {"source": source, "direction": direction, "trade_time_ms": ttm if ttm is not None else (R + sec) * 1000,
+            "received_at": R + sec, "sec_since_open": sec, "venue": "okx", "lead_price": 80000,
+            "net_btc": net, "window_trades": 10, "move_bp": 2.1 if source == "lead2bp" else None,
+            "ask": ask, "other_ask": round(1 - ask, 2), "band_bp": band, "signals300": signals, "vol300_bp": vol,
+            "fair": 0.5, "edge": edge, "ask_after": after, "ask_after_at_ms": None}
+
+
+def flow_round(k, winner, rows, *, start=None):
+    start = start if start is not None else R + 300 * k
+    for r in rows:
+        r["sec_since_open"] = r["sec_since_open"]
+    return {"event": "lead_flow_round", "recv_ts": start + 400, "event_id": f"lead_flow_round:0xm{k}",
+            "market_id": f"0xm{k}", "round_id": str(start), "round_start": start, "round_end": start + 300,
+            "capped": False, "winner": winner, "rows": rows}
+
+
+class FlowCompare(unittest.TestCase):
+    def ledger(self, records):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        journal = root / "j.jsonl"
+        journal.write_text("".join(json.dumps(r) + "\n" for r in records))
+        led = Ledger(root / "ledger.sqlite3")
+        led.register_run("run1", "live", "0xabc", str(journal), 1)
+        while led.ingest("run1", max_bytes=8 << 20, max_records=10000)["pending"]:
+            pass
+        return led, journal
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_projection(self):
+        led, journal = self.ledger([flow_round(0, "UP", [row("w200n20", "UP", 40, 0.42, net=21.0),
+                                                         row("lead2bp", "DOWN", 60, 0.55)])])
+        with led._connect() as db:
+            got = [tuple(r) for r in db.execute("SELECT source, direction, net_btc, winner FROM flow_signals ORDER BY seq")]
+            events = db.execute("SELECT COUNT(*) FROM events WHERE kind='lead_flow_round'").fetchone()[0]
+        self.assertEqual(got, [("w200n20", "UP", 21.0, "UP"), ("lead2bp", "DOWN", None, "UP")])
+        self.assertEqual(events, 0, "never in the events table")
+        # A restart writes the round again with fewer rows: they replace.
+        with journal.open("a") as fh:
+            again = flow_round(0, "UP", [row("w200n20", "UP", 40, 0.42, net=21.0)])
+            again["event_id"] = "lead_flow_round:0xm0:again"
+            fh.write(json.dumps(again) + "\n")
+        led.ingest("run1")
+        with led._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM flow_signals").fetchone()[0], 1)
+
+    def test_bad_rows_are_skipped(self):
+        led, _ = self.ledger([flow_round(0, "UP", [row("w200n20", "UP", 40, 0.42),
+                                                   {**row("w200n20", "SIDEWAYS", 41, 0.4)},
+                                                   {**row("not-a-source", "UP", 42, 0.4)}])])
+        with led._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM flow_signals").fetchone()[0], 1)
+
+    def test_prune(self):
+        old = R - FLOW_KEEP_DAYS * 86400 - 600
+        led, _ = self.ledger([flow_round(0, "UP", [row("w200n20", "UP", 40, 0.42)], start=old),
+                              flow_round(1, "UP", [row("w200n20", "UP", 40, 0.42)], start=R)])
+        removed = led._prune_flow_signals(now=R + 1000)
+        self.assertEqual(removed, 1, "only the round older than the window")
+        with led._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM flow_signals").fetchone()[0], 1)
+
+    def test_compare(self):
+        # Four rounds. The flow set fires first in rounds 0-2; the 2 bp rule in 0, 1 and 3.
+        records = [
+            # 0: both, flow 100 ms earlier and right; 2 bp wrong.
+            flow_round(0, "UP", [row("w200n20", "UP", 40, 0.40, net=22.0, after=0.42, ttm=(R + 40) * 1000),
+                                 row("lead2bp", "DOWN", 40.1, 0.60, after=0.62, ttm=(R + 40) * 1000 + 100)]),
+            # 1: both, same direction, both right; flow's fill estimate fails (ask ran past the limit).
+            flow_round(1, "DOWN", [row("w200n20", "DOWN", 50, 0.30, net=-45.0, after=0.50),
+                                   row("lead2bp", "DOWN", 70, 0.35, after=0.36)]),
+            # 2: flow only, wrong.
+            flow_round(2, "UP", [row("w200n20", "DOWN", 90, 0.50, net=-18.0, after=0.50)]),
+            # 3: 2 bp only; its first signal is outside the window (10 s), the second counts.
+            flow_round(3, "DOWN", [row("lead2bp", "UP", 10, 0.50), row("lead2bp", "DOWN", 100, 0.45, after=0.45)]),
+            # 4: no winner yet: counted apart.
+            flow_round(4, None, [row("w200n20", "UP", 40, 0.40, net=30.0)]),
+        ]
+        led, _ = self.ledger(records)
+        out = led.flow_compare(since=R - 1, now=NOW)
+        self.assertTrue(out["available"])
+        self.assertEqual(out["rounds_unknown"], 1, "the round without a winner is counted apart")
+        src = {s["source"]: s for s in out["sources"]}
+        flow, lead = src["w200n20"], src["lead2bp"]
+        self.assertEqual(flow["rounds"], 3)
+        self.assertEqual(flow["won"], 2)
+        self.assertEqual(lead["rounds"], 3, "round 3's first signal was outside the window: the second counts")
+        self.assertEqual(lead["won"], 2, "rounds 1 and 3")
+        # Paper PnL a share: round 0 UP at 0.40+0.04 won, round 1 DOWN at 0.34 won, round 2 at 0.54 lost.
+        fee = lambda p: 0.07 * p * (1 - p)
+        expected = ((1 - 0.44 - fee(0.44)) + (1 - 0.34 - fee(0.34)) - (0.54 + fee(0.54))) / 3
+        self.assertAlmostEqual(flow["per_share"], expected, places=9)
+        # Fill estimate: round 1's ask after (0.50) is over the 0.34 limit.
+        self.assertEqual(flow["fill_known"], 3)
+        self.assertAlmostEqual(flow["fill_rate"], 2 / 3)
+        vs = flow["vs_2bp"]
+        self.assertEqual((vs["both"], vs["only_this"]), (2, 1))
+        # Earlier in both: round 0 by 100 ms, round 1 by 20 s (50 s against 70 s).
+        self.assertEqual(vs["earlier"], 2, "the flow set fired first in both shared rounds")
+        self.assertEqual(vs["earlier_ms_median"], 20_000, "the upper of the two (100 ms, 20 000 ms)")
+        self.assertEqual(vs["same_direction"], 1)
+        self.assertEqual(vs["this_win_rate"], 1.0, "on the rounds both took, the flow was right twice")
+        self.assertEqual(vs["lead_win_rate"], 0.5, "the 2 bp rule once")
+        self.assertEqual(vs["only_this_win_rate"], 0.0)
+        nets = {(b["from"], b["to"]): b["rounds"] for b in flow["by_net"]}
+        self.assertEqual(nets, {(15, 25): 2, (40, 60): 1}, "by |net|: 22 and 18 under 25, 45 in 40-60")
+
+    def test_gates_apply_at_read_time(self):
+        records = [flow_round(0, "UP", [row("w200n20", "UP", 40, 0.70, net=22.0),       # ask over 0.65
+                                        row("w200n20", "UP", 60, 0.40, net=21.0, band=5.0),   # outside +-4
+                                        row("w200n20", "UP", 80, 0.40, net=20.0, signals=30)]),  # wild
+                   ]
+        led, _ = self.ledger(records)
+        take = lambda **g: {s["source"]: s.get("rounds") for s in led.flow_compare(since=R - 1, now=NOW, gates=g)["sources"]}
+        self.assertEqual(take(), {"w200n20": 1}, "defaults: max ask 0.65, so the 60 s signal is the first that passes")
+        self.assertEqual(take(openBandBp=4), {"w200n20": 1}, "+-4 skips the 5 bp one; the wild one still passes")
+        self.assertEqual(take(openBandBp=4, regimePause=True), {}, "and the pause skips the wild one: nothing left")
+        self.assertEqual(take(maxAsk=0.8), {"w200n20": 1})
+        first = led.flow_compare(since=R - 1, now=NOW, gates={"maxAsk": 0.8})["sources"][0]
+        self.assertEqual(first["ask_median"], 0.70, "with the cap raised, the 40 s signal is the first")
+
+
+if __name__ == "__main__":
+    unittest.main()
