@@ -1,4 +1,4 @@
-import { LEAD_VENUES, type AssetId, type Instrument, type LeadVenue, type MarketInfo, type OrderRecord, type OrderRequest,
+import { LEAD_SIGNAL_VENUES, type AssetId, type Instrument, type LeadVenue, type MarketInfo, type OrderRecord, type OrderRequest,
   type OrderStatus, type StrategyAction, type StrategyContext, type StrategyPlugin, type TradingEvent } from "../platform/contracts.js";
 
 /** Binance lead (rule frozen 2026-10-25, E:/pm-backup/forward-binance-agg.py):
@@ -215,8 +215,8 @@ export interface BinanceLeadOptions {
 
 export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze({
   instanceId: "binance-lead", assetId: "btc", revision: "1", shares: 5, thresholdBp: 2, windowMs: 250,
-  limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_VENUES], tokyoRelay: true,
-  directVenues: [...LEAD_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, edgeSizing: false, minEdge: null, minAsk: null,
+  limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_SIGNAL_VENUES], tokyoRelay: true,
+  directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, edgeSizing: false, minEdge: null, minAsk: null,
   retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
 /** Every config field; anything else in a saved config (retired settings) is dropped. */
@@ -408,13 +408,13 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
     throw new Error("minAsk must be null or in (0, maxAsk)");
   }
   if (!Array.isArray(config.leadVenues) || !config.leadVenues.length
-    || config.leadVenues.some((venue, k) => !LEAD_VENUES.includes(venue) || config.leadVenues.indexOf(venue) !== k)) {
-    throw new Error(`leadVenues must be a non-empty list of distinct venues from ${LEAD_VENUES.join(", ")}`);
+    || config.leadVenues.some((venue, k) => !LEAD_SIGNAL_VENUES.includes(venue) || config.leadVenues.indexOf(venue) !== k)) {
+    throw new Error(`leadVenues must be a non-empty list of distinct venues from ${LEAD_SIGNAL_VENUES.join(", ")}`);
   }
   if (typeof config.tokyoRelay !== "boolean") throw new Error("tokyoRelay must be true or false");
   if (!Array.isArray(config.directVenues)
-    || config.directVenues.some((venue, k) => !LEAD_VENUES.includes(venue) || config.directVenues.indexOf(venue) !== k)) {
-    throw new Error(`directVenues must be a list of distinct venues from ${LEAD_VENUES.join(", ")}`);
+    || config.directVenues.some((venue, k) => !LEAD_SIGNAL_VENUES.includes(venue) || config.directVenues.indexOf(venue) !== k)) {
+    throw new Error(`directVenues must be a list of distinct venues from ${LEAD_SIGNAL_VENUES.join(", ")}`);
   }
   if (!finite(config.openBandBp) || config.openBandBp < 0 || config.openBandBp > 1000) {
     throw new Error("openBandBp must be in [0, 1000]");
@@ -1144,7 +1144,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
             signal.receivedAtUnix, signal.receivedAtMonoMs].every(finite)
           || (signal.signals300 !== undefined && !finite(signal.signals300))
           || (signal.vol300Bp !== undefined && !finite(signal.vol300Bp))
-          || (signal.venue !== undefined && !LEAD_VENUES.includes(signal.venue))
+          || (signal.venue !== undefined && !LEAD_SIGNAL_VENUES.includes(signal.venue))
           || (signal.line !== undefined && signal.line !== "direct" && signal.line !== "tokyo")) throw new Error("invalid persisted binance-lead stage");
         // A signal saved before venues existed was Bybit's, direct.
         signal.venue ??= "bybit"; signal.line ??= "direct";

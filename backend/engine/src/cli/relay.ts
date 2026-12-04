@@ -35,7 +35,7 @@ export function runRelay(options: { hosts: string[]; port: number; keyFile: stri
   // The key never reaches a message: only "unreadable".
   try { key = readRelayKey(options.keyFile); } catch { throw new Error("relay key file is unreadable or too short"); }
   const sender = createRelayFanout(options.hosts.map(host => ({ host, port: options.port })), key);
-  const sent: Record<LeadVenue, number> = { bybit: 0, binance: 0, okx: 0 };
+  const sent: Record<LeadVenue, number> = { bybit: 0, binance: 0, okx: 0, "binance-spot": 0 };
   const trades = runLeadTrades({ venues: LEAD_VENUES, products: leadPerpProducts("btc") }, (trade, source) => {
     sender.send(source, trade.receivedAtUnix * 1000);
     sent[trade.venue] += 1;

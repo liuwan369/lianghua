@@ -1,5 +1,6 @@
-/** Lead trades from three USDT perpetual venues (Bybit, Binance, OKX), each on
- * two kinds of line: direct WebSocket from here, and relayed from a Tokyo box
+/** Lead trades from four feeds (Bybit, Binance USD-M and OKX USDT perpetuals,
+ * plus Binance spot), each on two kinds of line: direct WebSocket from here,
+ * and relayed from a Tokyo box
  * (cli/relay.ts, which runs the same parsers and dedupe on its own direct
  * lines). Every venue has one ingest shared by all its lines: a trade is
  * delivered once, from whichever line has it first, in the venue's order, and
@@ -27,7 +28,8 @@ import type { FeedEvent } from "./index.js";
 /** One venue trade as parsed from a frame or a relay message. */
 export interface LeadTrade {
   venue: LeadVenue;
-  /** Bybit: trade id `i` (UUID). Binance: aggregate id `a`. OKX: tradeId. */
+  /** Bybit: trade id `i` (UUID). Binance perp and spot: aggregate id `a`
+   * (their id spaces are separate, so each feed dedupes on its own). OKX: tradeId. */
   id: string | number;
   /** Bybit match sequence. */
   seq?: number;
@@ -90,7 +92,8 @@ export function parseBybitFrame(raw: string, symbol: string, out: LeadTrade[]): 
 }
 
 /** Binance USD-M futures aggTrade frame (`symbol` uppercase, e.g. BTCUSDT). */
-export function parseBinanceFrame(raw: string, symbol: string, out: LeadTrade[]): void {
+export function parseBinanceFrame(raw: string, symbol: string, out: LeadTrade[],
+  venue: "binance" | "binance-spot" = "binance"): void {
   let message: { e?: unknown; s?: unknown; a?: unknown; p?: unknown; T?: unknown; q?: unknown; m?: unknown };
   try { message = JSON.parse(raw); } catch { return; }
   const id = message?.a, tradeTimeMs = message?.T, price = Number(message?.p);
@@ -99,7 +102,7 @@ export function parseBinanceFrame(raw: string, symbol: string, out: LeadTrade[])
   // `q` is the size in the base coin; `m` true when the buyer was the maker,
   // so the taker sold.
   const size = Number(message?.q);
-  out.push({ venue: "binance", id, price, tradeTimeMs,
+  out.push({ venue, id, price, tradeTimeMs,
     ...(size > 0 && size !== Infinity ? { size } : {}),
     ...(typeof message?.m === "boolean" ? { side: (message.m ? "S" : "B") as "B" | "S" } : {}) });
 }
@@ -172,7 +175,8 @@ export class VenueIngest {
   constructor(readonly venue: LeadVenue, product: string,
     private readonly onTrade: (trade: AggTrade, source: LeadTrade) => void) {
     this.parse = venue === "bybit" ? (raw, out) => parseBybitFrame(raw, product, out)
-      : venue === "binance" ? (raw, out) => parseBinanceFrame(raw, product.toUpperCase(), out)
+      : venue === "binance" || venue === "binance-spot"
+        ? (raw, out) => parseBinanceFrame(raw, product.toUpperCase(), out, venue)
         : (raw, out) => parseOkxFrame(raw, product, out);
   }
 
@@ -294,6 +298,8 @@ export const bybitTradeUrls = (): string[] => [
 /** Binance moved futures market streams under /market: the old /ws and /stream
  * paths connect but send no aggTrade (checked 2026-11-12). */
 export const binanceTradeUrls = (symbol: string): string[] => [`wss://fstream.binance.com/market/ws/${symbol}@aggTrade`];
+/** Binance spot aggTrade (same matching engine region as the perp). */
+export const binanceSpotTradeUrls = (symbol: string): string[] => [`wss://stream.binance.com:9443/ws/${symbol}@aggTrade`];
 export const okxTradeUrls = (): string[] => ["wss://ws.okx.com:8443/ws/v5/public"];
 
 function directLines(venue: LeadVenue, products: LeadPerpProducts, urls?: readonly string[]): WsLine[] {
@@ -302,6 +308,7 @@ function directLines(venue: LeadVenue, products: LeadPerpProducts, urls?: readon
     return (urls ?? bybitTradeUrls()).map(url => ({ url, subscribe }));
   }
   if (venue === "binance") return (urls ?? binanceTradeUrls(products.binance)).map(url => ({ url }));
+  if (venue === "binance-spot") return (urls ?? binanceSpotTradeUrls(products["binance-spot"])).map(url => ({ url }));
   const subscribe = JSON.stringify({ op: "subscribe", args: [{ channel: "trades", instId: products.okx }] });
   return (urls ?? okxTradeUrls()).map(url => ({ url, subscribe, ping: "ping" }));
 }

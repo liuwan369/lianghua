@@ -30,10 +30,11 @@ export function referenceVenueProducts(asset = "btc"): ReferenceVenueProducts {
   return { ...products };
 }
 
-/** The lead venues' USDT perpetuals: Bybit linear symbol, Binance USD-M stream
- * name (lowercase), OKX swap instId. */
-export interface LeadPerpProducts { bybit: string; binance: string; okx: string }
+/** The lead venues' products: Bybit linear symbol, Binance USD-M stream name
+ * (lowercase), OKX swap instId, and Binance spot stream name (lowercase). */
+export interface LeadPerpProducts { bybit: string; binance: string; okx: string; "binance-spot": string }
 export function leadPerpProducts(asset = "btc"): LeadPerpProducts {
   const products = referenceVenueProducts(asset);
-  return { bybit: products.bybit, binance: products.binance, okx: `${products.okx}-SWAP` };
+  return { bybit: products.bybit, binance: products.binance, okx: `${products.okx}-SWAP`,
+    "binance-spot": products.binance };
 }

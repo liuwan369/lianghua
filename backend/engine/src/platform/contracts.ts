@@ -123,9 +123,17 @@ export interface OrderRequest {
 }
 /** Lead trade venues (USDT perpetuals) and the two lines each arrives on:
  * direct WebSocket here, or relayed from Tokyo. */
-export type LeadVenue = "bybit" | "binance" | "okx";
+export type LeadVenue = "bybit" | "binance" | "okx" | "binance-spot";
 export type LeadLine = "direct" | "tokyo";
-export const LEAD_VENUES: readonly LeadVenue[] = ["bybit", "binance", "okx"];
+/** binance-spot is Binance spot BTCUSDT. It is a feed the relay carries so a
+ * reader can measure taker flow across more of the market (a tenth of the
+ * perp volume, but it lifts a taker-flow rule about 9 % over 40 days:
+ * lead-signal results/venue-count.md; Bybit and OKX spot are too small to add
+ * anything). It is NOT one of the 2 bp signal venues: the live strategy runs
+ * its detectors on LEAD_SIGNAL_VENUES. */
+export const LEAD_VENUES: readonly LeadVenue[] = ["bybit", "binance", "okx", "binance-spot"];
+/** The venues a 2 bp detector may run on (the USDT perpetuals). */
+export const LEAD_SIGNAL_VENUES: readonly LeadVenue[] = ["bybit", "binance", "okx"];
 export type OrderStatus = "SUBMITTING" | "OPEN" | "PARTIAL" | "FILLED" | "CANCELLED" | "REJECTED" | "UNKNOWN";
 export type VenueOrderStatus = "live" | "matched" | "delayed" | "unmatched" | "canceled" | "cancelled" | "expired";
 export type VenueStateSource = "http_ack" | "user_ws" | "account_read";
