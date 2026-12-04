@@ -7,8 +7,13 @@
  * the delivered trades (leadSignalFeed).
  *
  * Relay message (one per trade, UDP twice + one TCP line):
- *   venue|id|seq|tradeTimeMs|price|tokyoRecvMs|mac
- * mac = first 16 hex chars of HMAC-SHA256(key, everything before the last `|`). */
+ *   venue|id|seq|tradeTimeMs|price|tokyoRecvMs|size|side|mac
+ * mac = first 16 hex chars of HMAC-SHA256(key, everything before the last `|`).
+ * size is the taker's size in the base coin (BTC; OKX sends contracts of
+ * OKX_CONTRACT_BTC, converted here) and side is B when the taker bought, S
+ * when it sold, so a reader can measure taker flow. A relay older than these
+ * two fields sends six and they arrive undefined: decodeRelay takes both
+ * lengths, and the detectors never read them. */
 import { createHmac, createSecretKey, type KeyObject } from "node:crypto";
 import dgram from "node:dgram";
 import { readFileSync } from "node:fs";
@@ -28,6 +33,10 @@ export interface LeadTrade {
   seq?: number;
   price: number;
   tradeTimeMs: number;
+  /** Taker size in the base coin (BTC). Absent on an older relay line. */
+  size?: number;
+  /** Which way the taker went: B bought, S sold. Absent on an older relay line. */
+  side?: "B" | "S";
 }
 /** A relayed trade with the Tokyo receive time (ms). */
 export type RelayTrade = LeadTrade & { tokyoRecvMs: number };
@@ -50,6 +59,12 @@ const MAX_ID_JUMP = 1_000_000;
 const ID_JUMP_WINDOW_MS = 60_000;
 /** Delivered trades remembered per venue to time the other line's copy. */
 const RECENT = 4096;
+/** OKX BTC-USDT-SWAP trades are in contracts of 0.01 BTC (public/instruments
+ * ctVal, checked 2026-12-04): sizes are converted so the three venues add up. */
+export const OKX_CONTRACT_BTC = 0.01;
+/** A taker size above this is a bad field, not a trade (BTC perps print in
+ * fractions of a coin; the largest single print seen in 40 days is ~200). */
+const MAX_TRADE_SIZE = 10_000;
 const MAC_HEX = 16;
 /** A relay line is ~80 bytes; anything longer is not ours. */
 const MAX_RELAY_LINE = 512;
@@ -66,18 +81,27 @@ export function parseBybitFrame(raw: string, symbol: string, out: LeadTrade[]): 
     const id = item?.i, seq = item?.seq, tradeTimeMs = item?.T, price = Number(item?.p);
     if (typeof id !== "string" || !id || typeof seq !== "number" || !Number.isFinite(seq) || typeof tradeTimeMs !== "number"
       || !(price > 0) || price === Infinity || item?.s !== symbol) continue;
-    out.push({ venue: "bybit", id, seq, price, tradeTimeMs });
+    // `S` is the taker's side ("Buy"/"Sell"); `v` its size in the base coin.
+    const size = Number(item?.v);
+    out.push({ venue: "bybit", id, seq, price, tradeTimeMs,
+      ...(size > 0 && size !== Infinity ? { size } : {}),
+      ...(item?.S === "Buy" ? { side: "B" as const } : item?.S === "Sell" ? { side: "S" as const } : {}) });
   }
 }
 
 /** Binance USD-M futures aggTrade frame (`symbol` uppercase, e.g. BTCUSDT). */
 export function parseBinanceFrame(raw: string, symbol: string, out: LeadTrade[]): void {
-  let message: { e?: unknown; s?: unknown; a?: unknown; p?: unknown; T?: unknown };
+  let message: { e?: unknown; s?: unknown; a?: unknown; p?: unknown; T?: unknown; q?: unknown; m?: unknown };
   try { message = JSON.parse(raw); } catch { return; }
   const id = message?.a, tradeTimeMs = message?.T, price = Number(message?.p);
   if (message?.e !== "aggTrade" || message.s !== symbol || typeof id !== "number" || !Number.isSafeInteger(id) || id < 0
     || typeof tradeTimeMs !== "number" || !(price > 0) || price === Infinity) return;
-  out.push({ venue: "binance", id, price, tradeTimeMs });
+  // `q` is the size in the base coin; `m` true when the buyer was the maker,
+  // so the taker sold.
+  const size = Number(message?.q);
+  out.push({ venue: "binance", id, price, tradeTimeMs,
+    ...(size > 0 && size !== Infinity ? { size } : {}),
+    ...(typeof message?.m === "boolean" ? { side: (message.m ? "S" : "B") as "B" | "S" } : {}) });
 }
 
 /** OKX v5 public `trades` frame; "pong" and subscribe acks carry no trades.
@@ -93,7 +117,11 @@ export function parseOkxFrame(raw: string, instId: string, out: LeadTrade[]): vo
     const id = Number(tradeId), tradeTimeMs = Number(ts), price = Number(item?.px);
     if (typeof tradeId !== "string" || !tradeId || !Number.isSafeInteger(id) || id < 0 || typeof ts !== "string"
       || !Number.isFinite(tradeTimeMs) || !(price > 0) || price === Infinity || item?.instId !== instId) continue;
-    out.push({ venue: "okx", id, price, tradeTimeMs });
+    // `sz` is in contracts (OKX_CONTRACT_BTC each); `side` is the taker's.
+    const contracts = Number(item?.sz);
+    out.push({ venue: "okx", id, price, tradeTimeMs,
+      ...(contracts > 0 && contracts !== Infinity ? { size: contracts * OKX_CONTRACT_BTC } : {}),
+      ...(item?.side === "buy" ? { side: "B" as const } : item?.side === "sell" ? { side: "S" as const } : {}) });
   }
   if (out.length - first > 1) {
     const mine = out.splice(first).sort((a, b) => (a.id as number) - (b.id as number));
@@ -213,6 +241,8 @@ export class VenueIngest {
     this.remember(trade.id, index, receivedAtMonoMs);
     const delivered: AggTrade = { venue: this.venue, id, price: trade.price, tradeTimeMs: t, line, receivedAtUnix, receivedAtMonoMs };
     if (relayRecvMs !== undefined) delivered.relayRecvMs = relayRecvMs;
+    if (trade.size !== undefined) delivered.size = trade.size;
+    if (trade.side !== undefined) delivered.side = trade.side;
     this.onTrade(delivered, trade);
     return 2;
   }
@@ -366,7 +396,9 @@ const macOf = (key: KeyObject, body: string): string => createHmac("sha256", key
 
 /** One relay message for a trade (no newline). */
 export function encodeRelay(key: KeyObject, trade: LeadTrade, tokyoRecvMs: number): string {
-  const body = `${trade.venue}|${trade.id}|${trade.seq ?? ""}|${trade.tradeTimeMs}|${trade.price}|${tokyoRecvMs}`;
+  const size = trade.size !== undefined && trade.size > 0 && trade.size <= MAX_TRADE_SIZE ? trade.size : "";
+  const body = `${trade.venue}|${trade.id}|${trade.seq ?? ""}|${trade.tradeTimeMs}|${trade.price}|${tokyoRecvMs}`
+    + `|${size}|${trade.side ?? ""}`;
   return `${body}|${macOf(key, body)}`;
 }
 
@@ -384,22 +416,32 @@ export function decodeRelay(text: string, key: KeyObject): RelayTrade | typeof R
   for (let k = 0; k < MAC_HEX; k += 1) diff |= mac.charCodeAt(k) ^ text.charCodeAt(bar + 1 + k);
   if (diff !== 0) return RELAY_BAD_MAC;
   const parts = body.split("|");
-  if (parts.length !== 6) return RELAY_BAD_FORMAT;
-  const [venue, idText, seqText, timeText, priceText, recvText] = parts as [string, string, string, string, string, string];
-  if (!VENUE_SET.has(venue) || !idText) return RELAY_BAD_FORMAT;
+  // Six fields: a relay from before size and side. Eight: with them.
+  if (parts.length !== 6 && parts.length !== 8) return RELAY_BAD_FORMAT;
+  const [venue, idText, seqText, timeText, priceText, recvText, sizeText, sideText] = parts as string[];
+  if (!VENUE_SET.has(venue!) || !idText) return RELAY_BAD_FORMAT;
   const tradeTimeMs = Number(timeText), price = Number(priceText), tokyoRecvMs = Number(recvText);
   if (!timeText || !Number.isFinite(tradeTimeMs) || !(price > 0) || price === Infinity || !recvText || !Number.isFinite(tokyoRecvMs)) {
     return RELAY_BAD_FORMAT;
   }
   const seq = seqText ? Number(seqText) : undefined;
   if (seq !== undefined && !Number.isFinite(seq)) return RELAY_BAD_FORMAT;
+  // An empty size or side is a trade whose frame lacked it, not a bad message.
+  let size: number | undefined;
+  if (sizeText) {
+    size = Number(sizeText);
+    if (!(size > 0) || size > MAX_TRADE_SIZE) return RELAY_BAD_FORMAT;
+  }
+  if (sideText !== undefined && sideText !== "" && sideText !== "B" && sideText !== "S") return RELAY_BAD_FORMAT;
+  const side: "B" | "S" | undefined = sideText === "B" ? "B" : sideText === "S" ? "S" : undefined;
+  const extra = { ...(size !== undefined ? { size } : {}), ...(side !== undefined ? { side } : {}) };
   if (venue === "bybit") {
     if (seq === undefined) return RELAY_BAD_FORMAT;
-    return { venue, id: idText, seq, price, tradeTimeMs, tokyoRecvMs };
+    return { venue, id: idText, seq, price, tradeTimeMs, tokyoRecvMs, ...extra };
   }
   const id = Number(idText);
   if (!Number.isSafeInteger(id) || id < 0) return RELAY_BAD_FORMAT;
-  return { venue: venue as LeadVenue, id, price, tradeTimeMs, tokyoRecvMs };
+  return { venue: venue as LeadVenue, id, price, tradeTimeMs, tokyoRecvMs, ...extra };
 }
 
 // --- relay listener (Ireland) ---

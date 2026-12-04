@@ -17,6 +17,10 @@ export interface AggTrade {
   line: LeadLine;
   /** Tokyo relay receive time (ms), for a relayed trade. */
   relayRecvMs?: number;
+  /** Taker size in the base coin (BTC), when the line carried it. */
+  size?: number;
+  /** Which way the taker went: B bought, S sold, when the line carried it. */
+  side?: "B" | "S";
   /** Local wall clock when the frame reached us (seconds). */
   receivedAtUnix: number;
   receivedAtMonoMs: number;
