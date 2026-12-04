@@ -4,7 +4,8 @@
 //  1  a taker buy adds, a taker sell subtracts; the net fires at the threshold
 //  2  trades older than the window leave it, so a stale burst does not fire
 //  3  the same direction waits out the cooldown; the other direction may fire
-//  4  the three venues' sizes add up (BTC on all three)
+//  4  all four feeds' sizes add up (BTC on all four, Binance spot included);
+//     an unknown venue is counted, not rejected (the relay may add a feed)
 //  5  a trade without size or side is ignored, not counted as zero
 //  6  a trade before the window's start is dropped (it would change a reported net)
 //  7  the threshold floor and the window bound are enforced
@@ -59,19 +60,41 @@ const trade = (ms, size, side, venue = "bybit", id = `${venue}-${ms}-${size}`) =
   assert.equal(d.push(trade(T0, 20, "B"))?.direction, "UP");
   assert.equal(d.push(trade(T0 + 10, 20, "B")), undefined, "same direction inside the cooldown");
   assert.equal(d.push(trade(T0 + COOLDOWN_MS - 1, 20, "B")), undefined, "still inside");
-  // A big sell flips the net past -20 and fires DOWN even inside UP's cooldown.
+  // A big sell takes the window's net to -40 (+20 +20 +20 -100) and fires DOWN
+  // even inside UP's cooldown.
   assert.equal(d.push(trade(T0 + 500, 100, "S"))?.direction, "DOWN", "the other direction is free");
-  assert.equal(d.push(trade(T0 + 1200, 60, "B"))?.direction, "UP", "UP again after the cooldown");
+}
+// past the cooldown the same direction fires again, once the window's net is back.
+{
+  const d = new FlowSignalDetector({ windowMs: 1000, minNetBtc: 20 });
+  assert.equal(d.push(trade(T0, 20, "B"))?.direction, "UP", "fires at T0");
+  // At T0+1100 the first buy has left the 1000 ms window, so this 20 is the net.
+  assert.equal(d.push(trade(T0 + 1100, 20, "B"))?.direction, "UP", "fires again past the cooldown");
 }
 
-// 4 the three venues add up.
+// 4 all four feeds add up; Binance spot is a feed of its own.
 {
   const d = new FlowSignalDetector({ windowMs: 500, minNetBtc: 20 });
   d.push(trade(T0, 8, "B", "bybit"));
   d.push(trade(T0 + 1, 7, "B", "binance"));
-  const up = d.push(trade(T0 + 2, 5, "B", "okx"));
-  assert.equal(up?.direction, "UP", "8 + 7 + 5 = 20 across venues");
-  assert.equal(up.venue, "okx", "the venue of the completing trade");
+  d.push(trade(T0 + 2, 3, "B", "okx"));
+  const up = d.push(trade(T0 + 3, 2, "B", "binance-spot"));
+  assert.equal(up?.direction, "UP", "8 + 7 + 3 + 2 = 20 across the four feeds");
+  assert.equal(up.venue, "binance-spot", "the feed of the completing trade");
+}
+// Binance futures and spot keep separate trade ids: the same id on both feeds
+// is two trades, so both count (the relay deduplicates each feed on its own).
+{
+  const d = new FlowSignalDetector({ windowMs: 500, minNetBtc: 20 });
+  d.push({ venue: "binance", id: 12345, price: 60000, tradeTimeMs: T0, size: 11, side: "B" });
+  const up = d.push({ venue: "binance-spot", id: 12345, price: 60000, tradeTimeMs: T0 + 1, size: 9, side: "B" });
+  assert.equal(up?.direction, "UP", "11 + 9 = 20: the shared id is not a duplicate here");
+}
+// An unknown venue (a feed added later) is counted, never rejected.
+{
+  const d = new FlowSignalDetector({ windowMs: 500, minNetBtc: 20 });
+  const up = d.push({ venue: "some-new-feed", id: "n1", price: 60000, tradeTimeMs: T0, size: 20, side: "B" });
+  assert.equal(up?.direction, "UP", "an unknown venue still counts toward the net");
 }
 
 // 5 a trade without size or side is ignored.

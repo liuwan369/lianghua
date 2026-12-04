@@ -1,0 +1,179 @@
+// Taker-flow recorder (user 2026-12-04): runs the flow sets beside the live
+// 2 bp rule, records every signal, places nothing.
+//
+//  1  a flow signal is recorded with the round, both clocks, the ask, the net
+//  2  NOTHING is filtered: a signal outside 30..265 s, outside the open band,
+//     with an ask out of range, in a wild market or with a negative edge is
+//     still recorded, with those measures on the row (the console re-filters)
+//  3  the 2 bp rule's signal is recorded on the same terms, same clock
+//  4  the ask is sampled again ASK_AFTER_MS later (the fill estimate)
+//  5  three-feed sets ignore Binance spot; four-feed sets count it
+//  6  a round's rows leave on take(); memory does not grow with the run
+//  7  a round's rows are capped, and the round says it was capped
+//  8  no round at that time: nothing recorded, no throw
+//
+//   node scripts/regress/flow-shadow.mjs
+import assert from "node:assert/strict";
+import { FlowShadowRecorder, ASK_AFTER_MS, MAX_ROWS_PER_ROUND, FLOW_SETS } from "../../dist/live/feeds/flow-shadow.js";
+
+const R = 1_800_000_000;            // round start (unix s)
+const T = R * 1000;                 // ms
+const ROUND = { marketId: "0xm", roundId: String(R), startsAt: R, endsAt: R + 300 };
+
+function harness({ asks = { upAsk: 0.42, downAsk: 0.60 }, sets } = {}) {
+  let current = ROUND;
+  let book = asks;
+  const context = {
+    roundAt: (ts) => (current && current.startsAt <= ts && ts < current.endsAt ? current : undefined),
+    asksFor: () => book,
+    edgeFor: ({ ask, vol300Bp }) => (ask === undefined || vol300Bp === undefined
+      ? undefined : { fair: 0.5, edge: Number((0.5 - ask - 0.02).toFixed(4)) }),
+  };
+  const rec = new FlowShadowRecorder(context, sets);
+  const trade = (msOffset, size, side, venue = "bybit") =>
+    rec.onTrade({ venue, id: `${venue}-${msOffset}-${size}`, price: 60000, tradeTimeMs: T + msOffset, size, side },
+      R + msOffset / 1000);
+  return { rec, trade, setBook: (next) => { book = next; }, setRound: (next) => { current = next; } };
+}
+
+const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20, spot: false }];
+
+// 1 a flow signal is recorded with everything the console needs.
+{
+  const h = harness({ sets: ONE });
+  h.trade(40_000, 12, "B");
+  h.trade(40_050, 8, "B");
+  const [round] = h.rec.take(R + 301);
+  assert.equal(round.rows.length, 1, "one signal");
+  const row = round.rows[0];
+  assert.equal(row.source, "w200n20");
+  assert.equal(row.direction, "UP");
+  assert.equal(row.roundId, String(R));
+  assert.equal(row.tradeTimeMs, T + 40_050, "venue trade time: the shared clock");
+  assert.equal(row.receivedAtUnix, R + 40.05, "our receive time, kept separately");
+  assert.equal(row.secSinceOpen, 40.05);
+  assert.equal(row.ask, 0.42, "the signal side's ask");
+  assert.equal(row.otherAsk, 0.60);
+  assert.equal(row.netBtc, 20);
+  assert.equal(row.windowTrades, 2);
+}
+
+// 2 nothing is filtered: every gate's measure is recorded, the row stays.
+{
+  const h = harness({ sets: ONE, asks: { upAsk: 0.90, downAsk: 0.09 } });   // ask far outside 0.10..0.65
+  h.trade(5_000, 20, "B");                                                   // 5 s: before the 30 s gate
+  h.trade(290_000, 20, "B");                                                 // 290 s: after the 265 s gate
+  const [round] = h.rec.take(R + 301);
+  assert.equal(round.rows.length, 2, "both recorded: the window gate is not applied here");
+  assert.deepEqual(round.rows.map(r => r.secSinceOpen), [5, 290]);
+  assert.equal(round.rows[0].ask, 0.90, "an ask over the live cap is recorded, not dropped");
+}
+// the 2 bp rule's wild-market and band measures ride along, unfiltered.
+{
+  // An expensive ask (0.56) makes the harness's edge 0.5 - 0.56 - 0.02 negative.
+  const h = harness({ sets: ONE, asks: { upAsk: 0.56, downAsk: 0.45 } });
+  h.rec.onLeadSignal({ direction: "UP", price: 60030, refPrice: 60000, moveBp: 5.0, venue: "binance",
+    line: "tokyo", tradeId: 1, tradeTimeMs: T + 60_000, receivedAtUnix: R + 60.1, receivedAtMonoMs: 1,
+    openMean60: 60000, signals300: 400, vol300Bp: 3.5 });
+  const [round] = h.rec.take(R + 301);
+  const row = round.rows[0];
+  assert.equal(row.source, "lead2bp");
+  assert.equal(row.signals300, 400, "a wild market is recorded, not skipped");
+  assert.equal(row.vol300Bp, 3.5);
+  assert.equal(row.bandBp, 5.0, "5 bp past the open line: recorded even though +-4 would drop it");
+  assert.equal(row.edge, -0.08, "a negative edge is recorded, not skipped");
+  assert.equal(row.fair, 0.5);
+  assert.equal(row.moveBp, 5.0);
+}
+
+// 3 both sources share the venue trade clock, with local time kept apart.
+{
+  const h = harness({ sets: ONE });
+  h.trade(50_000, 20, "B");
+  h.rec.onLeadSignal({ direction: "DOWN", price: 59970, refPrice: 60000, moveBp: -5, venue: "okx", line: "direct",
+    tradeId: 2, tradeTimeMs: T + 50_100, receivedAtUnix: R + 50.3, receivedAtMonoMs: 1, openMean60: 60000 });
+  const [round] = h.rec.take(R + 301);
+  const [flow, lead] = round.rows;
+  assert.ok(flow.tradeTimeMs < lead.tradeTimeMs, "ordered by the venue clock");
+  assert.ok(Math.abs(lead.receivedAtUnix - lead.tradeTimeMs / 1000 - 0.2) < 1e-6,
+    "relay delivery is visible, not mixed in");
+}
+
+// 4 the ask is sampled again ASK_AFTER_MS later.
+{
+  const h = harness({ sets: ONE });
+  h.trade(70_000, 20, "B");
+  h.setBook({ upAsk: 0.51, downAsk: 0.51 });
+  h.trade(70_000 + ASK_AFTER_MS - 1, 0.1, "B");      // not due yet
+  let rows = h.rec.stats();
+  assert.equal(rows.pending, 1, "still waiting");
+  h.trade(70_000 + ASK_AFTER_MS, 0.1, "B");          // due
+  const [round] = h.rec.take(R + 301);
+  const row = round.rows[0];
+  assert.equal(row.askAfter, 0.51, `the ask ${ASK_AFTER_MS} ms later`);
+  assert.equal(row.ask, 0.42, "the signal's own ask is unchanged");
+}
+
+// 5 three-feed sets ignore Binance spot; four-feed sets count it.
+{
+  const h = harness({ sets: [{ id: "three", windowMs: 500, minNetBtc: 20, spot: false },
+                             { id: "four", windowMs: 500, minNetBtc: 20, spot: true }] });
+  h.trade(80_000, 12, "B", "bybit");
+  h.trade(80_010, 8, "B", "binance-spot");
+  const [round] = h.rec.take(R + 301);
+  assert.deepEqual(round.rows.map(r => r.source), ["four"], "only the four-feed set reached 20");
+  assert.equal(round.rows[0].netBtc, 20);
+}
+
+// 6 rounds leave on take(): memory does not grow with the run.
+{
+  const h = harness({ sets: ONE });
+  for (let k = 0; k < 20; k += 1) {
+    h.setRound({ marketId: `0xm${k}`, roundId: String(R + 300 * k), startsAt: R + 300 * k, endsAt: R + 300 * k + 300 });
+    h.trade(300_000 * k + 40_000, 20, "B");
+    const done = h.rec.take(R + 300 * k + 301);
+    assert.equal(done.length <= 1, true);
+  }
+  const stats = h.rec.stats();
+  assert.ok(stats.rounds <= 1, `only the open round is held: ${stats.rounds}`);
+  assert.ok(stats.pending <= 1, `pending samples bounded: ${stats.pending}`);
+}
+
+// 7 a round's rows are capped and the round says so.
+{
+  // Eight sets with the same gate, so one burst records eight rows and the cap
+  // is reached well inside the round's 300 s (a burst needs 1.1 s for the
+  // cooldown, so one set alone could not fill it).
+  const many = Array.from({ length: 8 }, (_, k) => ({ id: `s${k}`, windowMs: 500, minNetBtc: 20, spot: false }));
+  const h = harness({ sets: many });
+  for (let k = 0; k < 60; k += 1) {
+    h.trade(40_000 + k * 1100, 20, "B");          // 60 bursts x 8 sets = 480 rows
+  }
+  const stats = h.rec.stats();
+  assert.equal(stats.capped, 1, "the round is marked capped");
+  assert.ok(stats.droppedRows >= 20, `dropped rows counted: ${stats.droppedRows}`);
+  const [round] = h.rec.take(R + 100_000);
+  assert.equal(round.rows.length, MAX_ROWS_PER_ROUND, "never more than the cap");
+}
+
+// 8 outside a round: nothing recorded, no throw.
+{
+  const h = harness({ sets: ONE });
+  h.setRound(undefined);
+  h.trade(40_000, 20, "B");
+  h.rec.onLeadSignal({ direction: "UP", price: 60030, refPrice: 60000, moveBp: 5, venue: "bybit", line: "direct",
+    tradeId: 9, tradeTimeMs: T + 40_000, receivedAtUnix: R + 40, receivedAtMonoMs: 1 });
+  assert.deepEqual(h.rec.take(R + 301), [], "no round, no rows");
+  assert.equal(h.rec.stats().rows, 0);
+}
+
+// The shipped sets: ids unique, thresholds at or above the floor, windows bounded.
+{
+  assert.equal(new Set(FLOW_SETS.map(s => s.id)).size, FLOW_SETS.length, "ids are unique");
+  for (const set of FLOW_SETS) {
+    assert.ok(set.minNetBtc >= 15, `${set.id} is at or above the 15 BTC floor`);
+    assert.ok(set.windowMs > 0 && set.windowMs <= 2000, `${set.id} window ${set.windowMs}`);
+  }
+}
+
+console.log("flow-shadow OK");
