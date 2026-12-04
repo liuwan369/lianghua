@@ -1302,8 +1302,15 @@ class Ledger:
         # The round's official winner (Gamma), or null when it was not known
         # in time: unknown is never counted as a loss.
         winner = record.get("winner") if record.get("winner") in ("UP", "DOWN") else None
+        # Since 12-05 a round comes in parts of up to 100 rows (seq_base = the
+        # first row's index); a part replaces only its own rows. A line
+        # without parts (before 12-05) is the whole round.
+        base = record.get("seq_base")
+        parted = isinstance(base, int) and not isinstance(base, bool) and 0 <= base < 100000 \
+            and isinstance(record.get("parts"), int) and not isinstance(record.get("parts"), bool)
+        base = base if parted else 0
         values = []
-        for seq, row in enumerate(rows[:2000]):
+        for seq, row in enumerate(rows[:2000], start=base):
             if not isinstance(row, dict):
                 continue
             source, direction = row.get("source"), row.get("direction")
@@ -1316,7 +1323,14 @@ class Ledger:
                            int(window) if window is not None else None,
                            *(_number(row.get(k)) for k in ("move_bp", "ask", "other_ask", "band_bp", "signals300",
                                                            "vol300_bp", "fair", "edge", "ask_after")), capped, winner))
-        db.execute("DELETE FROM flow_signals WHERE run_id=? AND market_id=?", (run_id, market_id))
+        if parted:
+            # The round's earlier writing, whole or in parts: this part's range,
+            # and on part 0 everything past the round's new row count too.
+            end = base + len(rows) if record.get("part") != 0 else 1 << 30
+            db.execute("DELETE FROM flow_signals WHERE run_id=? AND market_id=? AND seq>=? AND seq<?",
+                       (run_id, market_id, base, end))
+        else:
+            db.execute("DELETE FROM flow_signals WHERE run_id=? AND market_id=?", (run_id, market_id))
         db.executemany("INSERT INTO flow_signals VALUES(" + ",".join("?" * 24) + ")", values)
         return bool(values)
 

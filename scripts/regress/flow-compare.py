@@ -77,6 +77,34 @@ class FlowCompare(unittest.TestCase):
         with led._connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM flow_signals").fetchone()[0], 1)
 
+    def test_parts(self):
+        # 12-05: a round in parts of up to 100 rows. Each part adds its own rows;
+        # writing the round again replaces them, and a shorter rewrite drops the rest.
+        def part(k, rows, base, parts, winner="UP", suffix=""):
+            line = flow_round(0, winner, rows)
+            line.update(part=k, parts=parts, seq_base=base, event_id=f"lead_flow_round:0xm0{':' + str(k) if k else ''}{suffix}")
+            return line
+        first = [row("w200n20", "UP", 40 + i, 0.42, net=21.0) for i in range(100)]
+        second = [row("lead2bp", "DOWN", 60, 0.55)]
+        led, journal = self.ledger([part(0, first, 0, 2), part(1, second, 100, 2)])
+        with led._connect() as db:
+            self.assertEqual(tuple(db.execute("SELECT COUNT(*), MIN(seq), MAX(seq) FROM flow_signals").fetchone()), (101, 0, 100))
+        out = {s["source"]: s["rounds"] for s in led.flow_compare(since=R - 1, now=NOW)["sources"]}
+        self.assertEqual(out, {"w200n20": 1, "lead2bp": 1}, "both parts count as one round")
+        # Written again in parts (a restart): same rows, not doubled.
+        with journal.open("a") as fh:
+            fh.write(json.dumps(part(0, first, 0, 2, suffix=":again")) + "\n")
+            fh.write(json.dumps(part(1, second, 100, 2, suffix=":again")) + "\n")
+        led.ingest("run1")
+        with led._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM flow_signals").fetchone()[0], 101)
+        # Rewritten shorter, in one part: part 0 drops the old part 1's rows.
+        with journal.open("a") as fh:
+            fh.write(json.dumps(part(0, first[:3], 0, 1, suffix=":short")) + "\n")
+        led.ingest("run1")
+        with led._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM flow_signals").fetchone()[0], 3)
+
     def test_bad_rows_are_skipped(self):
         led, _ = self.ledger([flow_round(0, "UP", [row("w200n20", "UP", 40, 0.42),
                                                    {**row("w200n20", "SIDEWAYS", 41, 0.4)},

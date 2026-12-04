@@ -836,6 +836,25 @@ export function createLeadRetryShadowLog(rounds: () => readonly Readonly<LeadRou
  * lead_flow_round:<marketId>. One line a round, not one a signal, keeps the
  * journal small (~300 lines a day). Rounds that ended before the run started
  * are never written. */
+/** Rows per lead_flow_round line (2026-12-05): ~400 bytes a row, so a line
+ * stays near 40 KB. A wild round (7 sources at their 200-row cap) was one
+ * 556 KB line, over the console's 256 KB read budget and half the journal's
+ * 1 MB buffer. */
+export const FLOW_ROWS_PER_LINE = 100;
+
+/** A round's flow rows as journal lines of at most FLOW_ROWS_PER_LINE rows:
+ * part / parts / seq_base (the first row's index in the round), part 0 under
+ * the old id lead_flow_round:<marketId>, the rest :<part>. */
+export function leadFlowRoundLines(round: FlowShadowRound, capped: boolean,
+  winner: "UP" | "DOWN" | null): { fields: Record<string, unknown>; eventId: string }[] {
+  const parts = Math.max(1, Math.ceil(round.rows.length / FLOW_ROWS_PER_LINE));
+  return Array.from({ length: parts }, (_, part) => ({
+    fields: { ...leadFlowRoundFields({ ...round, rows: round.rows.slice(part * FLOW_ROWS_PER_LINE, (part + 1) * FLOW_ROWS_PER_LINE) },
+      capped, winner), part, parts, seq_base: part * FLOW_ROWS_PER_LINE },
+    eventId: part ? `lead_flow_round:${round.marketId}:${part}` : `lead_flow_round:${round.marketId}`,
+  }));
+}
+
 export function leadFlowRoundFields(round: FlowShadowRound, capped: boolean,
   winner: "UP" | "DOWN" | null = null): Record<string, unknown> {
   return { market_id: round.marketId, round_id: round.roundId, round_start: round.startsAt, round_end: round.endsAt,
@@ -912,6 +931,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
   let leadOrders: ReturnType<typeof createLeadOrderLog> | undefined;
   let flowRecorder: FlowShadowRecorder | undefined;
   let flowResultQueue: FlowResultQueue | undefined;
+  let flowLinesSkipped = 0;
   let syncDetector: ((config: Readonly<BinanceLeadConfig>) => void) | undefined;
   let strategyConfig = options.strategyConfigFile ? readStrategyConfig(options.strategyConfigFile) : undefined;
   if (strategyConfig) {
@@ -1142,7 +1162,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       leadRelay: leadFeed ? leadFeed.relay : null, leadDirect: leadFeed ? leadFeed.direct : null,
       leadLines: leadFeed?.stats() ?? null,
       leadFlow: flowRecorder ? { ...flowRecorder.stats(), flowOnly: leadFeed?.flowOnly ?? [],
-        awaitingResult: flowResultQueue?.size ?? 0 } : null });
+        awaitingResult: flowResultQueue?.size ?? 0, linesSkipped: flowLinesSkipped } : null });
     journal?.write("platform_status", { runtime });
     const reason = signalReason ?? null, printedAtMs = Date.now();
     if (!statusStdoutDue(lastStdoutStatus, status, reason, printedAtMs)) return;
@@ -1223,9 +1243,15 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       flowRecorder = flow;
       const flowStartedAt = Date.now() / 1000;
       const flowResults = flow ? new FlowResultQueue(marketId => gammaMarketRow(marketId),
-        (round, winner) => journal?.write("lead_flow_round",
-          { ...leadFlowRoundFields(round, round.capped, winner), engine_ts: Date.now() / 1000 },
-          `lead_flow_round:${round.marketId}`)) : undefined;
+        (round, winner) => {
+          // Optional data: a line the journal has no room for is skipped
+          // (counted), never one that fails the journal and stops trading.
+          for (const line of leadFlowRoundLines(round, round.capped, winner)) {
+            const fields = { ...line.fields, engine_ts: Date.now() / 1000 };
+            if (journal?.fits(JSON.stringify(fields).length + 256)) journal.write("lead_flow_round", fields, line.eventId);
+            else flowLinesSkipped += 1;
+          }
+        }) : undefined;
       flowResultQueue = flowResults;
       // Every venue's detector runs the running round's parameters (frozen
       // 10 s before its open), the saved ones between rounds. A hot reload or a

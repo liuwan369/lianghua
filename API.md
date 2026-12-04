@@ -171,7 +171,7 @@
    by_net: [{from, to, rounds, won, win_rate, per_share, …}]}]}   // 净量 15~25、25~40、40~60、60 以上，只有成交流各组有
 ```
 
-journal 的 `lead_flow_round`（`cli/platform.ts leadFlowRoundFields`，每场一行，`event_id = lead_flow_round:<marketId>`）：`market_id, round_id, round_start, round_end, winner`（`UP`/`DOWN`，30 分钟没拿到官方结果为 null）`, capped`（有来源到了每场 200 条的上限）`, rows[]`；每行 `source, direction, trade_time_ms, received_at, sec_since_open, venue, lead_price, net_btc, window_trades, move_bp, ask, other_ask, band_bp, signals300, vol300_bp, fair, edge, ask_after, ask_after_at_ms`。
+journal 的 `lead_flow_round`（`cli/platform.ts leadFlowRoundLines`，每场按每 100 行一条分开写，`event_id = lead_flow_round:<marketId>`，第 2 条起加 `:<part>`）：`market_id, round_id, round_start, round_end, winner`（`UP`/`DOWN`，30 分钟没拿到官方结果为 null）`, capped`（有来源到了每场 200 条的上限）`, part, parts, seq_base`（这一条第一行在整场里的序号；12-04 的旧行没有这三个字段，是整场一条）`, rows[]`；journal 缓冲区剩不到一半时这一条跳过不写（运行快照 `lead_flow.linesSkipped` 计数），不会因为它停引擎；每行 `source, direction, trade_time_ms, received_at, sec_since_open, venue, lead_price, net_btc, window_trades, move_bp, ask, other_ask, band_bp, signals300, vol300_bp, fair, edge, ask_after, ask_after_at_ms`。
 
 #### `/api/accounts`
 
