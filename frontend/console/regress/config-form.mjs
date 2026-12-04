@@ -33,11 +33,12 @@ const S = window.PolySettings;
 
 // strategy_config.py default_config() keys.
 const SERVER_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues", "tokyoRelay",
-  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
+  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc", "flowLive", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
   "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"].sort();
 const published = { assetId: "btc", shares: 5, thresholdBp: 2, windowMs: 250, limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8,
   leadVenues: ["bybit", "binance", "okx"], tokyoRelay: true, directVenues: ["bybit", "binance", "okx"], openBandBp: 5, openLine: "mean60", restAfterMissSec: 5, regimePause: false,
-  minEdge: null, minAsk: null, retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2,
+  minEdge: null, minAsk: null, retryMax: 0, retrySameDirNoBand: false,
+  flowShadow: true, flowCustomWindowMs: 300, flowCustomNetBtc: 25, flowLive: false, maxQuoteAgeSeconds: 2,
   maxQuoteSkewSeconds: 1.5, roundBudgetUsd: null, totalBudgetUsd: 200, dailyLossUsd: 50, ratchetStepUsd: null, ratchetLiftUsd: null,
   durationMinutes: 0, maxRounds: 12, mode: "live" };
 
@@ -87,6 +88,29 @@ for (const bad of ["0", "-1", "31", ""]) {
 }
 // The regime pause: off by default, a checkbox.
 assert.equal(S.inputsFrom(published).regimePause, false);
+// Taker-flow signal (2026-12-04): recording on/off, the custom set's two
+// numbers with the detector's bounds, and live always sent off.
+{
+  const on = S.buildConfig({ ...inputs, flowShadow: true, flowCustomWindowMs: "150", flowCustomNetBtc: "15" }, published);
+  assert.equal(Object.keys(on.errors).length, 0, `no errors: ${JSON.stringify(on.errors)}`);
+  assert.equal(on.config.flowShadow, true);
+  assert.equal(on.config.flowCustomWindowMs, 150);
+  assert.equal(on.config.flowCustomNetBtc, 15, "15 is the floor itself");
+  assert.equal(S.buildConfig({ ...inputs, flowShadow: false }, published).config.flowShadow, false);
+  assert.ok("flowCustomNetBtc" in S.buildConfig({ ...inputs, flowCustomNetBtc: "14" }, published).errors, "under 15 BTC");
+  for (const bad of ["0", "2001", "x"]) {
+    assert.ok("flowCustomWindowMs" in S.buildConfig({ ...inputs, flowCustomWindowMs: bad }, published).errors, `window ${bad}`);
+  }
+  // Even an input claiming live is sent off: the switch is not open.
+  assert.equal(S.buildConfig({ ...inputs, flowLive: true }, published).config.flowLive, false);
+  // An older config without the flow fields fills the defaults.
+  const legacy = { ...published };
+  for (const key of ["flowShadow", "flowCustomWindowMs", "flowCustomNetBtc", "flowLive"]) delete legacy[key];
+  const back = S.inputsFrom(legacy);
+  assert.equal(back.flowShadow, true, "recording on for an older config");
+  assert.equal(back.flowCustomWindowMs, "300");
+  assert.equal(back.flowCustomNetBtc, "25");
+}
 assert.equal(S.buildConfig({ ...inputs, regimePause: true }, published).config.regimePause, true);
 assert.equal(S.buildConfig({ ...inputs, regimePause: "yes" }, published).config.regimePause, false, "only true turns it on");
 // Size by edge and the band skip on a same-direction retry: off by default, checkboxes.

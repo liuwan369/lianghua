@@ -21,21 +21,21 @@ import type { LeadDirection, LeadSignal } from "./binance-trades.js";
 import { FlowSignalDetector, type FlowSignal } from "./flow-signal.js";
 import type { LeadTrade } from "./lead-trades.js";
 
-/** The sets run side by side. Research (40 days, three perp feeds) put the best
- * paper results here; both the three-feed and four-feed sums are recorded so
- * adding Binance spot can be told apart from loosening the threshold (spot adds
- * ~10% of the size, so the same number is an easier gate over four feeds). */
-export const FLOW_SETS: readonly { id: string; windowMs: number; minNetBtc: number; spot: boolean }[] = [
-  { id: "w200n20", windowMs: 200, minNetBtc: 20, spot: false },
-  { id: "w500n30", windowMs: 500, minNetBtc: 30, spot: false },
-  { id: "w100n40", windowMs: 100, minNetBtc: 40, spot: false },
-  { id: "w500n40", windowMs: 500, minNetBtc: 40, spot: false },
-  { id: "w200n30", windowMs: 200, minNetBtc: 30, spot: false },
-  // The same gates over four feeds (Binance spot included).
-  { id: "w200n20s", windowMs: 200, minNetBtc: 20, spot: true },
-  { id: "w500n30s", windowMs: 500, minNetBtc: 30, spot: true },
-  { id: "w100n40s", windowMs: 100, minNetBtc: 40, spot: true },
+export interface FlowSet { id: string; windowMs: number; minNetBtc: number }
+/** The fixed sets, over all four feeds (the three perps and Binance spot: the
+ * user measured four feeds better than three, 2026-12-04). The research's best
+ * paper results; a sixth, "custom", comes from the config. */
+export const FLOW_SETS: readonly FlowSet[] = [
+  { id: "w200n20", windowMs: 200, minNetBtc: 20 },
+  { id: "w500n30", windowMs: 500, minNetBtc: 30 },
+  { id: "w100n40", windowMs: 100, minNetBtc: 40 },
+  { id: "w500n40", windowMs: 500, minNetBtc: 40 },
+  { id: "w200n30", windowMs: 200, minNetBtc: 30 },
 ];
+/** The sets a run records: the fixed ones and the config's custom one. */
+export function flowSets(custom: { windowMs: number; minNetBtc: number }): FlowSet[] {
+  return [...FLOW_SETS, { id: "custom", windowMs: custom.windowMs, minNetBtc: custom.minNetBtc }];
+}
 
 /** What the console needs to judge a signal, with no gate applied. */
 export interface FlowShadowRow {
@@ -101,31 +101,35 @@ export const ASK_AFTER_MS = 600;
 export const MAX_ROWS_PER_ROUND = 400;
 
 export class FlowShadowRecorder {
-  private readonly detectors = new Map<string, FlowSignalDetector>();
   private readonly rounds = new Map<string, FlowShadowRound>();
   /** Rounds whose rows were dropped for the cap, so the console can tell. */
   private readonly capped = new Set<string>();
-  private readonly pending: { row: FlowShadowRow; dueMs: number }[] = [];
+  /** Rows waiting for their ask-after sample, oldest first; read from
+   * `pendingHead` (no shift, which would copy the queue on every trade). */
+  private pending: { row: FlowShadowRow; dueMs: number }[] = [];
+  private pendingHead = 0;
   private droppedRows = 0;
 
-  constructor(private readonly context: FlowShadowContext,
-    sets: readonly { id: string; windowMs: number; minNetBtc: number; spot: boolean }[] = FLOW_SETS) {
-    for (const set of sets) {
-      this.detectors.set(set.id, new FlowSignalDetector({ windowMs: set.windowMs, minNetBtc: set.minNetBtc }));
-    }
-    this.sets = sets;
-  }
-  private readonly sets: readonly { id: string; windowMs: number; minNetBtc: number; spot: boolean }[];
+  /** The detectors in set order: an array, not a map lookup, on the hot path. */
+  private readonly runs: { id: string; detector: FlowSignalDetector }[];
 
-  /** Every delivered trade of every feed, in the order the feed gives them. */
+  constructor(private readonly context: FlowShadowContext, sets: readonly FlowSet[] = FLOW_SETS) {
+    const ids = new Set<string>();
+    this.runs = sets.map(set => {
+      if (ids.has(set.id)) throw new Error(`flow set ${set.id} appears twice`);
+      ids.add(set.id);
+      return { id: set.id, detector: new FlowSignalDetector({ windowMs: set.windowMs, minNetBtc: set.minNetBtc }) };
+    });
+  }
+
+  /** Every delivered trade of every feed (all four count), in the order the feed gives them. */
   onTrade(trade: LeadTrade, receivedAtUnix: number): void {
-    for (const set of this.sets) {
-      if (!set.spot && trade.venue === "binance-spot") continue;     // three-feed sets skip spot
-      const detector = this.detectors.get(set.id);
-      const signal = detector?.push(trade);
-      if (signal) this.record(set.id, signal, receivedAtUnix);
+    for (let k = 0; k < this.runs.length; k += 1) {
+      const run = this.runs[k]!;
+      const signal = run.detector.push(trade);
+      if (signal) this.record(run.id, signal, receivedAtUnix);
     }
-    this.sampleDue(trade.tradeTimeMs);
+    if (this.pending.length) this.sampleDue(trade.tradeTimeMs);
   }
 
   /** The live 2 bp rule's signal, recorded on the same terms. */
@@ -186,11 +190,17 @@ export class FlowShadowRecorder {
 
   /** Sample the ask again for rows whose ASK_AFTER_MS has passed. */
   private sampleDue(nowMs: number): void {
-    while (this.pending.length && this.pending[0]!.dueMs <= nowMs) {
-      const { row } = this.pending.shift()!;
+    while (this.pendingHead < this.pending.length && this.pending[this.pendingHead]!.dueMs <= nowMs) {
+      const { row } = this.pending[this.pendingHead]!;
+      this.pendingHead += 1;
       const asks = this.context.asksFor(row.marketId);
       const ask = asks ? (row.direction === "UP" ? asks.upAsk : asks.downAsk) : undefined;
       if (ask !== undefined) { row.askAfter = ask; row.askAfterAtMs = nowMs; }
+    }
+    // Compact once the consumed head is most of the array.
+    if (this.pendingHead > 256 && this.pendingHead * 2 > this.pending.length) {
+      this.pending = this.pending.slice(this.pendingHead);
+      this.pendingHead = 0;
     }
   }
 
@@ -205,9 +215,8 @@ export class FlowShadowRecorder {
     }
     if (done.length) {
       const keep = new Set(this.rounds.keys());
-      for (let k = this.pending.length - 1; k >= 0; k -= 1) {
-        if (!keep.has(this.pending[k]!.row.marketId)) this.pending.splice(k, 1);
-      }
+      this.pending = this.pending.slice(this.pendingHead).filter(item => keep.has(item.row.marketId));
+      this.pendingHead = 0;
     }
     return done;
   }
@@ -216,6 +225,6 @@ export class FlowShadowRecorder {
     let rows = 0;
     for (const round of this.rounds.values()) rows += round.rows.length;
     return { rounds: this.rounds.size, rows, capped: this.capped.size, droppedRows: this.droppedRows,
-      pending: this.pending.length };
+      pending: this.pending.length - this.pendingHead };
   }
 }

@@ -1,3 +1,4 @@
+import { normalizeFlowParams } from "../live/feeds/flow-signal.js";
 import { LEAD_SIGNAL_VENUES, type AssetId, type Instrument, type LeadVenue, type MarketInfo, type OrderRecord, type OrderRequest,
   type OrderStatus, type StrategyAction, type StrategyContext, type StrategyPlugin, type TradingEvent } from "../platform/contracts.js";
 
@@ -91,6 +92,18 @@ export interface BinanceLeadConfig {
    * band; every other rule applies (user 2026-11-30, replay 23 orders, won
    * 77%, too few to trust: off by default). */
   retrySameDirNoBand: boolean;
+  /** Taker-flow signal (user 2026-12-04): record the flow sets' signals beside
+   * the 2 bp rule (FlowShadowRecorder), placing nothing. On by default: it
+   * costs ~370 ns a trade (1.6 M real trades, 8 sets) and is what the
+   * comparison page reads. */
+  flowShadow: boolean;
+  /** The one flow set the settings page can change (window ms, net BTC);
+   * recorded as "custom" beside the fixed FLOW_SETS. minNetBtc >= 15. */
+  flowCustomWindowMs: number;
+  flowCustomNetBtc: number;
+  /** Place orders on flow signals. Not wired yet (user 2026-12-04: simulate
+   * first); normalize refuses true so it cannot be switched on by accident. */
+  flowLive: boolean;
   maxQuoteAgeSeconds: number;
   maxQuoteSkewSeconds: number;
   roundBudgetUsd?: number;
@@ -211,7 +224,8 @@ export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze(
   instanceId: "binance-lead", assetId: "btc", revision: "1", shares: 5, thresholdBp: 2, windowMs: 250,
   limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_SIGNAL_VENUES], tokyoRelay: true,
   directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, minEdge: null, minAsk: null,
-  retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
+  retryMax: 0, retrySameDirNoBand: false, flowShadow: true, flowCustomWindowMs: 300, flowCustomNetBtc: 25, flowLive: false,
+  maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
 /** Every config field; anything else in a saved config (retired settings) is dropped. */
 const CONFIG_KEYS = [...Object.keys(BINANCE_LEAD_DEFAULTS), "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
@@ -394,6 +408,9 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
     throw new Error(`retryMax must be an integer in [0, ${RETRY_MAX}]`);
   }
   if (typeof config.retrySameDirNoBand !== "boolean") throw new Error("retrySameDirNoBand must be true or false");
+  if (typeof config.flowShadow !== "boolean") throw new Error("flowShadow must be true or false");
+  normalizeFlowParams({ windowMs: config.flowCustomWindowMs, minNetBtc: config.flowCustomNetBtc });
+  if (config.flowLive !== false) throw new Error("flowLive is not available yet: flow signals are recorded only");
   for (const key of ["roundBudgetUsd", "totalBudgetUsd"] as const) {
     if (config[key] !== undefined && !positive(config[key])) throw new Error(`${key} must be positive when supplied`);
   }

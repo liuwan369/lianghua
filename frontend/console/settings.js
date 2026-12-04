@@ -18,7 +18,7 @@
     ["minEdge", "优势下限", "优势低于这个数就不买、等下一个信号（实盘建议 −0.02）；刚启动算不出优势时也不买；空 = 不限", "0.01", "optional"],
   ];
   const HOW = [
-    ["shares", "每场股数", "第一单买多少股；按优势定股数开着时是中间那档", "1", "number"],
+    ["shares", "每场股数", "每单买多少股", "1", "number"],
     ["limitPremium", "限价加价", "限价 = 信号时卖价 + 这个数", "0.01", "number"],
     ["maxAsk", "卖价上限", "卖价高于这个就不买", "0.01", "number"],
     ["minAsk", "卖价下限", "卖价低于这个就不买、等下一个信号（实盘建议 0.10：更便宜的票几乎都输）；空 = 不限", "0.01", "optional"],
@@ -33,7 +33,13 @@
     ["ratchetLiftUsd", "盈利保护：止损线抬高 $", "每满一档把止损线抬这么多；止损线永远在它下方「每日亏损上限」那么多的位置，只升不降，第二天归零", "1", "optional"],
     ["maxRounds", "每次运行场数", "跑满这么多场自动停；0 = 一直跑", "1", "int"],
   ];
-  const FIELDS = [...SIGNAL, ...WHEN, ...HOW, ...RISK];
+  // Taker-flow signal (2026-12-04): the four feeds' taker sizes added by side.
+  // Recorded only: the five fixed sets run always, this is the sixth.
+  const FLOW = [
+    ["flowCustomWindowMs", "自定义一组：窗口（毫秒）", "在多长时间内把四路吃单量按方向加总；不超过 2000", "10", "number"],
+    ["flowCustomNetBtc", "自定义一组：净量（BTC）", "窗口内净买（或净卖）超过这么多算一个信号；不低于 15（更低时 40 天回测由正转负）", "1", "number"],
+  ];
+  const FIELDS = [...SIGNAL, ...WHEN, ...HOW, ...RISK, ...FLOW];
   const ADVANCED = [
     ["maxQuoteAgeSeconds", "盘口最大年龄（秒）", "盘口比这个旧就不下单", "0.1", "number"],
     ["maxQuoteSkewSeconds", "两边盘口时间差（秒）", "UP/DOWN 两边盘口时间相差超过这个就不下单", "0.1", "number"],
@@ -46,7 +52,7 @@
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
-    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
+    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc", "flowLive", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"];
 
   // inputs: {<field>: string, openLine, tokyoRelay: bool, leadVenues/directVenues: string[]} -> {config, errors}
@@ -86,6 +92,8 @@
     check("maxRounds", (v) => Number.isInteger(v) && v >= 0 && v <= 10000, "0–10000 的整数");
     check("restAfterMissSec", (v) => v > 0 && v <= 30, "大于 0、不超过 30 秒");
     check("retryMax", (v) => Number.isInteger(v) && v >= 0 && v <= 3, "0–3 的整数");
+    check("flowCustomWindowMs", (v) => v > 0 && v <= 2000, "大于 0、不超过 2000 毫秒");
+    check("flowCustomNetBtc", (v) => v >= 15, "不低于 15 BTC");
     const venues = ALL_VENUES.filter((venue) => (inputs.leadVenues || []).includes(venue));
     if (!venues.length) errors.leadVenues = "至少选一家交易所";
     config.leadVenues = venues;
@@ -94,6 +102,9 @@
     config.openLine = inputs.openLine === "mean60" ? "mean60" : "tick";
     config.regimePause = inputs.regimePause === true;
     config.retrySameDirNoBand = inputs.retrySameDirNoBand === true;
+    config.flowShadow = inputs.flowShadow === true;
+    // Orders on flow signals are not open yet: always sent off.
+    config.flowLive = false;
     const ordered = Object.fromEntries(CONFIG_KEYS.map((key) => [key, config[key]]));
     return { config: ordered, errors };
   };
@@ -113,6 +124,10 @@
     inputs.openLine = config?.openLine === "mean60" ? "mean60" : "tick";
     inputs.regimePause = config?.regimePause === true;
     inputs.retrySameDirNoBand = config?.retrySameDirNoBand === true;
+    // An older config has no flow fields: recording on, the default custom set.
+    inputs.flowShadow = config?.flowShadow !== false;
+    if (inputs.flowCustomWindowMs === "") inputs.flowCustomWindowMs = "300";
+    if (inputs.flowCustomNetBtc === "") inputs.flowCustomNetBtc = "25";
     // An older config has no retryMax: retries off.
     if (inputs.retryMax === "") inputs.retryMax = "0";
     return inputs;
@@ -227,7 +242,7 @@
   const root = P.mount("settings", "设置", "策略参数、账户（只读）和系统状态。", html`
     <section class="panel" data-config>
       <div class="panel-head"><h2>策略参数</h2><span class="panel-meta" data-revision></span></div>
-      <div class="group"><h3>开关<small>打勾 = 真的这样交易；不打勾也照样记录，统计页"两个开关哪个好"能比</small></h3>
+      <div class="group"><h3>开关<small>打勾 = 真的这样交易；不打勾也照样记录，统计页「行情太乱就暂停（模拟）」能看结果</small></h3>
         <div class="switches">${SWITCHES.map(toggle)}</div></div>
       ${group("信号", html`
         <div class="field"><span>信号交易所</span><div class="checks">${ALL_VENUES.map((venue) => html`<label><input type="checkbox" data-venue="${venue}"> ${VENUES[venue]}</label>`)}</div><small data-note="leadVenues">哪几家的合约成交算信号；至少一家</small></div>
@@ -238,6 +253,11 @@
         <label class="field"><span>开盘线</span><select data-field="openLine"><option value="tick">开盘那一笔</option><option value="mean60">开盘前 60 秒均价</option></select><small>开盘线范围从哪条线量</small></label>`)}
       ${group("怎么买", html`${HOW.map(field)}`, "每单都是限价单：能成交的立即成交，剩下的挂着，到时撤单")}
       ${group("风控", RISK.map(field))}
+      ${group("成交流信号（四路吃单量）", html`
+        <label class="switch"><input type="checkbox" data-field="flowShadow"><span><b>模拟记录</b><small>只记录、不下单：固定 5 组（0.2 秒/20、0.5 秒/30、0.1 秒/40、0.5 秒/40、0.2 秒/30 BTC）加下面这一组，信号源对比页看结果</small></span></label>
+        ${FLOW.map(field)}
+        <div class="field"><span>实盘下单</span><div class="checks"><label><input type="checkbox" disabled> 开启</label></div><small>还没开放：先看对比页的数据，再决定怎么下单</small></div>`,
+        "四路 = Bybit、币安合约、OKX、币安现货；单位都是 BTC")}
       <details><summary>高级</summary><div class="form" style="margin-top:10px">${ADVANCED.map(field)}</div></details>
       <div class="form-foot"><button class="btn primary" type="button" data-save>保存并发布</button><button class="btn" type="button" data-reset>恢复已发布的值</button><span class="feedback" data-save-feedback role="status"></span></div>
       <p class="note">保存后从下一场生效；信号交易所和东京转发下次启动才生效。</p>
@@ -262,6 +282,7 @@
     inputs.tokyoRelay = $('[data-field="tokyoRelay"]').checked;
     inputs.regimePause = $('[data-field="regimePause"]').checked;
     inputs.retrySameDirNoBand = $('[data-field="retrySameDirNoBand"]').checked;
+    inputs.flowShadow = $('[data-field="flowShadow"]').checked;
     inputs.leadVenues = ALL_VENUES.filter((venue) => $(`[data-venue="${venue}"]`).checked);
     inputs.directVenues = ALL_VENUES.filter((venue) => $(`[data-direct="${venue}"]`).checked);
     return inputs;
@@ -273,6 +294,7 @@
     $('[data-field="tokyoRelay"]').checked = inputs.tokyoRelay;
     $('[data-field="regimePause"]').checked = inputs.regimePause;
     $('[data-field="retrySameDirNoBand"]').checked = inputs.retrySameDirNoBand;
+    $('[data-field="flowShadow"]').checked = inputs.flowShadow;
     for (const venue of ALL_VENUES) $(`[data-venue="${venue}"]`).checked = inputs.leadVenues.includes(venue);
     for (const venue of ALL_VENUES) $(`[data-direct="${venue}"]`).checked = inputs.directVenues.includes(venue);
     state.dirty = false;

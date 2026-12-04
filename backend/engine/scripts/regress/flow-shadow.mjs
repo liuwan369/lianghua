@@ -7,14 +7,15 @@
 //     still recorded, with those measures on the row (the console re-filters)
 //  3  the 2 bp rule's signal is recorded on the same terms, same clock
 //  4  the ask is sampled again ASK_AFTER_MS later (the fill estimate)
-//  5  three-feed sets ignore Binance spot; four-feed sets count it
+//  5  every set counts all four feeds (Binance spot included); the custom set
+//     comes from the config beside the fixed ones
 //  6  a round's rows leave on take(); memory does not grow with the run
 //  7  a round's rows are capped, and the round says it was capped
 //  8  no round at that time: nothing recorded, no throw
 //
 //   node scripts/regress/flow-shadow.mjs
 import assert from "node:assert/strict";
-import { FlowShadowRecorder, ASK_AFTER_MS, MAX_ROWS_PER_ROUND, FLOW_SETS } from "../../dist/live/feeds/flow-shadow.js";
+import { FlowShadowRecorder, ASK_AFTER_MS, MAX_ROWS_PER_ROUND, FLOW_SETS, flowSets } from "../../dist/live/feeds/flow-shadow.js";
 
 const R = 1_800_000_000;            // round start (unix s)
 const T = R * 1000;                 // ms
@@ -36,7 +37,7 @@ function harness({ asks = { upAsk: 0.42, downAsk: 0.60 }, sets } = {}) {
   return { rec, trade, setBook: (next) => { book = next; }, setRound: (next) => { current = next; } };
 }
 
-const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20, spot: false }];
+const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20 }];
 
 // 1 a flow signal is recorded with everything the console needs.
 {
@@ -114,15 +115,29 @@ const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20, spot: false }];
   assert.equal(row.ask, 0.42, "the signal's own ask is unchanged");
 }
 
-// 5 three-feed sets ignore Binance spot; four-feed sets count it.
+// 5 every set counts all four feeds, Binance spot included.
 {
-  const h = harness({ sets: [{ id: "three", windowMs: 500, minNetBtc: 20, spot: false },
-                             { id: "four", windowMs: 500, minNetBtc: 20, spot: true }] });
+  const h = harness({ sets: ONE });
   h.trade(80_000, 12, "B", "bybit");
   h.trade(80_010, 8, "B", "binance-spot");
   const [round] = h.rec.take(R + 301);
-  assert.deepEqual(round.rows.map(r => r.source), ["four"], "only the four-feed set reached 20");
+  assert.equal(round.rows.length, 1, "spot's 8 completes the 20");
   assert.equal(round.rows[0].netBtc, 20);
+  assert.equal(round.rows[0].venue, "binance-spot");
+}
+// the custom set runs beside the fixed ones, under its own id.
+{
+  const sets = flowSets({ windowMs: 300, minNetBtc: 25 });
+  assert.deepEqual(sets.map(x => x.id), [...FLOW_SETS.map(x => x.id), "custom"]);
+  const h = harness({ sets });
+  h.trade(90_000, 25, "B");
+  const [round] = h.rec.take(R + 301);
+  const fired = round.rows.map(r => r.source).sort();
+  // 25 BTC clears every fixed set at 20 but not those at 30 or 40, and the custom set at 25.
+  assert.deepEqual(fired, ["custom", "w200n20"].sort(), `fired: ${fired}`);
+  assert.throws(() => new FlowShadowRecorder({ roundAt: () => undefined, asksFor: () => undefined, edgeFor: () => undefined },
+    [{ id: "x", windowMs: 100, minNetBtc: 20 }, { id: "x", windowMs: 200, minNetBtc: 30 }]), /twice/,
+    "a duplicate id is refused");
 }
 
 // 6 rounds leave on take(): memory does not grow with the run.
@@ -144,7 +159,7 @@ const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20, spot: false }];
   // Eight sets with the same gate, so one burst records eight rows and the cap
   // is reached well inside the round's 300 s (a burst needs 1.1 s for the
   // cooldown, so one set alone could not fill it).
-  const many = Array.from({ length: 8 }, (_, k) => ({ id: `s${k}`, windowMs: 500, minNetBtc: 20, spot: false }));
+  const many = Array.from({ length: 8 }, (_, k) => ({ id: `s${k}`, windowMs: 500, minNetBtc: 20 }));
   const h = harness({ sets: many });
   for (let k = 0; k < 60; k += 1) {
     h.trade(40_000 + k * 1100, 20, "B");          // 60 bursts x 8 sets = 480 rows

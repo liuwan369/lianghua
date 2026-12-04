@@ -146,7 +146,8 @@ for just in JUST_RETIRED:
     assert set(accepted) == set(defaults), f"{just}: the rest of the draft is unchanged"
 ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
          "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
-         "retryMax", "retrySameDirNoBand", "minAsk")
+         "retryMax", "retrySameDirNoBand", "minAsk",
+         "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc", "flowLive")
 for missing in defaults:
     if missing in ADDED:
         continue                     # added after a revision was published: backfilled, below
@@ -165,6 +166,27 @@ for field in ("retrySameDirNoBand",):
     assert validate_config({**defaults, field: True})[field] is True, field
     assert rejected({**defaults, field: "on"}), field
     assert rejected({**defaults, field: 1}), field
+# Taker-flow signal (2026-12-04): recorded only; the same bounds as the engine.
+assert defaults["flowShadow"] is True and defaults["flowLive"] is False
+assert validate_config({**defaults, "flowCustomNetBtc": 15})["flowCustomNetBtc"] == 15, "15 is the floor"
+assert rejected({**defaults, "flowCustomNetBtc": 14.9}), "under 15 BTC"
+assert rejected({**defaults, "flowCustomWindowMs": 0}), "a 0 ms window"
+assert rejected({**defaults, "flowCustomWindowMs": 2001}), "over 2 s"
+assert validate_config({**defaults, "flowCustomWindowMs": 2000})["flowCustomWindowMs"] == 2000
+assert rejected({**defaults, "flowLive": True}), "live is not open yet"
+assert rejected({**defaults, "flowShadow": "on"})
+assert validate_config({**defaults, "flowShadow": False})["flowShadow"] is False
+# The console and the engine agree on every flow value (accept and reject alike).
+flow_cases = ([("flowCustomNetBtc", v) for v in (14.99, 15, 25, 1000)]
+              + [("flowCustomWindowMs", v) for v in (0, 0.5, 300, 2000, 2001)]
+              + [("flowLive", v) for v in (False, True)] + [("flowShadow", v) for v in (True, False)])
+engine_says = engine(
+    "const { normalizeBinanceLeadConfig } = await load('strategies/binance-lead.js');\n"
+    "console.log(JSON.stringify(payload.map(([k, v]) => { try { normalizeBinanceLeadConfig({ [k]: v }); return true; }"
+    " catch { return false; } })));", flow_cases)
+for (key, value), engine_ok in zip(flow_cases, engine_says):
+    console_ok = not rejected({**defaults, key: value})
+    assert console_ok == engine_ok, f"{key}={value!r}: console {console_ok}, engine {engine_ok}"
 # Skip a low-edge signal (2026-11-24): null = off, else a number in [-1, 1] (engine normalizeBinanceLeadConfig).
 assert old["minEdge"] is None, "an older config buys whatever the edge"
 assert validate_config({**defaults, "minEdge": -0.02})["minEdge"] == -0.02

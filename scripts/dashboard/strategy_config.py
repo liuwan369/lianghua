@@ -29,6 +29,7 @@ def default_config() -> dict:
             "fromSec": 15, "toSec": 265, "maxAsk": 0.8, "leadVenues": list(LEAD_VENUES), "tokyoRelay": True,
             "directVenues": list(LEAD_VENUES), "openBandBp": 0, "openLine": "tick", "restAfterMissSec": 5, "regimePause": False,
             "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False,
+            "flowShadow": True, "flowCustomWindowMs": 300, "flowCustomNetBtc": 25, "flowLive": False,
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
             "ratchetStepUsd": None, "ratchetLiftUsd": None,
@@ -43,7 +44,11 @@ RETRY_MAX = 3
 # engine's normalizeBinanceLeadConfig does. Any other missing field is damage.
 ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
                 "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
-                "retryMax", "retrySameDirNoBand", "minAsk")
+                "retryMax", "retrySameDirNoBand", "minAsk",
+                "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc", "flowLive")
+# binance-lead.ts / flow-signal.ts: the flow detector's bounds.
+FLOW_MIN_NET_BTC = 15
+FLOW_MAX_WINDOW_MS = 2000
 # Settings the engine dropped (73fd2fd, d2bfb59). The engine ignores them in a
 # saved file, so a stored config carrying them loads without them; a submitted
 # draft with them is still rejected.
@@ -151,6 +156,14 @@ def validate_config(config: dict) -> dict:
         raise ConfigValidationError(f"没买到后再试次数必须是 0 到 {RETRY_MAX} 的整数（0 = 不再试）")
     if not isinstance(result["retrySameDirNoBand"], bool):
         raise ConfigValidationError("再试时同方向不看开盘线必须是开或关")
+    # Taker-flow signal (2026-12-04): recorded only for now.
+    if not isinstance(result["flowShadow"], bool):
+        raise ConfigValidationError("成交流模拟必须是开或关")
+    within("flowCustomWindowMs", "成交流自定义窗口", 0, FLOW_MAX_WINDOW_MS, low_open=True)
+    if number("flowCustomNetBtc", "成交流自定义净量") < FLOW_MIN_NET_BTC:
+        raise ConfigValidationError(f"成交流自定义净量不能低于 {FLOW_MIN_NET_BTC} BTC（更低时 40 天回测由正转负）")
+    if result["flowLive"] is not False:
+        raise ConfigValidationError("成交流实盘下单还没有开放，先模拟")
     for key, label in (("maxQuoteAgeSeconds", "盘口最大年龄"), ("maxQuoteSkewSeconds", "盘口两边时间差")):
         if number(key, label) <= 0:
             raise ConfigValidationError(f"{label}必须是正数")
