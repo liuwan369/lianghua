@@ -33,11 +33,11 @@ const S = window.PolySettings;
 
 // strategy_config.py default_config() keys.
 const SERVER_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues", "tokyoRelay",
-  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "edgeSizing", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
+  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
   "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"].sort();
 const published = { assetId: "btc", shares: 5, thresholdBp: 2, windowMs: 250, limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8,
   leadVenues: ["bybit", "binance", "okx"], tokyoRelay: true, directVenues: ["bybit", "binance", "okx"], openBandBp: 5, openLine: "mean60", restAfterMissSec: 5, regimePause: false,
-  edgeSizing: false, minEdge: null, minAsk: null, retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2,
+  minEdge: null, minAsk: null, retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2,
   maxQuoteSkewSeconds: 1.5, roundBudgetUsd: null, totalBudgetUsd: 200, dailyLossUsd: 50, ratchetStepUsd: null, ratchetLiftUsd: null,
   durationMinutes: 0, maxRounds: 12, mode: "live" };
 
@@ -90,7 +90,7 @@ assert.equal(S.inputsFrom(published).regimePause, false);
 assert.equal(S.buildConfig({ ...inputs, regimePause: true }, published).config.regimePause, true);
 assert.equal(S.buildConfig({ ...inputs, regimePause: "yes" }, published).config.regimePause, false, "only true turns it on");
 // Size by edge and the band skip on a same-direction retry: off by default, checkboxes.
-for (const key of ["edgeSizing", "retrySameDirNoBand"]) {
+for (const key of ["retrySameDirNoBand"]) {
   assert.equal(S.inputsFrom(published)[key], false, key);
   assert.equal(S.inputsFrom({ ...published, [key]: true })[key], true, key);
   assert.equal(S.inputsFrom({ regimePause: true })[key], false, `${key}: an older config without it is off`);

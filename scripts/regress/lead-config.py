@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from dashboard.config import ConfigStoreError, ConfigValidationError  # noqa: E402
-from dashboard.strategy_config import (RETIRED_FIELDS, STRATEGY_ID, StrategyConfigStore,  # noqa: E402
+from dashboard.strategy_config import (JUST_RETIRED, RETIRED_FIELDS, STRATEGY_ID, StrategyConfigStore,  # noqa: E402
                                        _stored, default_config, validate_config)
 
 RUN_SETTINGS = {"mode", "durationMinutes", "maxRounds", "assetId"}
@@ -135,10 +135,17 @@ assert validate_config({**defaults, "assetId": "BTC "})["assetId"] == "btc"
 assert validate_config({**defaults, "maxRounds": 3.0})["maxRounds"] == 3
 
 # --- the exact field set: no retired field, nothing missing ---
-for extra in ("triggerPrice", "stageShares", "firstTriggerFromSec", "confirmationPrice", *RETIRED_FIELDS):
+for extra in ("triggerPrice", "stageShares", "firstTriggerFromSec", "confirmationPrice",
+              *(f for f in RETIRED_FIELDS if f not in JUST_RETIRED)):
     assert rejected({**defaults, extra: 0}), f"{extra} is not a binance-lead field"
+# JUST_RETIRED (removed in the build being deployed): a draft from a browser
+# page opened before the deploy still publishes, with the field dropped.
+for just in JUST_RETIRED:
+    accepted = validate_config({**defaults, just: True})
+    assert just not in accepted, f"{just} is dropped from a draft, not kept"
+    assert set(accepted) == set(defaults), f"{just}: the rest of the draft is unchanged"
 ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
-         "edgeSizing", "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
+         "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
          "retryMax", "retrySameDirNoBand", "minAsk")
 for missing in defaults:
     if missing in ADDED:
@@ -151,9 +158,10 @@ assert rejected({**defaults, "restAfterMissSec": 0}), "0 s would rest a GTC to t
 assert old["regimePause"] is False, "an older config keeps trading in a wild market"
 assert validate_config({**defaults, "regimePause": True})["regimePause"] is True
 assert rejected({**defaults, "regimePause": "on"})
-# Size by edge: off in an older config (only recorded).
-assert old["edgeSizing"] is False, "an older config keeps its sizing"
-for field in ("edgeSizing", "retrySameDirNoBand"):
+# Size by edge was removed 2026-12-04: a stored edgeSizing is dropped, not an error.
+assert "edgeSizing" not in old, "the retired field is not published any more"
+assert "edgeSizing" not in validate_config({**defaults, "edgeSizing": True}), "a sent edgeSizing is dropped"
+for field in ("retrySameDirNoBand",):
     assert validate_config({**defaults, field: True})[field] is True, field
     assert rejected({**defaults, field: "on"}), field
     assert rejected({**defaults, field: 1}), field

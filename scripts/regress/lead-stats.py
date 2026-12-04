@@ -533,29 +533,13 @@ class ExitAndEdge(unittest.TestCase):
         self.assertEqual((official["c41"]["pnl"], official["c41"]["pnl_source"]), (-1.25, "official"))
         self.assertIsNone(official["c41x"]["pnl_source"])
 
-    def test_edge_sizing(self):
-        e = self.stats["edge_sizing"]
-        self.assertEqual(e["judged"], 5)
-        self.assertEqual((e["tiers"]["low"]["settled"], e["tiers"]["mid"]["settled"], e["tiers"]["high"]["settled"]), (1, 3, 1))
-        self.assertEqual(e["shadow"]["settled"], 5)
-        # Scaled: E1/E2/E5 x1, E3 x0.5, E4 x1.5.
-        self.assertAlmostEqual(e["shadow"]["sized_pnl_usd"], -1.2 - 1.2 - 6.1 * 0.5 + 3.9 * 1.5 - 1.2, places=6)
-        self.assertAlmostEqual(e["shadow"]["actual_pnl_usd"], -1.2 - 1.2 - 6.1 + 3.9 - 1.2, places=6)
-        self.assertEqual(e["live"]["settled"], 0)
-
-    def test_edge_tier_of_a_capped_order(self):
-        # Behind and late (2026-12-01): a high edge that picked 5 shares is its
-        # own tier, not counted with the 15-share buys.
-        from dashboard.ledger import _edge_tier
-        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 15, "shares": 10}), "high")
-        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 5, "shares": 10}), "high_capped")
-        self.assertEqual(_edge_tier({"edge": 0.0, "edge_shares": 10, "shares": 10}), "mid")
-        self.assertEqual(_edge_tier({"edge": -0.1, "edge_shares": 5, "shares": 10}), "low")
-        # A 5-share base (account 1): capped to 5 equals the base, still capped.
-        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 5, "shares": 5}), "high_capped")
-        # A 5-share pick raised to the venue's $1 minimum (6 sent): still capped.
-        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 5, "shares": 6}), "high_capped")
-        self.assertEqual(_edge_tier({"edge": 0.1, "edge_shares": 15, "shares": 15}), "high")
+    def test_edge_sizing_is_gone(self):
+        # Removed 2026-12-04 (live: +240 against +308 at the configured size).
+        # Older orders keep their edge and edge_shares for the history page.
+        self.assertNotIn("edge_sizing", self.stats)
+        rows = {item["client_order_id"]: item for item in self.page["items"]}
+        self.assertEqual(rows["c43"]["edge"], -0.1)
+        self.assertEqual(rows["c43"]["edge_shares"], 5)
 
     def test_projection_types(self):
         with self.ledger._connect() as db:

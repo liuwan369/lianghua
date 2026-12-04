@@ -42,7 +42,10 @@
       ["盈亏来源", o.pnl_source === "official" ? "官方结算" : o.pnl_source === "ledger" ? "账本估算" : "--"],
       ...(o.stage === "exit" ? [["反向信号卖出", `信号时买一 ${fmt.price(o.bid_at_signal)} · 收回 ${fmt.usd(o.proceeds_usd)} · 比拿到结算 ${fmt.money(o.exit_vs_hold_usd)}`]] : []),
       ...(num(o.exit_shares) !== null ? [["反向信号卖出", `卖了 ${fmt.shares(o.exit_shares)} 股 · 收回 ${fmt.usd(o.exit_proceeds_usd)}（已算进盈亏）`]] : []),
-      ...(num(o.edge) !== null ? [["按优势定股", `公允价 ${fmt.price(o.fair)} · 优势 ${o.edge >= 0 ? "+" : ""}${o.edge.toFixed(3)} · ${o.edge_sizing ? "已按" : "会按"} ${fmt.shares(o.edge_shares)} 股`]] : []),
+      // Size by edge was removed 2026-12-04: an order placed while it was on
+      // still shows the shares it picked; a newer one shows only the edge.
+      ...(num(o.edge) !== null ? [["优势", `公允价 ${fmt.price(o.fair)} · 优势 ${o.edge >= 0 ? "+" : ""}${o.edge.toFixed(3)}`
+        + (num(o.edge_shares) !== null ? ` · 当时${o.edge_sizing ? "已" : "会"}按优势买 ${fmt.shares(o.edge_shares)} 股` : "")]] : []),
       ...(o.stage === "gtc" ? [["限价单", `立即成交 ${fmt.shares(o.taker_shares)} 股 · 挂着成交 ${fmt.shares(o.maker_shares)} 股`]] : []),
       ...(o.stage === "retry" ? [["再试", `${retryName(o)} · 前面的单没买到，跟在 ${o.parent_client_order_id || "--"} 后面`]] : []),
       ...(o.stage === "rest" ? [["挂单补单", `是 · 跟在 ${o.parent_client_order_id || "--"} 后面`]] : []),

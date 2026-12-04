@@ -353,12 +353,14 @@ for (const [status, filled] of [["FILLED", 10], ["PARTIAL", 4], ["CANCELLED", 0.
   assert.equal(submits(h.lead("DOWN", 1))[0]?.clientOrderId, R1, "a calm signal after it gets it");
 }
 {
-  const h = harness({ retryMax: 1, edgeSizing: true });
+  // A retry is the configured shares, whatever its edge (size by edge removed 2026-12-04).
+  const h = harness({ retryMax: 1 });
   missedUp(h);
   h.book(0.45, 0.20);
   // DOWN cheap (0.20 + 0.04) with the price 3 bp the DOWN way: a high edge.
   const [retry] = submits(h.lead("DOWN", 3));
-  assert.equal(retry?.shares, 15, "edge sizing picks the retry's shares");
+  assert.equal(retry?.shares, 10, "the configured shares");
+  assert.ok(h.round().stages[1]?.edge > 0, "its edge is still recorded");
 }
 // 11 paused / halted / market blocked.
 {

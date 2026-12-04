@@ -69,22 +69,6 @@ assert.ok(text(S.renderRegime({ judged: 0 })).includes("还没有带行情记录
 }
 
 // --- size by edge: the tiers, the shadow and the live result ---
-const edge = text(S.renderEdge({ judged: 10, tiers: { low: { settled: 3, won: 1, win_rate: 1 / 3, pnl_usd: -4 },
-  mid: { settled: 5, won: 3, win_rate: 0.6, pnl_usd: 2 }, high: { settled: 2, won: 2, win_rate: 1, pnl_usd: 6 } },
-  shadow: { settled: 10, actual_pnl_usd: 4, sized_pnl_usd: 9 }, live: { settled: 0, pnl_usd: null } }));
-for (const piece of ["优势 < -0.04（买 5 股） 3 33.3% -$4.00", "中间（原股数） 5 60.0% +$2.00", "优势 ≥ 0.07（买 15 股） 2 100.0% +$6.00",
-  "模拟：按优势定股 +$9.00", "原股数 +$4.00", "如果开了 +$5.00"]) {
-  assert.ok(edge.includes(piece), `edge: ${piece}: ${edge}`);
-}
-assert.ok(!edge.includes("实盘按优势定股"), "no live card before it is on");
-// Behind and late (2026-12-01): a high edge that bought 5 has its own row, shown only when present.
-assert.ok(!edge.includes("落后又晚"), "no capped row without such orders");
-const capped = text(S.renderEdge({ judged: 3, tiers: { high_capped: { settled: 3, won: 0, win_rate: 0, pnl_usd: -1.5 } },
-  shadow: {}, live: { settled: 3, pnl_usd: -1.5 } }));
-assert.ok(capped.includes("优势 ≥ 0.07 但落后又晚（买 5 股） 3 0.0% -$1.50"), capped);
-assert.ok(text(S.renderEdge({ judged: 0 })).includes("还没有带优势记录的单"));
-assert.ok(text(S.renderEdge({ judged: 1, tiers: {}, shadow: { settled: 1, actual_pnl_usd: null, sized_pnl_usd: null }, live: {} })).includes("--"),
-  "nulls render --");
 
 // --- late_by_ms ---
 const late = String(parts.late);

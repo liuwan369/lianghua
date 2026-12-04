@@ -70,15 +70,6 @@ export interface BinanceLeadConfig {
    * 11-16 01:40-10:00: the 20 orders it would have skipped won 6, -41.97; the
    * 39 kept +3.71. */
   regimePause: boolean;
-  /** Size by edge (user 2026-11-17, off by default): the signal side's fair
-   * value from the distance to the 60 s pre-open mean and the time left
-   * (leadFairValue), minus the limit and the taker fee, picks the shares:
-   * >= EDGE_HIGH -> EDGE_SHARES_HIGH, < EDGE_LOW -> EDGE_SHARES_LOW, else
-   * `shares`; a high edge behind the line and late buys EDGE_SHARES_LOW
-   * (LATE_BEHIND_BP). Off, the edge and the shares it would pick are only recorded
-   * (stage.edge, stage.edgeShares). 29-day backtest with the limit order and
-   * the regime pause: +182 (t 1.96, both halves positive). */
-  edgeSizing: boolean;
   /** Skip a low-edge signal (user 2026-11-24, null = off): the round's order
    * is not sent when its edge (the one edgeSizing reads) is below this; the
    * round waits for a later signal. A signal without a fair value (after a
@@ -114,7 +105,8 @@ export interface BinanceLeadConfig {
 /** Config keys an older engine or console saved, dropped on load (2026-11-30:
  * the FAK entry, its rest and rest shadow, the exit on a reverse signal, the
  * reverse-only retry). */
-export const RETIRED_CONFIG_KEYS = ["entryOrder", "restShadow", "exitOnReverse", "retryReverse", "retryReverseBp"] as const;
+export const RETIRED_CONFIG_KEYS = ["entryOrder", "restShadow", "exitOnReverse", "retryReverse", "retryReverseBp",
+  "edgeSizing"] as const;
 /** Most retries a round can be configured for. */
 export const RETRY_MAX = 3;
 type LeadEvent = Extract<TradingEvent, { kind: "lead" }>;
@@ -151,8 +143,10 @@ export interface LeadStage {
    * accepted it: restAfterMissSec after the acceptance. */
   cancelAt?: number;
   /** Its fair value (leadFairValue) and edge (fair - limit - taker fee) at the
-   * decision, and the shares edgeSizing picks (whether or not it is on).
-   * Absent without a fair value. */
+   * decision. Absent without a fair value. `edgeShares` is read from older
+   * states only: size by edge was removed 2026-12-04 (live: 1423 filled orders
+   * made +240 against +308 at the configured size, and the >= 0.07 tier -105.5
+   * against -37.8, because the fair value overrates its own extremes). */
   fair?: number;
   edge?: number;
   edgeShares?: number;
@@ -216,7 +210,7 @@ export interface BinanceLeadOptions {
 export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze({
   instanceId: "binance-lead", assetId: "btc", revision: "1", shares: 5, thresholdBp: 2, windowMs: 250,
   limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_SIGNAL_VENUES], tokyoRelay: true,
-  directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, edgeSizing: false, minEdge: null, minAsk: null,
+  directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, minEdge: null, minAsk: null,
   retryMax: 0, retrySameDirNoBand: false, maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
 /** Every config field; anything else in a saved config (retired settings) is dropped. */
@@ -253,22 +247,6 @@ export function regimePause(signal: Pick<LeadSignalRecord, "signals300" | "vol30
   if (finite(signal.vol300Bp) && signal.vol300Bp > REGIME_PAUSE_VOL_BP) return { pause: true, reason: "vol" };
   return { pause: false, reason: null };
 }
-/** Size by edge: the cuts are the quartiles of the 29-day backtest edge
- * (E:/pm-backup/research-1117/three.txt); the shares on each side of them
- * (combined.py: +182 over 10 shares flat, t 1.96). */
-export const EDGE_HIGH = 0.07;
-export const EDGE_LOW = -0.04;
-export const EDGE_SHARES_HIGH = 15;
-export const EDGE_SHARES_LOW = 5;
-/** Behind and late (user 2026-12-01): a high edge on a signal still more than
- * LATE_BEHIND_BP behind the 60 s pre-open mean with under LATE_LEFT_SEC left
- * buys EDGE_SHARES_LOW, not EDGE_SHARES_HIGH. The fair value overrates these
- * cheap late tickets: live 11-17..12-01 the 15-share ones won 0 of 17
- * (-40.6, -20.9 of it the extra shares); replay of 1709 filled signals:
- * +32.1 over the tiers alone, both halves positive, 8 of 9 days
- * (E:/pm-backup/live/day-1201/sizing.py, sizing_cost.py). */
-export const LATE_BEHIND_BP = 1.5;
-export const LATE_LEFT_SEC = 150;
 /** The close is the 60 s mean before it: the remaining variance of that mean
  * is the variance to its start plus a third of its own 60 s, i.e. the time
  * left minus 40 s. */
@@ -303,20 +281,6 @@ export function retryNumber(stage: Pick<LeadStage, "kind" | "clientOrderId">): n
   if (stage.clientOrderId.endsWith(":rest")) return 1;
   const match = /:retry(\d*)$/.exec(stage.clientOrderId);
   return match ? Number(match[1] || 1) : 0;
-}
-/** The shares the edge picks (undefined edge: the configured shares);
- * `behindLate`: a high edge buys EDGE_SHARES_LOW (LATE_BEHIND_BP). */
-export function edgeShares(edge: number | undefined, configured: number, behindLate = false): number {
-  if (edge === undefined) return configured;
-  if (edge >= EDGE_HIGH) return behindLate ? EDGE_SHARES_LOW : EDGE_SHARES_HIGH;
-  return edge < EDGE_LOW ? EDGE_SHARES_LOW : configured;
-}
-/** The signal still more than LATE_BEHIND_BP behind the 60 s pre-open mean
- * (on its own side) with under LATE_LEFT_SEC left. */
-export function behindAndLate(signal: Pick<LeadSignalRecord, "price" | "openMean60" | "direction">, secondsLeft: number): boolean {
-  if (!positive(signal.openMean60) || !positive(signal.price) || !finite(secondsLeft)) return false;
-  const ahead = Math.log(signal.price / signal.openMean60) * 1e4 * (signal.direction === "UP" ? 1 : -1);
-  return ahead < -LATE_BEHIND_BP && secondsLeft < LATE_LEFT_SEC;
 }
 /** Crypto taker fee rate (official 0.07 x p x (1 - p) per share). */
 const TAKER_FEE_RATE = 0.07;
@@ -365,7 +329,7 @@ export function leadShares(configured: number, price: number): number {
  * strategy would buy (one tick up to maxAsk) gives leadLimitPrice(ask), at
  * leadShares(shares). The same list serves both tokens, so a retry on the
  * other side finds its limit signed too. 0.01 tick, cap 0.80: 80 prices a side. */
-export function presignPrices(config: Pick<BinanceLeadConfig, "maxAsk" | "limitPremium" | "shares"> & Partial<Pick<BinanceLeadConfig, "edgeSizing">>,
+export function presignPrices(config: Pick<BinanceLeadConfig, "maxAsk" | "limitPremium" | "shares">,
   tickSize: number) {
   if (!(tickSize > 0)) return [];
   const prices = new Set<number>();
@@ -375,10 +339,8 @@ export function presignPrices(config: Pick<BinanceLeadConfig, "maxAsk" | "limitP
     const limit = leadLimitPrice(ask, config.limitPremium, tickSize);
     if (limit >= ask - EPS) prices.add(limit);
   }
-  // edgeSizing buys 5 / shares / 15: sign each so none waits for a signature.
-  const tiers = config.edgeSizing ? [...new Set([EDGE_SHARES_LOW, config.shares, EDGE_SHARES_HIGH])] : [config.shares];
   return [...prices].map(price => ({ price, shares: leadShares(config.shares, price),
-    sizes: [...new Set(tiers.map(n => leadShares(n, price)))] }));
+    sizes: [leadShares(config.shares, price)] }));
 }
 
 /** `legacy`: a config an older engine or console stored (a published file, the
@@ -425,7 +387,6 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
     throw new Error("restAfterMissSec must be in (0, 30]");
   }
   if (typeof config.regimePause !== "boolean") throw new Error("regimePause must be true or false");
-  if (typeof config.edgeSizing !== "boolean") throw new Error("edgeSizing must be true or false");
   if (config.minEdge !== null && !(finite(config.minEdge) && config.minEdge >= -1 && config.minEdge <= 1)) {
     throw new Error("minEdge must be null or in [-1, 1]");
   }
@@ -778,8 +739,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (config.minEdge !== null && edge !== undefined && edge < config.minEdge) {
       round.reason = `优势 ${edge.toFixed(2)} 低于 ${config.minEdge}，等下一个信号`; return undefined;
     }
-    const sized = edgeShares(edge, config.shares, behindAndLate(event, left));
-    const shares = leadShares(config.edgeSizing ? sized : config.shares, price);
+    const shares = leadShares(config.shares, price);
     if (!this.validSizeAndPrice(instrument, shares, price)) {
       round.reason = "数量或限价不符合交易所规则"; return undefined;
     }
@@ -790,16 +750,8 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       direction, tokenId, clientOrderId: `${this.state.instanceId}:${round.marketId}:${retry ? `retry${retry}` : "1"}`,
       price, shares, createdAt: context.now, status: "CREATED", filledShares: 0,
       signal: { ...signal }, askAtSignal: ask,
-      ...(fair !== undefined && edge !== undefined ? { fair, edge, edgeShares: sized } : {}) };
+      ...(fair !== undefined && edge !== undefined ? { fair, edge } : {}) };
     const funded = this.fund(round, stage, context, knownClients);
-    // A 15-share pick over the round budget falls back to the configured size
-    // (the strongest signals are the ones the budget would drop).
-    if (!funded && config.edgeSizing && round.reason === "超过单场预算，本场不下" && sized > config.shares) {
-      const fallback = leadShares(config.shares, price);
-      if (fallback < shares - EPS && this.validSizeAndPrice(instrument, fallback, price)) {
-        return this.fund(round, { ...stage, shares: fallback }, context, knownClients);
-      }
-    }
     return funded;
   }
 
@@ -1123,10 +1075,12 @@ export class BinanceLeadStrategy implements StrategyPlugin {
           || !validDirection(stage.direction)
           || stage.tokenId !== (stage.direction === "UP" ? round.upTokenId : round.downTokenId)
           || !unitPrice(stage.price) || stage.price > MAX_LIMIT + EPS
-          // A buy is the configured shares, or (edgeSizing) one of the edge
-          // tiers; an adopted one (its signal gone) or an old rest any size.
-          || (stage.signal.tradeTimeMs === 0 || stage.clientOrderId.endsWith(":rest") ? !(stage.shares > 0)
-            : ![round.config.shares, EDGE_SHARES_LOW, EDGE_SHARES_HIGH].some(n => stage.shares === leadShares(n, stage.price)))
+          // A buy is the configured shares. An adopted one (its signal gone),
+          // an old rest, or one placed while size by edge was on (removed
+          // 2026-12-04, its edgeShares recorded) may be any positive size.
+          || ((stage.signal.tradeTimeMs === 0 || stage.clientOrderId.endsWith(":rest") || stage.edgeShares !== undefined)
+            ? !(stage.shares > 0)
+            : stage.shares !== leadShares(round.config.shares, stage.price))
           || (stage.fair !== undefined && !(finite(stage.fair) && stage.fair >= 0 && stage.fair <= 1))
           || (stage.edge !== undefined && !finite(stage.edge))
           || (stage.edgeShares !== undefined && !positive(stage.edgeShares))

@@ -447,7 +447,7 @@ def _strategy_projection(value):
         direct = source.get("directVenues")
         result["directVenues"] = [v for v in direct if v in LEAD_VENUES] if isinstance(direct, list) else None
         result["openLine"] = source.get("openLine") if source.get("openLine") in ("tick", "mean60") else None
-        for flag in ("regimePause", "edgeSizing", "retrySameDirNoBand"):
+        for flag in ("regimePause", "retrySameDirNoBand"):
             result[flag] = source.get(flag) if isinstance(source.get(flag), bool) else None
         result["revision"] = _text(str(source["revision"])) if source.get("revision") is not None else None
         return result
@@ -3140,34 +3140,9 @@ class Ledger:
                   "would_have_won": sum(1 for o in resolved_misses if o["would_have_won"]),
                   "hypothetical_pnl_if_filled": _sum(_hypothetical_pnl(o) for o in resolved_misses)}
 
-        # Size by edge. Shadow (edgeSizing off): each settled filled order's
-        # result scaled to the shares its edge picked (same fill, same price).
-        # Live: the orders sized by edge. Tiers: low (edge < EDGE_LOW, 5
-        # shares), mid (the configured size), high (edge >= EDGE_HIGH, 15),
-        # high_capped (a high edge behind the line and late, 5: _edge_tier).
-        sized = [o for o in settled if o.get("edge") is not None and o.get("edge_shares") is not None and o.get("shares")]
-        shadow_sized = [o for o in sized if o.get("edge_sizing") is not True]
-
-        def _scaled(o):
-            value = pnl_of(o)[0]
-            return None if value is None else value * o["edge_shares"] / o["shares"]
-        tiers = {}
-        for o in sized:
-            label = _edge_tier(o)
-            row = tiers.setdefault(label, {"settled": 0, "won": 0, "pnl_usd": None})
-            row["settled"] += 1
-            row["won"] += o["outcome"] == "won"
-            value = pnl_of(o)[0]
-            if value is not None:
-                row["pnl_usd"] = round((row["pnl_usd"] or 0) + value, 6)
-        for row in tiers.values():
-            row["win_rate"] = _ratio(row["won"], row["settled"])
-        live_sized = [o for o in sized if o.get("edge_sizing") is True]
-        edge_sizing = {"judged": len(sized), "tiers": tiers,
-                       "shadow": {"settled": len(shadow_sized),
-                                  "actual_pnl_usd": _sum(pnl_of(o)[0] for o in shadow_sized),
-                                  "sized_pnl_usd": _sum(_scaled(o) for o in shadow_sized)},
-                       "live": {"settled": len(live_sized), "pnl_usd": _sum(pnl_of(o)[0] for o in live_sized)}}
+        # Size by edge was removed 2026-12-04 (live: 1423 filled orders made
+        # +240 against +308 at the configured size). Older orders keep their
+        # `edge`, `edge_shares` and `edge_sizing`, which the history page shows.
         # The round's first buy is a GTC: how many bought at all, and how their
         # shares split between the immediate (taker) fill and what the resting
         # remainder later filled (maker).
@@ -3299,7 +3274,7 @@ class Ledger:
         return {"run_id": run_id, "range": range, "from": start, "to": now, "run_count": len(run_ids),
                 "funnel": funnel, "misses": misses, "late_by_ms": late_by, "latency": latency,
                 "by_source": {"rows": rows, "lines": lines}, "skips": skips, "by_hour": hours, "gtc": gtc, "regime": regime,
-                "edge_sizing": edge_sizing, "retry": retry}
+                "retry": retry}
 
     def lead_orders_page(self, run_id, *, range="run", limit=200, before=None, official=None, now=None):
         """GET /api/orders/lead: lead orders newest first, with the round's

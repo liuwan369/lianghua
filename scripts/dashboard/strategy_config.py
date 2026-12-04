@@ -28,7 +28,7 @@ def default_config() -> dict:
     return {"assetId": ASSET_ID, "shares": 5, "thresholdBp": 2, "windowMs": 250, "limitPremium": 0.03,
             "fromSec": 15, "toSec": 265, "maxAsk": 0.8, "leadVenues": list(LEAD_VENUES), "tokyoRelay": True,
             "directVenues": list(LEAD_VENUES), "openBandBp": 0, "openLine": "tick", "restAfterMissSec": 5, "regimePause": False,
-            "edgeSizing": False, "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False,
+            "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False,
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
             "ratchetStepUsd": None, "ratchetLiftUsd": None,
@@ -42,7 +42,7 @@ RETRY_MAX = 3
 # A published file may predate these fields; it gets their defaults, as the
 # engine's normalizeBinanceLeadConfig does. Any other missing field is damage.
 ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
-                "edgeSizing", "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
+                "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
                 "retryMax", "retrySameDirNoBand", "minAsk")
 # Settings the engine dropped (73fd2fd, d2bfb59). The engine ignores them in a
 # saved file, so a stored config carrying them loads without them; a submitted
@@ -53,7 +53,14 @@ RETIRED_FIELDS = ("makerHoldSec", "leadSource", "midEdge", "midShares", "highEdg
                   "profitTrailFromUsd", "profitTrailGivebackUsd",
                   # 2026-11-30 (binance-lead.ts RETIRED_CONFIG_KEYS): the FAK entry and
                   # its rest shadow, the exit on a reverse signal, the reverse-only retry.
-                  "entryOrder", "restShadow", "exitOnReverse", "retryReverse", "retryReverseBp")
+                  "entryOrder", "restShadow", "exitOnReverse", "retryReverse", "retryReverseBp",
+                  # 2026-12-04: size by edge (live 1423 filled orders made +240
+                  # against +308 at the configured size, worse on all three
+                  # accounts). The flow signal replaces the idea with traded size.
+                  "edgeSizing")
+# Removed in the build being deployed: dropped from a submitted draft instead of
+# refused, so a browser page from before the deploy can still publish.
+JUST_RETIRED = ("edgeSizing",)
 
 
 def _stored(config):
@@ -73,7 +80,10 @@ def validate_config(config: dict) -> dict:
     """The same ranges as the engine's normalizeBinanceLeadConfig."""
     if not isinstance(config, dict):
         raise ConfigValidationError("请提交完整策略参数，不接受未知字段")
-    result = copy.deepcopy(config)
+    # Just-removed fields only (JUST_RETIRED): a page a browser still has open
+    # may send one, and a stale tab must not block publishing. Older retired
+    # names stay refused, so a genuinely wrong draft is still caught.
+    result = {key: value for key, value in copy.deepcopy(config).items() if key not in JUST_RETIRED}
     defaults = default_config()
     if not set(result) - set(defaults):
         for added in ADDED_FIELDS:
@@ -134,8 +144,6 @@ def validate_config(config: dict) -> dict:
     within("restAfterMissSec", "挂单秒数", 0, 30)
     if not isinstance(result["regimePause"], bool):
         raise ConfigValidationError("行情太乱就暂停必须是开或关")
-    if not isinstance(result["edgeSizing"], bool):
-        raise ConfigValidationError("按优势定股数必须是开或关")
     if result["minEdge"] is not None:
         within("minEdge", "优势下限", -1, 1, low_open=False)
     retries = result["retryMax"]

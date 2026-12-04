@@ -137,9 +137,9 @@ node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds 
 |---|---|
 | `overview.html` + `overview.js` | 总览：每个账户一张卡片（状态、今日、余额、行情、引擎机 CPU 和被抢），参数对比（不同的行标黄），结果对比（买到率、胜率、每股盈亏带样本数，结算不到 20 场标黄）；每 5 s 轮询各账户自己的 `/acct/<id>/api/...` |
 | `auto-trade.html` + `live.js` | 实盘：启停命令、今日数字、信号源、当前场盘口、本场信号与下单 |
-| `stats.html` + `stats.js` | 统计：`/api/stats/lead` 的漏斗、按优势定股数、限价单（立即成交和挂着成交）、没买到的单、没买到后再试（实盘按第几次分，加关着时的模拟）、行情太乱就暂停（模拟）、晚了多少毫秒、速度分解、按信号源、跳过原因、按小时；范围本次运行 / 今天 / 7 天 / 全部。 |
+| `stats.html` + `stats.js` | 统计：`/api/stats/lead` 的漏斗、限价单（立即成交和挂着成交）、没买到的单、没买到后再试（实盘按第几次分，加关着时的模拟）、行情太乱就暂停（模拟）、晚了多少毫秒、速度分解、按信号源、跳过原因、按小时；范围本次运行 / 今天 / 7 天 / 全部。 |
 | `history.html` + `history.js` | 历史：`/api/orders/lead` 分页，按 `market_id` 合成一场一行（第一单和再试；旧版本的挂单补单、反向卖单照样显示），点一行展开看每张单 |
-| `settings.html` + `settings.js` | 设置：策略参数（草稿→发布；分组：开关〔行情太乱就暂停、按优势定股数、再试时同方向不看开盘线〕、信号、什么时候买、怎么买〔每场股数、限价加价、卖价上限、卖价下限、挂单秒数、没买到后再试最多几次〕、风控、高级），账户（只读），系统状态，运行日志，清空统计数据。 |
+| `settings.html` + `settings.js` | 设置：策略参数（草稿→发布；分组：开关〔行情太乱就暂停、再试时同方向不看开盘线〕、信号、什么时候买、怎么买〔每场股数、限价加价、卖价上限、卖价下限、挂单秒数、没买到后再试最多几次〕、风控、高级），账户（只读），系统状态，运行日志，清空统计数据。 |
 | `console.css` | 全站唯一样式表 |
 | `shared/preview-core.js` | 请求（都带本账户前缀 `apiBase` = `/acct/<id>`）、转义模板 `html```、格式化（北京时间）、轮询（标签页隐藏时暂停）、侧栏（账户切换，切过去停在同一页）、每页顶部的账户标记 |
 | `shared/stream.js` | 推送客户端：登记页面的 GET，用一条 EventSource 订阅 |
@@ -173,7 +173,7 @@ Bybit ×2 / 币安 / OKX 直连 + 东京转发 ─> lead-trades 每家去重 ─
 - `decide()` 按 STRATEGY.md 第 3 节的顺序判一个信号，不过就写 `round.reason`，不动 `round.stages`（所以被挡不算用掉机会）。过了就生成一张 stage：`kind` 是 `gtc`（第一单，client id `<instanceId>:<marketId>:1`）或 `retry`（`:retry<n>`）。公允价 `leadFairValue()`、优势、`edgeShares()`（带 `behindAndLate()`）都在这里算；stage 记 `fair`/`edge`/`edgeShares`，`edgeSizing` 关着时下单仍用 `shares`。`fund()` 查预算和余额，15 股超单场预算时退回 `shares`。
 - 再试 `decideRetry()`：本场任何一张单有成交、最后一张不是已结束（CANCELLED / REJECTED / ABANDONED）、核心里本场有在挂、对账中、有预留或有成交的买单、账户持有本场任一 token，都不再试。还有次数就调 `decide(…, retry=n)`；没次数了（含 `retryMax` 0）用同一个 `decide()` 空跑一次（不推 stage、不下单），过了才记 `round.retryShadow`（每场一条），收盘后写 `lead_retry_shadow`（`leadRetryShadowFields`）。被规则挡掉的再试信号，原因放在 `retryNote`，`signalNote()` 只给这个信号的 `lead_signal` 行用，不影响判断。
 - 撤单：每张单从交易所接受（OPEN/PARTIAL，或回复不明但已有订单号的 UNKNOWN）起计时，`restAfterMissSec` 秒后撤剩余；本场任何一张单有成交，其他还挂着的马上撤；撤单没确认 1 s 后重发（UNKNOWN 30 s）；场次结束的收尾撤单兜底。
-- 下单走预签名：`presignPrices` 按每个可能的限价、每种股数（开 `edgeSizing` 时 5 / `shares` / 15）签好，两个 token 都签（再试可能买对面）；普通 GTC 用 FAK 槽位的预签（签名的订单一样，类型在 POST 里，`takePresigned`）。核心：买够股数，或剩余预算不足 0.01 股（`buyBudgetSpent`）就是 FILLED；交易所回 matched、不在挂单列表、预算已花完、成交都确认的单在账户恢复里直接结束（`closeSpent`）。`replaysPreparedOrder` 不重发 binance-lead 的单。
+- 下单走预签名：`presignPrices` 按每个可能的限价签好（每个限价一种股数），两个 token 都签（再试可能买对面）；普通 GTC 用 FAK 槽位的预签（签名的订单一样，类型在 POST 里，`takePresigned`）。核心：买够股数，或剩余预算不足 0.01 股（`buyBudgetSpent`）就是 FILLED；交易所回 matched、不在挂单列表、预算已花完、成交都确认的单在账户恢复里直接结束（`closeSpent`）。`replaysPreparedOrder` 不重发 binance-lead 的单。
 - 恢复 `restore()`：读旧状态时，`kind` 为空或 `fak` 读成 `gtc`、`rest` 读成 `retry`；client id 认 `:1`、`:retry1..3`，第 1 张再试也认旧的 `:retry`、`:rest`；丢掉 `exitFirst`、`exit`、旧形状的 `retryShadow` 和退役的配置键（`RETIRED_CONFIG_KEYS`）。`adoptOrder()` 认回只在核心里的本场订单，只认作下一张（`stages.length` 正好等于它的编号），认回的单也有按时撤单。
 - journal：每个信号一行 `lead_signal`（信号字段、场次、结果 `order_submitted`/`skipped`/`no_round`/`stopping`、原因、下单的限价和卖价）；每笔订单一行 `lead_order`（`leadOrderFields`，`event_id = lead_order:<clientOrderId>`，到终态时写，否则场次结束或停机时按当时状态写），带信号来源、各阶段时间（`trade_time_ms` 是交易所时钟，`signal_recv_ms`/`decision_ms`/`post_sent_ms`/`ack_ms` 是本机墙钟）、`t_*` 差值、卖价消失时间 `ask_gone_ms` 和没买满时的 `late_by_ms`、`taker_shares`/`maker_shares`、`retry_n`；`platform_settlement` 带 `winning_token_id`/`winning_side`。字段表见 [API.md](API.md)。
 - 状态行（`statusRuntime`，约 6 KB）只带控制台读的字段：`strategy_runtime.currentRound` 是当前场的完整 `getStatus()`（`config`、`stages`、`reason`、`latest`，加上 `roundOutcome` 的持仓和两种结果的盈亏）；`rounds` 只有还在结算的其他场；`snapshots` 只有当前场，每边 5 档。

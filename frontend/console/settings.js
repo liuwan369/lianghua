@@ -42,12 +42,11 @@
   // The switches: [key, name, what it does].
   const SWITCHES = [
     ["regimePause", "行情太乱就暂停", "信号前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 就不下这个信号；刚启动不满 5 分钟算不出时也不下"],
-    ["edgeSizing", "按优势定股数", "优势 ≥ 0.07 买 15 股（信号时还落后开盘线 1.5 bp 以上、离结束不到 150 秒的买 5 股），< −0.04 买 5 股，其余按每场股数"],
     ["retrySameDirNoBand", "再试时同方向不看开盘线", "只对再试的单：信号和第一单同方向时，超出开盘线范围也买（卖价上限等其他规则照用）；样本少，建议先关着"],
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
-    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "edgeSizing", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
+    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"];
 
   // inputs: {<field>: string, openLine, tokyoRelay: bool, leadVenues/directVenues: string[]} -> {config, errors}
@@ -94,7 +93,6 @@
     config.directVenues = ALL_VENUES.filter((venue) => (inputs.directVenues || []).includes(venue));
     config.openLine = inputs.openLine === "mean60" ? "mean60" : "tick";
     config.regimePause = inputs.regimePause === true;
-    config.edgeSizing = inputs.edgeSizing === true;
     config.retrySameDirNoBand = inputs.retrySameDirNoBand === true;
     const ordered = Object.fromEntries(CONFIG_KEYS.map((key) => [key, config[key]]));
     return { config: ordered, errors };
@@ -114,7 +112,6 @@
     inputs.directVenues = Array.isArray(config?.directVenues) ? config.directVenues : [...ALL_VENUES];
     inputs.openLine = config?.openLine === "mean60" ? "mean60" : "tick";
     inputs.regimePause = config?.regimePause === true;
-    inputs.edgeSizing = config?.edgeSizing === true;
     inputs.retrySameDirNoBand = config?.retrySameDirNoBand === true;
     // An older config has no retryMax: retries off.
     if (inputs.retryMax === "") inputs.retryMax = "0";
@@ -264,7 +261,6 @@
     inputs.openLine = $('[data-field="openLine"]').value;
     inputs.tokyoRelay = $('[data-field="tokyoRelay"]').checked;
     inputs.regimePause = $('[data-field="regimePause"]').checked;
-    inputs.edgeSizing = $('[data-field="edgeSizing"]').checked;
     inputs.retrySameDirNoBand = $('[data-field="retrySameDirNoBand"]').checked;
     inputs.leadVenues = ALL_VENUES.filter((venue) => $(`[data-venue="${venue}"]`).checked);
     inputs.directVenues = ALL_VENUES.filter((venue) => $(`[data-direct="${venue}"]`).checked);
@@ -276,7 +272,6 @@
     $('[data-field="openLine"]').value = inputs.openLine;
     $('[data-field="tokyoRelay"]').checked = inputs.tokyoRelay;
     $('[data-field="regimePause"]').checked = inputs.regimePause;
-    $('[data-field="edgeSizing"]').checked = inputs.edgeSizing;
     $('[data-field="retrySameDirNoBand"]').checked = inputs.retrySameDirNoBand;
     for (const venue of ALL_VENUES) $(`[data-venue="${venue}"]`).checked = inputs.leadVenues.includes(venue);
     for (const venue of ALL_VENUES) $(`[data-direct="${venue}"]`).checked = inputs.directVenues.includes(venue);

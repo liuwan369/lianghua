@@ -117,10 +117,17 @@ assert.equal(res({ ...buy, filled_shares: 0, status: "CANCELLED", outcome: "lost
 // Its detail shows both orders.
 const open = String(H.renderRows(rounds, new Set(["0xr"])));
 const opened = text(open.match(/<tr class="detail">[\s\S]*?<\/tr>/)[0]);
-for (const piece of ["第一单", "反向信号卖出（旧版本）", "信号时买一 0.89 · 收回 $8.78 · 比拿到结算 +$8.78", "公允价 0.66 · 优势 +0.012 · 会按 10 股"]) {
+for (const piece of ["第一单", "反向信号卖出（旧版本）", "信号时买一 0.89 · 收回 $8.78 · 比拿到结算 +$8.78", "公允价 0.66 · 优势 +0.012 · 当时会按优势买 10 股"]) {
   assert.ok(opened.includes(piece), `detail: ${piece}: ${opened}`);
 }
-assert.ok(text(H.detail({ ...buy, edge: -0.05, edge_shares: 5, edge_sizing: true })).includes("优势 -0.050 · 已按 5 股"));
+// Size by edge was removed 2026-12-04: an order placed while it was on still
+// shows the shares it picked, a newer one (no edge_shares) only its edge.
+assert.ok(text(H.detail({ ...buy, edge: -0.05, edge_shares: 5, edge_sizing: true }))
+  .includes("优势 -0.050 · 当时已按优势买 5 股"));
+assert.ok(text(H.detail({ ...buy, edge: -0.05, edge_shares: null, edge_sizing: null }))
+  .includes("优势 -0.050"), "a newer order shows the edge alone");
+assert.ok(!text(H.detail({ ...buy, edge: -0.05, edge_shares: null, edge_sizing: null })).includes("按优势买"),
+  "and no sizing line");
 
 // Retry after a miss (2026-11-30): up to three retries in one round. The row
 // shows the buy that got shares (else the last one tried), tagged with its

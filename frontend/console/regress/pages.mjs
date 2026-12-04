@@ -183,11 +183,11 @@ for (const [reason, words] of [["daily loss limit", "今天已止损"], ["daily 
   assert.ok(!/type="password"|私钥输入|控制密码/.test(page.node("#app").innerHTML), "no credential or password inputs");
   // Grouped: the switches first, then signal / when / how / risk; every input once.
   const app = page.node("#app").innerHTML;
-  const order = ["<h3>开关", "<b>行情太乱就暂停", "<b>按优势定股数", "<b>再试时同方向不看开盘线", "<h3>信号", "<h3>什么时候买", "<h3>怎么买", "<h3>风控",
+  const order = ["<h3>开关", "<b>行情太乱就暂停", "<b>再试时同方向不看开盘线", "<h3>信号", "<h3>什么时候买", "<h3>怎么买", "<h3>风控",
     "<summary>高级"].map((t) => app.indexOf(t));
   assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `groups in order: ${order}`);
   for (const key of ["shares", "thresholdBp", "windowMs", "limitPremium", "maxAsk", "fromSec", "toSec", "openBandBp", "openLine", "tokyoRelay",
-    "restAfterMissSec", "regimePause", "edgeSizing", "retryMax", "retrySameDirNoBand", "minAsk", "roundBudgetUsd", "totalBudgetUsd",
+    "restAfterMissSec", "regimePause", "retryMax", "retrySameDirNoBand", "minAsk", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "maxRounds", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds"]) {
     assert.equal(app.split(`data-field="${key}"`).length - 1, 1, `one input for ${key}`);
   }

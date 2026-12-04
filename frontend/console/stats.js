@@ -46,26 +46,6 @@
       ${card("股数", `立即 ${fmt.shares(gtc.taker_shares)} · 挂单 ${fmt.shares(gtc.maker_shares)}`, "立即 = 吃单成交，挂单 = 挂着时成交")}
     </div><p class="note">每一单都是限价单：能成交的立即成交，剩下的挂着，到时撤单。只算每场的第一单。</p>`;
   };
-  // Size by edge (edgeSizing): the fair value at the signal less the limit
-  // and fee. Shadow while off: each order's result scaled to the shares its
-  // edge would have picked.
-  const TIERS = [["low", "优势 < -0.04（买 5 股）"], ["mid", "中间（原股数）"], ["high", "优势 ≥ 0.07（买 15 股）"],
-    // Since 2026-12-01: a high edge still 1.5 bp behind the line with under 150 s left buys 5; shown when there are any.
-    ["high_capped", "优势 ≥ 0.07 但落后又晚（买 5 股）", true]];
-  const renderEdge = (e) => {
-    if (!e) return html`<p class="empty">没有数据</p>`;
-    if (!e.judged) return html`<p class="empty">还没有带优势记录的单（新版本部署后开始记录）</p>`;
-    const shadow = e.shadow || {}, live = e.live || {}, tiers = e.tiers || {};
-    const diff = num(shadow.sized_pnl_usd) === null || num(shadow.actual_pnl_usd) === null ? null : shadow.sized_pnl_usd - shadow.actual_pnl_usd;
-    return html`<div class="table-wrap"><table class="t"><thead><tr><th class="l">优势档</th><th>已出结果</th><th>胜率</th><th>盈亏</th></tr></thead><tbody>
-      ${TIERS.filter(([key, , optional]) => !optional || tiers[key]).map(([key, text]) => html`<tr><td class="l">${text}</td><td class="num">${fmt.int(tiers[key]?.settled ?? 0)}</td><td class="num">${fmt.pct(tiers[key]?.win_rate ?? null)}</td><td class="num ${fmt.tone(tiers[key]?.pnl_usd)}">${fmt.money(tiers[key]?.pnl_usd ?? null)}</td></tr>`)}
-      </tbody></table></div>
-      <div class="cards" style="margin-top:10px">
-      ${shadow.settled ? html`${card("模拟：按优势定股", fmt.money(shadow.sized_pnl_usd), `原股数 ${fmt.money(shadow.actual_pnl_usd)} · ${fmt.int(shadow.settled)} 单`, fmt.tone(shadow.sized_pnl_usd))}
-        ${card("如果开了", fmt.money(diff), "比原股数多赚（负 = 少赚）", fmt.tone(diff))}` : ""}
-      ${live.settled ? card("实盘按优势定股", fmt.money(live.pnl_usd), `${fmt.int(live.settled)} 单`, fmt.tone(live.pnl_usd)) : ""}
-    </div><p class="note">优势 = 信号时的公允价（离开盘线多远、剩多少秒、前 5 分钟波动）- 限价 - 手续费。模拟按同样的成交价把盈亏换算成 5 / 15 股，偏乐观（大单不一定都能买到）。</p>`;
-  };
   // Shadow regime pause (records only): orders whose signal came in a wild
   // market (more than 12 signals, or a 1 s std above 0.89 bp, in 5 min).
   const renderRegime = (g) => {
@@ -143,10 +123,10 @@
       </tbody></table></div>`;
   };
   const renderAll = (data) => ({
-    funnel: renderFunnel(data?.funnel), misses: renderMisses(data?.misses), gtc: renderGtc(data?.gtc), edge: renderEdge(data?.edge_sizing), regime: renderRegime(data?.regime), retry: renderRetry(data?.retry), late: renderLate(data?.late_by_ms),
+    funnel: renderFunnel(data?.funnel), misses: renderMisses(data?.misses), gtc: renderGtc(data?.gtc), regime: renderRegime(data?.regime), retry: renderRetry(data?.retry), late: renderLate(data?.late_by_ms),
     latency: renderLatency(data?.latency), sources: renderBySource(data?.by_source), skips: renderSkips(data?.skips), hours: renderHours(data?.by_hour),
   });
-  window.PolyStats = Object.freeze({ renderAll, renderFunnel, renderMisses, renderGtc, renderEdge, renderRegime, renderRetry, renderLate, renderLatency, renderBySource, renderSkips, renderHours });
+  window.PolyStats = Object.freeze({ renderAll, renderFunnel, renderMisses, renderGtc, renderRegime, renderRetry, renderLate, renderLatency, renderBySource, renderSkips, renderHours });
 
   const section = (key, title, meta = "") => html`<section class="panel"><div class="panel-head"><h2>${title}</h2><span class="panel-meta">${meta}</span></div><div data-part="${key}"></div></section>`;
   const root = P.mount("stats", "统计", "领先策略的漏斗、没买到的单、速度和按来源的结果，全部从账本算。", html`

@@ -759,10 +759,11 @@ export function leadOrderFields(round: Readonly<LeadRound> | undefined, stage: R
   return { stage: retry ? "retry" : "gtc", retry_n: retry && stage ? retryNumber(stage) : null, rest_mode: stage ? "gtc" : null,
     signals300: signal?.signals300 ?? null, vol300_bp: signal?.vol300Bp ?? null,
     regime_pause: signal && (Number.isFinite(signal.signals300) || Number.isFinite(signal.vol300Bp)) ? regime.pause : null,
-    // Size by edge (shadow while edgeSizing is off): the fair value and edge
-    // at the decision, the shares the edge picks and the shares sent.
+    // The fair value and edge at the decision (minEdge gates on the edge, and
+    // the flow comparison reads it). `edge_shares` and `edge_sizing` stay null:
+    // size by edge was removed 2026-12-04, and older rows keep their values.
     fair: stage?.fair ?? null, edge: stage?.edge ?? null, edge_shares: stage?.edgeShares ?? null,
-    edge_sizing: config ? config.edgeSizing : null,
+    edge_sizing: null,
     regime_reason: regime.reason,
     taker_shares: stage ? sharesBy(false) : null,
     maker_shares: stage ? sharesBy(true) : null,

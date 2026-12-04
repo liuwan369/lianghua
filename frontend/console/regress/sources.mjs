@@ -96,8 +96,8 @@ const base = { leadVenues: ["bybit"], tokyoRelay: true, thresholdBp: 2, windowMs
 const plain = L.strategyNote(base);
 assert.ok(plain.includes("限价单买 10 股") && plain.includes("挂 5 秒") && plain.includes("一场最多一笔") && plain.includes("持有到结算")
   && !plain.includes("再试") && !plain.includes("暂停"), plain);
-const all = L.strategyNote({ ...base, edgeSizing: true, regimePause: true, retryMax: 2, retrySameDirNoBand: true });
-for (const piece of ["限价单买 按优势 5/10/15 股", "没买到再等信号，最多再试 2 次（和第一单同方向时不看开盘线），买到就停", "行情太乱就暂停", "持有到结算"]) {
+const all = L.strategyNote({ ...base, regimePause: true, retryMax: 2, retrySameDirNoBand: true });
+for (const piece of ["限价单买 10 股", "没买到再等信号，最多再试 2 次（和第一单同方向时不看开盘线），买到就停", "行情太乱就暂停", "持有到结算"]) {
   assert.ok(all.includes(piece), `note has ${piece}: ${all}`);
 }
 // The edge minimum (2026-11-24): named when set, absent when null.
