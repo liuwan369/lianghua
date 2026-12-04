@@ -1500,14 +1500,35 @@ class Ledger:
             after = (event.get("asset_id"), event.get("market_id"), event.get("market"), event.get("round_id"))
             return (json.dumps(event, allow_nan=False), before != after)
 
-        for row in db.execute("SELECT id,payload FROM events WHERE run_id=?", (run_id,)).fetchall():
+        # Only rows naming this market (its condition id, slug or round) can
+        # change: _apply_identity matches nothing else. Reading every row of the
+        # run here cost 53 s and ~300 MB a round on a 17 h run (account 2,
+        # 2026-12-03) and starved the console under its memory limit. A row
+        # whose market is already the canonical slug with its round set is done.
+        names = sorted({value for value in (
+            _identity_value(asset_id, market_id), _identity_value(asset_id, old_key),
+            _identity_value(asset_id, canonical), market_id, old_key, canonical) if isinstance(value, str) and value})
+        marks = ",".join("?" for _ in names)
+        # The raw text test first (instr, 0.7 s over 279 MB on pm-ire): a row
+        # naming the market or round has the string in its JSON; json_extract
+        # alone parsed every row (3.9 s cold).
+        needles = [*names, *([round_id] if round_id else [])]
+        literal = "(" + " OR ".join("instr(payload,?)>0" for _ in needles) + ")"
+        mentions = (f"{literal} AND (json_extract(payload,'$.market_id') IN ({marks}) OR json_extract(payload,'$.market') IN ({marks})"
+                    + (" OR json_extract(payload,'$.round_id')=?" if round_id else "") + ")")
+        done = ("NOT (json_extract(payload,'$.market')=? AND json_extract(payload,'$.round_id') IS NOT NULL "
+                "AND json_extract(payload,'$.market_id') IS NOT NULL)")
+        scope = [*needles, *names, *names, *([round_id] if round_id else []), _identity_value(asset_id, canonical)]
+        for row in db.execute(f"SELECT id,payload FROM events WHERE run_id=? AND {mentions} AND {done}",
+                              (run_id, *scope)).fetchall():
             payload, changed = update_payload(row["payload"])
             if changed:
                 db.execute("UPDATE events SET payload=?,asset_id=? WHERE id=?", (payload, _asset_from(json.loads(payload)) or "", row["id"]))
-        for table, where in (("order_details", "run_id=?"), ("trade_details", "run_id=?")):
+        for table, where in (("order_details", f"run_id=? AND {mentions} AND {done}"),
+                             ("trade_details", f"run_id=? AND {mentions} AND {done}")):
             if not Ledger._has_table(db, table):
                 continue
-            for row in db.execute(f"SELECT rowid,payload FROM {table} WHERE {where}", (run_id,)).fetchall():
+            for row in db.execute(f"SELECT rowid,payload FROM {table} WHERE {where}", (run_id, *scope)).fetchall():
                 payload, changed = update_payload(row["payload"])
                 if changed:
                     db.execute(f"UPDATE {table} SET payload=?,asset_id=? WHERE rowid=?", (payload, _asset_from(json.loads(payload)) or "", row["rowid"]))
@@ -3262,8 +3283,13 @@ class Ledger:
             else:
                 # Hundreds of signals a day would bury the run log's errors;
                 # signals and lead orders are read on their own
-                # (kinds=["lead_signal"], lead_orders_page).
-                clause += " AND kind NOT IN ('lead_signal','lead_order','lead_exit_shadow','lead_retry_shadow')"
+                # (kinds=["lead_signal"], lead_orders_page). Named as the kinds
+                # kept, not the ones dropped: a NOT IN read the run's rows newest
+                # first and skipped every signal (20k rows, 0.6~9.6 s on pm-ire
+                # 2026-12-03); an IN reads order_event_page per kind.
+                kinds = tuple(sorted(EVENT_KINDS - {"lead_signal", "lead_order", "lead_exit_shadow", "lead_retry_shadow"}))
+                clause += f" AND kind IN ({','.join('?' for _ in kinds)})"
+                args.extend(kinds)
             if asset_id is not None:
                 asset_id = _query_asset(asset_id)
                 clause += " AND asset_id=?"
@@ -3275,7 +3301,10 @@ class Ledger:
                 clause += " AND json_extract(payload,'$.round_id')=?"
                 args.append(round_id)
             args.append(limit + 1)
-            rows = list(db.execute("SELECT id,byte_offset,payload FROM events WHERE run_id=? AND kind!='platform_status'"
+            # INDEXED BY: the planner prefers event_page (run_id, id) for the
+            # ORDER BY and then filters kind row by row.
+            rows = list(db.execute("SELECT id,byte_offset,payload FROM events INDEXED BY order_event_page "
+                                   "WHERE run_id=? AND kind!='platform_status'"
                                    + clause + " ORDER BY id DESC LIMIT ?", args))
             items = [{"id": row["id"], "byte_offset": row["byte_offset"], **json.loads(row["payload"])} for row in rows[:limit]]
             return {"run_id": run_id, "events": items,
