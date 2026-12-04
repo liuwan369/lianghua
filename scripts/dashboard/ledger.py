@@ -425,6 +425,9 @@ def _trade_revision(prior, event):
 STRATEGY_ID = "binance-lead"
 # Signals kept on the runtime view, newest first; the full list is /api/events.
 LEAD_SIGNALS_KEPT = 20
+# lead_signal events kept per run (the newest); lead_signals keeps every one.
+SIGNAL_EVENTS_KEPT = 1000
+SIGNAL_PRUNE_EVERY_SEC = 60
 
 
 def _strategy_projection(value):
@@ -1256,6 +1259,41 @@ class Ledger:
         finally:
             db.close()
 
+    def _prune_signal_events(self, now=None):
+        """Keep each run's newest SIGNAL_EVENTS_KEPT lead_signal events.
+
+        A run's signals were 94% of the ledger (12-04: 1.2 GB of account 1's
+        2 GB, more than pm-ire's memory), and only the newest 20 of a run are
+        read (runtime_stats); the statistics read lead_signals, which is kept
+        in full. The journal on the trading box keeps every signal, and the
+        read offset only moves forward, so a deleted row is never re-read.
+        At most once a minute; the freed pages go back in _reclaim_free_pages."""
+        if self.readonly:
+            return 0
+        now = time.monotonic() if now is None else now
+        if now - getattr(self, "_signals_pruned_at", -1e9) < SIGNAL_PRUNE_EVERY_SEC:
+            return 0
+        self._signals_pruned_at = now
+        removed = 0
+        try:
+            with self._connect() as db:
+                for (run_id,) in db.execute("SELECT run_id FROM kind_counts WHERE kind='lead_signal' AND count>?",
+                                            (SIGNAL_EVENTS_KEPT,)).fetchall():
+                    cut = db.execute("SELECT id FROM events INDEXED BY order_event_page WHERE run_id=? AND kind='lead_signal' "
+                                     "ORDER BY id DESC LIMIT 1 OFFSET ?", (run_id, SIGNAL_EVENTS_KEPT - 1)).fetchone()
+                    if cut is None:
+                        continue
+                    gone = db.execute("DELETE FROM events WHERE run_id=? AND kind='lead_signal' AND id<?",
+                                      (run_id, cut[0])).rowcount
+                    removed += gone
+                    # A listed signal row that is gone needs no backfill.
+                    db.execute("DELETE FROM identity_pending WHERE run_id=? AND tbl='events' AND rowkey<? "
+                               "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id=identity_pending.rowkey)",
+                               (run_id, cut[0]))
+        except sqlite3.Error:
+            return 0
+        return removed
+
     def _reclaim_free_pages(self):
         """Return space freed by retention pruning to the filesystem.
 
@@ -1867,6 +1905,7 @@ class Ledger:
         except OSError:
             before = None
         result = self.ingest(run_id, **limits)
+        self._prune_signal_events()
         self._reclaim_free_pages()
         if not result["pending"] and not result["error"] and before is not None:
             try:

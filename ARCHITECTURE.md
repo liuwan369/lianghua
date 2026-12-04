@@ -118,7 +118,7 @@ node dist/cli/platform.js --live --duration-sec <N> --status-sec 2 --max-rounds 
 | `dashboard/replica.py` | 运行记录按字节复制（控制台副本 + 代理那头读取），对不上就停 |
 | `migrate_console_data.py` | 一次性：把控制台的账本和运行选择从 `backend/engine/results` 复制到 `data/console`（只复制、不删）；多账户后 `data/console` 改名成账户 1 的 `data/console-1` |
 | `dashboard/push.py` | `PushHub`：SSE 推送，按路径节奏重渲染 |
-| `dashboard/ledger.py` | 账本：journal 解析与查询（场次、订单、成交、结算、统计）；`_strategy_projection` 投影 binance-lead 的 getStatus，`platform_status` 只覆盖 `platform_runtime`（每个 run 一行，不进事件表）；`lead_signal` 进事件表，同时把 outcome 和跳过原因分类存进 `lead_signals`，最近 20 条随运行快照给控制台；`data_version` 每次业务写入加一，控制面按它缓存统计；写入时还缺场次名、场次号或市场号的行记进 `identity_pending`，状态行带来新场次的市场映射时只回填这张表里的行，补全了就删掉；不扫整个运行（12-03 一场要 53 秒、300 MB，撞上控制台的 400 MB 内存上限）。旧账本第一次打开时从现有行补出这张表（迁移 `identity_pending_v1`） |
+| `dashboard/ledger.py` | 账本：journal 解析与查询（场次、订单、成交、结算、统计）；`_strategy_projection` 投影 binance-lead 的 getStatus，`platform_status` 只覆盖 `platform_runtime`（每个 run 一行，不进事件表）；`lead_signal` 进事件表，同时把 outcome 和跳过原因分类存进 `lead_signals`，最近 20 条随运行快照给控制台；`data_version` 每次业务写入加一，控制面按它缓存统计；写入时还缺场次名、场次号或市场号的行记进 `identity_pending`，状态行带来新场次的市场映射时只回填这张表里的行，补全了就删掉；不扫整个运行（12-03 一场要 53 秒、300 MB，撞上控制台的 400 MB 内存上限）。旧账本第一次打开时从现有行补出这张表（迁移 `identity_pending_v1`）。事件表里的 `lead_signal` 每个运行只留最新 1000 条（`SIGNAL_EVENTS_KEPT`，每分钟最多删一次，删完 `VACUUM`）：页面只读最新 20 条，统计读 `lead_signals`（全部保留）；原始信号都在交易机的 journal 里 |
 | `dashboard/projection_worker.py` | 投影子进程，不读账户配置 |
 | `dashboard/read_model.py` | 拉起并读取投影快照 |
 | `dashboard/official_pnl.py` | 从 Data API 结果按场次算官方盈亏 |
