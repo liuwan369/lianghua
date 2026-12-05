@@ -53,6 +53,10 @@
     return html`<span class="${agree ? (a > 0 ? "up" : "down") : "muted"}">${signed(a)} / ${signed(b)}</span>${agree ? "" : html` <small class="muted">不一致</small>`}`;
   };
   const sample = (n) => (num(n) !== null && n < SMALL ? "small-sample" : "");
+  // The calibrated fill estimate (900 ms rows only, 2026-12-05); older 600 ms rows are counted apart.
+  const fillCell = (t) => (num(t.fill_rate) === null
+    ? html`<span class="muted">--</span>${num(t.fill_old) ? html` <small class="muted">${fmt.int(t.fill_old)} 场旧口径不算</small>` : ""}`
+    : html`${fmt.pct(t.fill_rate)} <small class="muted">${fmt.int(t.fill_known)} 场${num(t.fill_old) ? `，${fmt.int(t.fill_old)} 场旧口径不算` : ""}</small>`);
 
   const renderMain = (answer, config) => {
     if (!answer) return html`<p class="empty">读不到这个账户</p>`;
@@ -60,22 +64,24 @@
     if (!rows.length) return html`<p class="empty">还没有判过的场。引擎开着「成交流模拟记录」跑起来以后，每场结束、官方结果出来（约 1~2 分钟）这里就有数。${num(answer.rounds_unknown) ? ` 现在有 ${answer.rounds_unknown} 场在等结果。` : ""}</p>`;
     const lead = rows.find((r) => r.source === "lead2bp");
     return html`<div class="table-wrap"><table class="t compare">
-      <thead><tr><th class="l">信号源</th><th>判过的场</th><th>方向对</th><th>比 2bp</th><th>买到率（估）</th><th>卖价中位</th><th>每股</th><th>只算买到的每股</th><th>买到的合计（每场 5 股）</th><th>前半 / 后半</th></tr></thead>
+      <thead><tr><th class="l">信号源</th><th>判过的场</th><th>方向对</th><th>比 2bp</th><th>卖价中位</th><th>每股（全算买到）</th><th>前半 / 后半</th><th class="muted">买到率（估）</th><th class="muted">只算买到的每股（估）</th><th class="muted">买到的合计（每场 5 股，估）</th></tr></thead>
       <tbody>${rows.map((t) => html`<tr${t.source === "lead2bp" ? html` class="differs"` : ""}>
         <td class="l">${name(t.source, config)}</td>
         <td><span class="${sample(t.rounds)}">${fmt.int(t.rounds)}</span></td>
         <td>${fmt.pct(t.win_rate)} <small class="muted">±${num(t.win_ci) === null ? "--" : (t.win_ci * 100).toFixed(1)}</small></td>
         <td>${t.source === "lead2bp" || num(lead?.win_rate) === null || num(t.win_rate) === null ? ""
           : html`<span class="${fmt.tone(t.win_rate - lead.win_rate)}">${signed((t.win_rate - lead.win_rate) * 100, 1)} 点</span>`}</td>
-        <td>${fmt.pct(t.fill_rate)} <small class="muted">${fmt.int(t.fill_known)} 场有数</small></td>
         <td>${fmt.price(t.ask_median)}</td>
         <td><span class="${fmt.tone(t.per_share)}">${signed(t.per_share)}</span></td>
-        <td><span class="${fmt.tone(t.per_share_filled)}">${signed(t.per_share_filled)}</span></td>
-        <td><span class="${fmt.tone(t.pnl_filled_5)}">${fmt.money(t.pnl_filled_5)}</span></td>
-        <td>${halves(t)}</td></tr>`)}</tbody></table></div>
+        <td>${halves(t)}</td>
+        <td>${fillCell(t)}</td>
+        <td>${num(t.per_share_filled) === null ? "--" : html`<span class="${fmt.tone(t.per_share_filled)}">${signed(t.per_share_filled)}</span>`}</td>
+        <td>${num(t.per_share_filled) === null ? "--" : html`<span class="${fmt.tone(t.pnl_filled_5)}">${fmt.money(t.pnl_filled_5)}</span>`}</td></tr>`)}</tbody></table></div>
       <p class="note">每个信号源一场只取<b>第一个</b>过了上面条件的信号（和实盘一样一场一笔），按这一场的<b>官方结果</b>判对错；还没出结果的场不算。
-      「买到率」是估的：信号后 600 毫秒的卖价还在限价（卖价 + 加价）以内就算买得到。真实买到率要实盘才知道，11-23 校准过一次：回测说 83%，实盘 57%，所以这一列只拿来横着比。
-      「每股」是按限价买、扣吃单费、拿到结算的纸面盈亏，没买到的也算。前后两半同号才算数，判过不到 ${SMALL} 场的标黄。</p>`;
+      <b>「方向对」是最可信的一列</b>，和买不买得到无关。「每股（全算买到）」假设每个信号都按限价买到了，扣吃单费、拿到结算；前后两半同号才算数，判过不到 ${SMALL} 场的标黄。</p>
+      <p class="note">灰色三列是估的，<b>偏乐观，别当成真能赚的钱</b>。按 11-20~11-30 实盘 2930 单在伦敦录制盘口上逐单重放校准（12-05）：信号后 ${answer.fill_delay_ms ?? 900} 毫秒卖价还在限价以内就算买到，这样估出的买到率 50%，实盘 53%；但<b>具体哪一单买得到，盘口里基本看不出来</b>（逐单只对 54%）。
+      实盘里买到的单胜率 46.9%、没买到的 59.2%：好单常被别人先抢走。这条规则只还原了一半，所以「只算买到的」再按胜率低 ${Math.round((answer.fill_win_penalty ?? 0.03) * 100)} 个点修正。
+      这是用 2bp 的实盘单校准的，成交流没下过实盘单，它的「好单买不到」可能更重也可能更轻，只有真下单才知道。12-05 之前记的信号只有 600 毫秒的卖价（那时估成 70%，太高），不参与买到率。</p>`;
   };
 
   const renderVs = (answer, config) => {

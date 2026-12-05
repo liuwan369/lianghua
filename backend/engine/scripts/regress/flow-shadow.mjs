@@ -114,6 +114,11 @@ const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20 }];
   const row = round.rows[0];
   assert.equal(row.askAfter, 0.51, `the ask ${ASK_AFTER_MS} ms later`);
   assert.equal(row.ask, 0.42, "the signal's own ask is unchanged");
+  // 2026-12-05: 900 ms, calibrated on 2930 live first orders replayed on the
+  // London recording (the delay whose fill rate matches live), and each row
+  // says which delay it was sampled at, so older 600 ms rows stay readable.
+  assert.equal(ASK_AFTER_MS, 900);
+  assert.equal(row.askAfterMs, 900, "the row carries its sampling delay");
 }
 
 // 5 every set counts all four feeds, Binance spot included.

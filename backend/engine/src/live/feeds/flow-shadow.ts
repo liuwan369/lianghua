@@ -73,9 +73,11 @@ export interface FlowShadowRow {
   vol300Bp?: number;
   fair?: number;
   edge?: number;
-  /** Filled in at the round's close. */
+  /** Filled in ASK_AFTER_MS after the signal. */
   askAfter?: number;
   askAfterAtMs?: number;
+  /** The delay askAfter was sampled at (ASK_AFTER_MS then; 2026-12-05 on). */
+  askAfterMs?: number;
 }
 
 export interface FlowShadowRound {
@@ -102,10 +104,14 @@ export interface FlowShadowContext {
 }
 
 /** How long after a signal the ask is sampled again, to estimate whether the
- * order would have filled: the taker hold is 150 ms and matching takes a few
- * hundred more (live median 770 ms). The console compares this ask with the
- * signal's ask + the limit premium. */
-export const ASK_AFTER_MS = 600;
+ * order would have filled (the console compares it with ask + the premium).
+ * 900 ms (2026-12-05): 2930 live first orders (11-20..11-30) replayed on the
+ * London recording, "the ask is still within the limit d ms later" gave a fill
+ * rate of 70% at 600 ms, 50% at 900, 40% at 1200, against live's 53%; 900 is
+ * also the live reply median (868 ms). Which order fills is barely visible in
+ * the book (54% order by order), so this sets the rate's level, nothing more
+ * (E:/pm-backup/live/day-1205/calib.py). Rows written before carry 600. */
+export const ASK_AFTER_MS = 900;
 /** Rows kept per round AND per source. The cap is per source because the 2 bp
  * rule fires hundreds of times in a wild round (London 11-25: 728 rows in two
  * rounds): one shared cap let it crowd the flow rows out of exactly the rounds
@@ -225,7 +231,7 @@ export class FlowShadowRecorder {
       this.pendingHead += 1;
       const asks = this.context.asksFor(row.marketId);
       const ask = asks ? (row.direction === "UP" ? asks.upAsk : asks.downAsk) : undefined;
-      if (ask !== undefined) { row.askAfter = ask; row.askAfterAtMs = nowMs; }
+      if (ask !== undefined) { row.askAfter = ask; row.askAfterAtMs = nowMs; row.askAfterMs = ASK_AFTER_MS; }
     }
     // Compact once the consumed head is most of the array.
     if (this.pendingHead > 256 && this.pendingHead * 2 > this.pending.length) {

@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS flow_signals (
  net_btc REAL, window_trades INTEGER, move_bp REAL, ask REAL, other_ask REAL, band_bp REAL,
  signals300 REAL, vol300_bp REAL, fair REAL, edge REAL, ask_after REAL, capped INTEGER NOT NULL DEFAULT 0,
  winner TEXT,
+ ask_after_ms REAL,
  PRIMARY KEY(run_id, market_id, seq)
 );
 CREATE INDEX IF NOT EXISTS flow_signal_time ON flow_signals(round_start);
@@ -157,6 +158,14 @@ EVENT_KINDS = frozenset({"quote", "fill", "taker", "cancel", "resolved", "reset"
 # A round's flow rows (cli/platform.ts leadFlowRoundFields): projected into
 # flow_signals, never into the events table.
 FLOW_SOURCES_RE = re.compile(r"(lead2bp|w\d{2,4}n\d{2,4}|custom)\Z")
+# The flow comparison's fill estimate, calibrated 2026-12-05 on 2930 live first
+# orders replayed on the London recording (E:/pm-backup/live/day-1205/calib.py):
+# "the ask is still within the limit 900 ms after the signal" gave 50% against
+# live's 53% (600 ms gave 70%). Live, the orders that filled won 46.9% and those
+# that did not would have won 59.2%; the rule's filled ones win 49.6% against
+# 55.6%, half that gap, so its filled ones are taken to win 3 points less.
+FLOW_FILL_DELAY_MS = 900
+FLOW_FILL_WIN_PENALTY = 0.03
 FLOW_KEEP_DAYS = 7
 # lead_signal (cli/platform.ts leadJournalFields): what the strategy did with one lead signal.
 # would_order (2026-12-05): a record-only run's signal that passed every rule
@@ -1066,6 +1075,10 @@ class Ledger:
                 # the today / 7 d / all statistics. Set from the run's own journal.
                 if "run_mode" not in {row[1] for row in db.execute("PRAGMA table_info(runs)")}:
                     db.execute("ALTER TABLE runs ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'live'")
+                # 2026-12-05: the delay a flow row's ask_after was sampled at
+                # (900 ms from then; NULL = the 600 ms of the rows before).
+                if "ask_after_ms" not in {row[1] for row in db.execute("PRAGMA table_info(flow_signals)")}:
+                    db.execute("ALTER TABLE flow_signals ADD COLUMN ask_after_ms REAL")
                 db.execute("CREATE INDEX IF NOT EXISTS market_asset ON markets(run_id,asset_id,market)")
                 db.execute("CREATE INDEX IF NOT EXISTS market_detail_asset ON market_details(run_id,asset_id,market)")
                 db.execute("CREATE INDEX IF NOT EXISTS alias_asset ON market_aliases(run_id,asset_id,market_id,market,round_id)")
@@ -1335,7 +1348,8 @@ class Ledger:
                            _text(row.get("venue")), _number(row.get("net_btc")),
                            int(window) if window is not None else None,
                            *(_number(row.get(k)) for k in ("move_bp", "ask", "other_ask", "band_bp", "signals300",
-                                                           "vol300_bp", "fair", "edge", "ask_after")), capped, winner))
+                                                           "vol300_bp", "fair", "edge", "ask_after")), capped, winner,
+                           _number(row.get("ask_after_ms"))))
         if parted:
             # The round's earlier writing, whole or in parts: this part's range,
             # and on part 0 everything past the round's new row count too.
@@ -1344,7 +1358,7 @@ class Ledger:
                        (run_id, market_id, base, end))
         else:
             db.execute("DELETE FROM flow_signals WHERE run_id=? AND market_id=?", (run_id, market_id))
-        db.executemany("INSERT INTO flow_signals VALUES(" + ",".join("?" * 24) + ")", values)
+        db.executemany("INSERT INTO flow_signals VALUES(" + ",".join("?" * 25) + ")", values)
         return bool(values)
 
     def _prune_flow_signals(self, now=None):
@@ -3413,7 +3427,7 @@ class Ledger:
             if not self._has_table(db, "flow_signals"):
                 return {"available": False, "sources": [], "gates": g}
             rows = db.execute("""SELECT market_id, round_start, seq, source, direction, trade_time_ms, sec_since_open,
-                net_btc, ask, band_bp, signals300, vol300_bp, edge, ask_after, winner FROM flow_signals
+                net_btc, ask, band_bp, signals300, vol300_bp, edge, ask_after, ask_after_ms, winner FROM flow_signals
                 WHERE round_start >= ? AND winner IS NOT NULL ORDER BY round_start, market_id, seq""", (since,)).fetchall()
             unknown = db.execute("SELECT COUNT(DISTINCT market_id) FROM flow_signals WHERE round_start >= ? AND winner IS NULL",
                                  (since,)).fetchone()[0]
@@ -3445,9 +3459,13 @@ class Ledger:
             limit = round(min(0.99, r["ask"] + premium), 2)
             won = r["direction"] == r["winner"]
             fee = TAKER_FEE_RATE * limit * (1 - limit)
-            fills = r["ask_after"] is None or r["ask_after"] <= limit + 1e-9
+            # The fill estimate (2026-12-05): the ask FLOW_FILL_DELAY_MS later
+            # still within the limit. Rows sampled at 600 ms before that are
+            # not used for it (they called 70% filled against live's 53%).
+            calibrated = r["ask_after"] is not None and r["ask_after_ms"] == FLOW_FILL_DELAY_MS
+            fills = calibrated and r["ask_after"] <= limit + 1e-9
             return {"won": won, "limit": limit, "per": (1 - limit - fee) if won else -(limit + fee),
-                    "fills": fills, "known_fill": r["ask_after"] is not None}
+                    "fills": fills, "known_fill": calibrated, "old_fill": r["ask_after"] is not None and not calibrated}
 
         by_source = {}
         for (source, market), r in first.items():
@@ -3469,12 +3487,19 @@ class Ledger:
             return {"rounds": n, "won": won, "win_rate": won / n,
                     "win_ci": 1.96 * ((won / n) * (1 - won / n) / n) ** 0.5,
                     "ask_median": sorted(r["ask"] for r, _ in items)[n // 2],
-                    "fill_rate": sum(1 for _, s in items if s["known_fill"] and s["fills"])
-                    / max(1, sum(1 for _, s in items if s["known_fill"])),
+                    # None until a row has the calibrated sample (not 0%: unknown).
+                    "fill_rate": (sum(1 for _, s in items if s["known_fill"] and s["fills"])
+                                  / sum(1 for _, s in items if s["known_fill"]))
+                    if any(s["known_fill"] for _, s in items) else None,
                     "fill_known": sum(1 for _, s in items if s["known_fill"]),
+                    "fill_old": sum(1 for _, s in items if s["old_fill"]),
                     "per_share": mean, "t": mean / (sd / n ** 0.5) if sd else 0.0,
-                    "per_share_filled": sum(per_filled) / len(per_filled) if per_filled else None,
-                    "pnl_filled_5": round(sum(per_filled) * 5, 4)}
+                    # The orders the estimate calls filled win less than it can see
+                    # (FLOW_FILL_WIN_PENALTY): a win and a loss differ by 1 a share,
+                    # so their value a share moves by exactly the penalty.
+                    "per_share_filled_raw": sum(per_filled) / len(per_filled) if per_filled else None,
+                    "per_share_filled": sum(per_filled) / len(per_filled) - FLOW_FILL_WIN_PENALTY if per_filled else None,
+                    "pnl_filled_5": round((sum(per_filled) - FLOW_FILL_WIN_PENALTY * len(per_filled)) * 5, 4)}
 
         sources = []
         for source in sorted(by_source, key=lambda name: (name != "lead2bp", name)):
@@ -3509,6 +3534,7 @@ class Ledger:
                         entry["by_net"].append({"from": low, "to": high, **summarize(band)})
             sources.append(entry)
         return {"available": True, "since": since, "to": now, "gates": g, "rounds_unknown": unknown,
+                "fill_delay_ms": FLOW_FILL_DELAY_MS, "fill_win_penalty": FLOW_FILL_WIN_PENALTY,
                 "rounds_judged": len({market for (_, market) in first}), "sources": sources}
 
     def lead_orders_page(self, run_id, *, range="run", limit=200, before=None, official=None, now=None):

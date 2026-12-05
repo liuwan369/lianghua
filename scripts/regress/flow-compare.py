@@ -10,7 +10,9 @@ the flow_signals table -> flow_compare().
 - the gates (window, band, ask range, regime, edge) are applied at read time,
   so the same rows answer any setting;
 - paper PnL a share at ask + premium with the taker fee; the fill estimate is
-  the ask 600 ms later at or under the limit;
+  the ask 900 ms later at or under the limit (calibrated on live orders
+  2026-12-05; 600 ms rows from before are counted apart), and the filled ones'
+  value a share takes the live penalty;
 - vs the 2 bp rule: rounds both took, who was earlier, and the win rate of each
   on those same rounds; by net size for the flow sets.
 
@@ -33,7 +35,7 @@ def row(source, direction, sec, ask, *, band=1.0, net=None, signals=4, vol=0.5, 
             "received_at": R + sec, "sec_since_open": sec, "venue": "okx", "lead_price": 80000,
             "net_btc": net, "window_trades": 10, "move_bp": 2.1 if source == "lead2bp" else None,
             "ask": ask, "other_ask": round(1 - ask, 2), "band_bp": band, "signals300": signals, "vol300_bp": vol,
-            "fair": 0.5, "edge": edge, "ask_after": after, "ask_after_at_ms": None}
+            "fair": 0.5, "edge": edge, "ask_after": after, "ask_after_at_ms": None, "ask_after_ms": 900}
 
 
 def flow_round(k, winner, rows, *, start=None):
@@ -104,6 +106,37 @@ class FlowCompare(unittest.TestCase):
         led.ingest("run1")
         with led._connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM flow_signals").fetchone()[0], 3)
+
+    def test_fill_calibration(self):
+        # 2026-12-05: the fill estimate is the ask 900 ms later (calibrated on
+        # 2930 live first orders); rows sampled at 600 ms before that are left
+        # out of it and counted apart. The orders it calls filled win 3 points
+        # less a share than it shows (live: filled 46.9%, not filled 59.2%; the
+        # rule recovers half of that gap), which moves their value a share by
+        # exactly -0.03 (a win and a loss differ by 1).
+        new = lambda k, d, ask, after: flow_round(k, "UP", [{**row("w200n20", d, 40, ask, net=21.0, after=after), "ask_after_ms": 900}])
+        old = lambda k, d, ask, after: flow_round(k, "UP", [{**row("w200n20", d, 40, ask, net=21.0, after=after), "ask_after_ms": None}])   # before: 600
+        led, _ = self.ledger([new(0, "UP", 0.40, 0.42), new(1, "UP", 0.40, 0.50), new(2, "DOWN", 0.40, 0.41),
+                              old(3, "UP", 0.40, 0.41), old(4, "UP", 0.40, 0.60)])
+        with led._connect() as db:
+            self.assertEqual(sorted((r[0] or 0) for r in db.execute("SELECT ask_after_ms FROM flow_signals")), [0, 0, 900, 900, 900])
+        s = led.flow_compare(since=R - 1, now=NOW)["sources"][0]
+        self.assertEqual(s["rounds"], 5, "the direction is judged on every round, old ones too")
+        self.assertEqual(s["fill_known"], 3, "only the 900 ms rows estimate fills")
+        self.assertEqual(s["fill_old"], 2, "the 600 ms rows are counted apart")
+        self.assertAlmostEqual(s["fill_rate"], 2 / 3, msg="0.42 and 0.41 within the 0.44 limit, 0.50 not")
+        fee = 0.07 * 0.44 * 0.56
+        raw = ((1 - 0.44 - fee) - (0.44 + fee)) / 2           # round 0 won, round 2 lost
+        self.assertAlmostEqual(s["per_share_filled_raw"], raw, places=9)
+        self.assertAlmostEqual(s["per_share_filled"], raw - 0.03, places=9, msg="3 points off the filled ones' win rate")
+        self.assertAlmostEqual(s["pnl_filled_5"], round((raw - 0.03) * 2 * 5, 4), places=4)
+        self.assertEqual(led.flow_compare(since=R - 1, now=NOW)["fill_win_penalty"], 0.03)
+        # Only old rows: no estimate yet (None, never a 0% fill rate).
+        led2, _ = self.ledger([old(0, "UP", 0.40, 0.41)])
+        only_old = led2.flow_compare(since=R - 1, now=NOW)["sources"][0]
+        self.assertIsNone(only_old["fill_rate"])
+        self.assertIsNone(only_old["per_share_filled"])
+        self.assertEqual(only_old["fill_old"], 1)
 
     def test_bad_rows_are_skipped(self):
         led, _ = self.ledger([flow_round(0, "UP", [row("w200n20", "UP", 40, 0.42),

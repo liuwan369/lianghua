@@ -84,7 +84,16 @@ const boot = (replies) => {
   assert.ok(plain.includes("60.0%") && plain.includes("+10.0 点"), `w200n20 60% vs 2 bp 50%: ${plain}`);
   assert.match(main, /class="small-sample">12</, "12 rounds are flagged as a small sample");
   assert.ok(plain.includes("不一致"), "halves of opposite sign are marked");
-  assert.ok(plain.includes("600 毫秒") && plain.includes("官方结果"), "the note says how fills and results are judged");
+  // 2026-12-05: the fill estimate is calibrated on live orders (900 ms, a 3 point
+  // penalty on the filled ones) and the note says it is optimistic and why.
+  assert.ok(plain.includes("官方结果") && plain.includes("方向对」是最可信的一列"), "the note says what to trust");
+  assert.ok(plain.includes("900 毫秒") && plain.includes("2930 单") && plain.includes("偏乐观"), `the calibration is stated: ${plain}`);
+  assert.ok(plain.includes("低 3 个点"), "the penalty is stated");
+  assert.ok(plain.includes("80.0%"), "the estimated fill rate is shown");
+  // Only old (600 ms) rows: no estimate, and they are counted apart.
+  const old = text(F.renderMain({ ...ANSWER(0), fill_delay_ms: 900, fill_win_penalty: 0.03,
+    sources: [entry("lead2bp", 10, 5, { fill_rate: null, fill_known: 0, fill_old: 10, per_share_filled: null })] }, CONFIG.config));
+  assert.ok(old.includes("10 场旧口径不算"), `old rows counted apart: ${old}`);
   assert.ok(text(F.renderMain({ available: false, sources: [], rounds_unknown: 3 }, null)).includes("3 场在等结果"), "empty with rounds waiting");
   assert.ok(text(F.renderMain(null, null)).includes("读不到"));
 

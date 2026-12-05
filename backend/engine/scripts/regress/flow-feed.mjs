@@ -86,14 +86,14 @@ try {
       rows: [{ source: "w200n20", marketId: "0xm", roundId: "1800000000", direction: "UP", tradeTimeMs: 1_800_000_040_000,
         receivedAtUnix: 1_800_000_040.1, secSinceOpen: 40.1, venue: "okx", leadPrice: 80000, netBtc: 21.5, windowTrades: 14,
         ask: 0.42, otherAsk: 0.6, bandBp: 1.2, signals300: 8, vol300Bp: 0.6, fair: 0.55, edge: 0.07, askAfter: 0.45,
-        askAfterAtMs: 1_800_000_040_600 }] }, false);
+        askAfterAtMs: 1_800_000_040_900, askAfterMs: 900 }] }, false);
     assert.equal(fields.market_id, "0xm");
     assert.equal(fields.capped, false);
     assert.equal(fields.rows.length, 1);
     assert.deepEqual(fields.rows[0], { source: "w200n20", direction: "UP", trade_time_ms: 1_800_000_040_000,
       received_at: 1_800_000_040.1, sec_since_open: 40.1, venue: "okx", lead_price: 80000, net_btc: 21.5, window_trades: 14,
       move_bp: null, ask: 0.42, other_ask: 0.6, band_bp: 1.2, signals300: 8, vol300_bp: 0.6, fair: 0.55, edge: 0.07,
-      ask_after: 0.45, ask_after_at_ms: 1_800_000_040_600 });
+      ask_after: 0.45, ask_after_at_ms: 1_800_000_040_900, ask_after_ms: 900 });
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });
