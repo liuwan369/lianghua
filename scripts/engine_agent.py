@@ -512,6 +512,18 @@ def account_config_status() -> dict:
                                and report.get("signer_matches") is True
                                and report.get("approvals_ready") is True
                                and report.get("compromised") is not True)
+    # A record-only run (--record-only) spends nothing, so the balance check
+    # alone may fail (user 2026-12-05: account 3 at $0). Every other check —
+    # address, signer, credentials, gas, approvals, settlement — must pass, on
+    # the same fresh report; anything else that fails keeps it blocked.
+    failed = ([row.get("name") for row in report.get("checks") or [] if isinstance(row, dict)
+               and row.get("ok") is not True and row.get("informational") is not True] if report else None)
+    record_only_ready = bool(not check_error and report_matches and check_fresh
+                             and report.get("signer_matches") is True
+                             and report.get("approvals_ready") is True
+                             and report.get("compromised") is not True
+                             and report.get("settlement_credentials_ready") is True
+                             and failed is not None and set(failed) <= {"链上余额"})
     if account_check_ready:
         check_state = "ready"
     elif report is None or not report_matches:
@@ -528,6 +540,7 @@ def account_config_status() -> dict:
         "last_check_at": checked_at,
         "account_check_state": check_state,
         "account_check_ready": account_check_ready,
+        "record_only_ready": bool(wallet_valid and owner_signer and (account_check_ready or record_only_ready)),
         "accountCheckState": check_state,
         "accountCheckReady": account_check_ready,
         "wallet_configured": wallet_valid,
@@ -625,6 +638,9 @@ def _start_trading(payload: dict, *, config_revision: int | None = None, request
         raise ValueError("新版交易入口只支持 live 模式")
     if not TRADING_ROOT.is_dir() or not (TRADING_ROOT / "dist" / "cli" / "platform.js").is_file():
         raise RuntimeError("交易引擎尚未构建")
+    # A record-only run passes the account check without the balance check
+    # (account_config_status record_only_ready); a real start needs all of it.
+    ready_key = "record_only_ready" if payload.get("record_only") is True else "account_check_ready"
     if mode == "live":
         if payload.get("confirm_live") is not True:
             raise PermissionError("实盘必须明确确认")
@@ -633,9 +649,10 @@ def _start_trading(payload: dict, *, config_revision: int | None = None, request
         account_status = account_config_status()
         if not account_status["execution_credentials_ready"]:
             raise PermissionError("未配置交易账户")
-        if (not account_status["account_check_ready"]
+        if (not account_status[ready_key]
                 or account_status["settlement_credentials_ready"] is not True):
-            raise PermissionError("账户尚未通过最近一次钱包、签名、授权和余额检查")
+            raise PermissionError("账户尚未通过最近一次钱包、签名和授权检查（只记录运行不看余额）"
+                                  if ready_key == "record_only_ready" else "账户尚未通过最近一次钱包、签名、授权和余额检查")
     # 运行时间允许填 0，表示不按时间自动停止，直到用户手动停止。
     duration_raw = payload.get("duration_min", 15)
     if type(duration_raw) not in {int, float}:
@@ -690,7 +707,7 @@ def _start_trading(payload: dict, *, config_revision: int | None = None, request
             account_status = account_config_status()
             if (os.environ.get("PM_TRADING_LIVE_UNLOCK") != "1"
                     or not account_status["execution_credentials_ready"]
-                    or not account_status["account_check_ready"]
+                    or not account_status[ready_key]
                     or account_status["settlement_credentials_ready"] is not True):
                 raise PermissionError("账户配置或实盘授权已变化，请重新检查")
         log_dir = TRADING_ROOT / "results" / "live"

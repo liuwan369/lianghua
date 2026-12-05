@@ -89,7 +89,6 @@ const round = s => s.exportState().rounds[0];
     ["edge", { minEdge: 0.5 }, () => lead(t, "UP", { openMean60: 100000, vol300Bp: 0.5, signals300: 1 }), account()],
     ["round budget", { roundBudgetUsd: 3 }, () => lead(t, "UP"), account()],
     ["total budget", { totalBudgetUsd: 10 }, () => lead(t, "UP"), account({ risk: { occupiedUsd: 8 } })],
-    ["balance", {}, () => lead(t, "UP"), account({ risk: { availableUsd: 3 } })],
   ];
   for (const [name, config, signal, acct] of cases) {
     const live = begin(config, false), rec = begin(config, true);
@@ -102,6 +101,21 @@ const round = s => s.exportState().rounds[0];
     assert.doesNotMatch(round(rec).reason, /只记录/, `${name}: not a would-be buy`);
     assert.equal(rec.shadowBuy(b), undefined, `${name}: no shadow`);
   }
+}
+
+// 3b the balance (user 2026-12-05, account 3 at $0): a record-only run spends
+// nothing, so "可用余额不足" does not stop its record; live still declines.
+// The budgets are rules of the strategy and stay judged (3 above).
+{
+  const empty = account({ cashUsd: 0, risk: { availableUsd: 0 } });
+  const live = begin({}, false), rec = begin({}, true);
+  for (const s of [live, rec]) on(s, book(START + 20, 0.57, 0.45), empty);
+  const a = lead(START + 21, "UP"), b = { ...a };
+  assert.deepEqual(submits(on(live, a, empty)), []);
+  assert.equal(round(live).reason, "可用余额不足", "live: no money, no buy");
+  assert.deepEqual(submits(on(rec, b, empty)), [], "record-only still sends nothing");
+  assert.match(round(rec).reason, /^只记录：本会买涨/, "record-only: the would-be buy is recorded");
+  assert.equal(rec.shadowBuy(b).price, 0.6);
 }
 
 // 4 every passing signal of a round is judged.

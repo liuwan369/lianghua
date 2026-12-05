@@ -886,7 +886,10 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (config.totalBudgetUsd !== undefined && context.account.risk.occupiedUsd + unreserved + cost > config.totalBudgetUsd + EPS) {
       round.reason = "超过总资金预算，本场不下"; return undefined;
     }
-    if (cost + unreserved > context.account.risk.availableUsd + EPS) {
+    // A record-only run spends nothing (user 2026-12-05: account 3 at $0 must
+    // record too): the balance is not one of the strategy's rules there. The
+    // budgets above are, and stay judged.
+    if (!this.options.recordOnly && cost + unreserved > context.account.risk.availableUsd + EPS) {
       round.reason = "可用余额不足"; return undefined;
     }
     return { stage, order };

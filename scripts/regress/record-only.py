@@ -66,11 +66,12 @@ class AgentStart(unittest.TestCase):
         (self.engine / "dist" / "cli" / "platform.js").write_text("", encoding="utf-8")
         (self.engine / "results" / "dashboard").mkdir(parents=True)
         s = self.agent = load("engine_agent", "engine_agent.py")
+        self.real_status = s.account_config_status
         s.TRADING_ROOT = self.engine
         s.DEPLOYMENT_LOCK_PATH = root / "data" / "deployment.lock"
         s._trading_state_loaded = True
         s._engine_process_present = lambda: False
-        s.account_config_status = lambda: {"execution_credentials_ready": True, "account_check_ready": True,
+        s.account_config_status = lambda: {"execution_credentials_ready": True, "account_check_ready": True, "record_only_ready": True,
                                            "settlement_credentials_ready": True, "live_start_ready": True,
                                            "wallet": WALLET}
         s._account_values = lambda: {}
@@ -134,12 +135,57 @@ class AgentStart(unittest.TestCase):
             self.start(record_only=True, start_paused=True)
         self.assertEqual(self.spawned, [], "nothing is started")
 
+    def report(self, **checks):
+        """An account-check report as account-check.ts writes it; every check
+        passes unless named."""
+        names = ["账户地址", "签名账户", "凭据安全", "链上余额", "网络手续费", "交易授权", "V2 市场授权", "结算凭据"]
+        rows = [{"name": name, "ok": checks.get(name, True), **({"informational": True} if name == "V2 市场授权" else {})}
+                for name in names]
+        ready = all(row["ok"] for row in rows if not row.get("informational"))
+        return {"wallet": WALLET, "signer_matches": checks.get("签名账户", True), "compromised": not checks.get("凭据安全", True),
+                "approvals_ready": checks.get("交易授权", True), "settlement_credentials_ready": checks.get("结算凭据", True),
+                "account_ready": ready, "checks": rows,
+                "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+    def with_report(self, report):
+        s = self.agent
+        s.account_config_status = self.real_status
+        s._account_values = lambda: {"POLYMARKET_WALLET_ADDRESS": WALLET, "POLYMARKET_OWNER_PRIVATE_KEY": "0x" + "1" * 64}
+        s._account_report = report
+        s._account_report_identity = s._account_identity(s._account_values())
+        s._account_startup_check_error = None
+
+    def test_record_only_starts_with_no_money(self):
+        # Account 3 (user 2026-12-05): every check passed but 链上余额 ($0.00).
+        self.with_report(self.report(**{"链上余额": False}))
+        status = self.agent.account_config_status()
+        self.assertIs(status["account_check_ready"], False, "a real start is still refused without money")
+        self.assertIs(status["record_only_ready"], True, "a record-only run spends nothing")
+        with self.assertRaises(PermissionError):
+            self.start()
+        self.assertEqual(self.spawned, [], "the real start was refused")
+        self.start(record_only=True)
+        self.assertIn("--record-only", self.spawned[-1], "the record-only run starts")
+
+    def test_record_only_needs_every_other_check(self):
+        for failing in ("账户地址", "签名账户", "凭据安全", "网络手续费", "交易授权", "结算凭据"):
+            self.with_report(self.report(**{failing: False, "链上余额": False}))
+            self.assertIs(self.agent.account_config_status()["record_only_ready"], False, f"{failing} still blocks it")
+            with self.assertRaises(PermissionError, msg=failing):
+                self.start(record_only=True)
+        self.assertEqual(self.spawned, [])
+        # A stale report blocks it too.
+        old = self.report(**{"链上余额": False})
+        old["checked_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+        self.with_report(old)
+        self.assertIs(self.agent.account_config_status()["record_only_ready"], False, "an hour-old check is not fresh")
+
     def test_live_preconditions_still_hold(self):
         os.environ.pop("PM_TRADING_LIVE_UNLOCK")
         with self.assertRaisesRegex(PermissionError, "实盘解锁"):
             self.start(record_only=True)
         os.environ["PM_TRADING_LIVE_UNLOCK"] = "1"
-        self.agent.account_config_status = lambda: {"execution_credentials_ready": True, "account_check_ready": False,
+        self.agent.account_config_status = lambda: {"execution_credentials_ready": True, "account_check_ready": False, "record_only_ready": False,
                                                     "settlement_credentials_ready": True, "live_start_ready": False,
                                                     "wallet": WALLET}
         with self.assertRaises(PermissionError):
