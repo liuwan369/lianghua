@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS runs (
  fill_count INTEGER NOT NULL DEFAULT 0, fill_notional REAL NOT NULL DEFAULT 0,
  missing_notional INTEGER NOT NULL DEFAULT 0, known_fees REAL NOT NULL DEFAULT 0,
  missing_fees INTEGER NOT NULL DEFAULT 0, settled_markets INTEGER NOT NULL DEFAULT 0,
- known_settled_pnl REAL NOT NULL DEFAULT 0, missing_pnl INTEGER NOT NULL DEFAULT 0
+ known_settled_pnl REAL NOT NULL DEFAULT 0, missing_pnl INTEGER NOT NULL DEFAULT 0,
+ run_mode TEXT NOT NULL DEFAULT 'live'
 );
 CREATE TABLE IF NOT EXISTS events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -158,7 +159,9 @@ EVENT_KINDS = frozenset({"quote", "fill", "taker", "cancel", "resolved", "reset"
 FLOW_SOURCES_RE = re.compile(r"(lead2bp|w\d{2,4}n\d{2,4}|custom)\Z")
 FLOW_KEEP_DAYS = 7
 # lead_signal (cli/platform.ts leadJournalFields): what the strategy did with one lead signal.
-LEAD_OUTCOMES = frozenset({"order_submitted", "skipped", "no_round", "stopping"})
+# would_order (2026-12-05): a record-only run's signal that passed every rule
+# (it would have placed this order; nothing was sent).
+LEAD_OUTCOMES = frozenset({"order_submitted", "skipped", "no_round", "stopping", "would_order"})
 # contracts.ts LEAD_VENUES / LeadLine.
 LEAD_VENUES = ("bybit", "binance", "okx")
 # Feeds the relay carries for the taker-flow sum only (contracts.ts
@@ -571,6 +574,9 @@ def _runtime_projection(value, mode):
     direct = value.get("lead_direct")
     result["lead_direct"] = [v for v in direct if v in LEAD_VENUES] if isinstance(direct, list) else None
     result["lead_lines"] = _lead_lines(value.get("lead_lines"))
+    # 2026-12-05: "record_only" = the run places no order (--record-only);
+    # absent (older engines) = a live run.
+    result["run_mode"] = "record_only" if value.get("run_mode") == "record_only" else "live"
     # The flow recorder's counters (flow-shadow.ts stats): rows held, capped
     # rounds, dropped rows, samples waiting. Null when it is off.
     flow = value.get("lead_flow")
@@ -745,10 +751,13 @@ def _projection(record):
         result["round_status"] = _text(record.get("round_status"))
         result["attempted"] = record.get("attempted") if isinstance(record.get("attempted"), bool) else None
         for field in ("move_bp", "ref_price", "open_price", "open_mean60", "received_at", "trade_time_ms",
-                      "relay_recv_ms", "limit_price", "ask_at_signal"):
+                      "relay_recv_ms", "limit_price", "ask_at_signal", "would_order_nth", "fair", "edge"):
             result[field] = _number(record.get(field))
-        # The size the order was sent with; `shares` stays None so a signal row
-        # never becomes an amount.
+        # 2026-12-05: a record-only run's line (outcome would_order: the order it
+        # would have sent, never sent). Absent = live.
+        result["run_mode"] = "record_only" if record.get("run_mode") == "record_only" else "live"
+        # The size the order was sent with (or would have been); `shares` stays
+        # None so a signal row never becomes an amount.
         result["order_shares"] = result["shares"]
         result["signal_price"] = result["price"]
         result["price"] = result["shares"] = result["amount"] = result["pnl"] = None
@@ -1053,6 +1062,10 @@ class Ledger:
                     if column not in columns:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT 'btc'" if column == "asset_id"
                                    else f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+                # 2026-12-05: a record-only run (no order placed) is kept out of
+                # the today / 7 d / all statistics. Set from the run's own journal.
+                if "run_mode" not in {row[1] for row in db.execute("PRAGMA table_info(runs)")}:
+                    db.execute("ALTER TABLE runs ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'live'")
                 db.execute("CREATE INDEX IF NOT EXISTS market_asset ON markets(run_id,asset_id,market)")
                 db.execute("CREATE INDEX IF NOT EXISTS market_detail_asset ON market_details(run_id,asset_id,market)")
                 db.execute("CREATE INDEX IF NOT EXISTS alias_asset ON market_aliases(run_id,asset_id,market_id,market,round_id)")
@@ -1730,6 +1743,10 @@ class Ledger:
                               (run_id, at, json.dumps(runtime, allow_nan=False))).rowcount
         if not accepted:
             return
+        # The run's own journal says it is record-only (cli --record-only).
+        # Set once: one run never changes mode.
+        if runtime.get("run_mode") == "record_only":
+            db.execute("UPDATE runs SET run_mode='record_only' WHERE run_id=? AND run_mode!='record_only'", (run_id,))
         self._map_identities(db, run_id, _runtime_identities(runtime))
         # A settlement can be emitted before the next status snapshot. Revisit
         # verified settlements still without coverage once positions arrive;
@@ -2474,7 +2491,7 @@ class Ledger:
             runtime["lead_signals"] = [
                 {key: signal.get(key) for key in ("trade_id", "venue", "line", "direction", "move_bp", "received_at",
                                                   "round_id", "market_id", "outcome", "reason", "limit_price",
-                                                  "ask_at_signal", "order_shares")}
+                                                  "ask_at_signal", "order_shares", "would_order_nth", "edge", "run_mode")}
                 for signal in self.events(run_id, limit=LEAD_SIGNALS_KEPT, kinds=["lead_signal"])["events"]]
         events = self.events(run_id, limit=20)["events"]
         for event in events:
@@ -3060,9 +3077,12 @@ class Ledger:
         selected = self._run(db, run_id)
         run_ids = [run_id]
         if range_name != "run" and selected["account_id"]:
+            # Record-only runs (2026-12-05) placed no order: their signals would
+            # inflate the counts of the real trading days, so they stay out.
             run_ids = [row[0] for row in db.execute(
-                "SELECT run_id FROM runs WHERE mode='live' AND lower(account_id)=lower(?)", (selected["account_id"],))]
-            if run_id not in run_ids:
+                "SELECT run_id FROM runs WHERE mode='live' AND run_mode='live' AND lower(account_id)=lower(?)",
+                (selected["account_id"],))]
+            if run_id not in run_ids and selected["run_mode"] == "live":
                 run_ids.append(run_id)
         return run_ids, _range_start(range_name, now)
 

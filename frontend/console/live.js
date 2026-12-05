@@ -13,6 +13,8 @@
     stopped: { text: "已停止", tone: "" }, failed: { text: "已停止（异常退出）", tone: "bad" },
     starting: { text: "启动中", tone: "warn" }, stopping: { text: "停止中", tone: "warn" },
     unknown: { text: "状态未知", tone: "" }, unreachable: { text: "连不上引擎机", tone: "bad" },
+    // Record-only run (2026-12-05): the engine runs every rule and places nothing.
+    record_only: { text: "只记录（不下单）", tone: "warn" }, record_only_paused: { text: "只记录·已暂停", tone: "warn" },
   };
   const runState = (status, pendingStop = false) => {
     if (!status) return "unknown";
@@ -20,17 +22,22 @@
     if (status.processRunning === null) return "unreachable";
     if (status.processRunning === true) {
       if (pendingStop) return "stopping";
+      if (status.recordOnly === true) return status.status === "paused" ? "record_only_paused" : "record_only";
       return status.status === "paused" ? "paused" : status.status === "running" ? "running" : "starting";
     }
     return status.status === "failed" ? "failed" : "stopped";
   };
   // Which buttons a state allows.
-  const allowed = (state) => ({
-    start: state === "stopped" || state === "failed",
-    pause: state === "running",
-    resume: state === "paused",
-    stop: state === "running" || state === "paused" || state === "starting",
-  });
+  const allowed = (state) => {
+    const stopped = state === "stopped" || state === "failed";
+    return {
+      start: stopped,
+      "start-record": stopped,
+      pause: state === "running" || state === "record_only",
+      resume: state === "paused" || state === "record_only_paused",
+      stop: ["running", "paused", "starting", "record_only", "record_only_paused"].includes(state),
+    };
+  };
   const uuid = () => {
     if (window.crypto?.randomUUID) return window.crypto.randomUUID();
     const bytes = window.crypto.getRandomValues(new Uint8Array(16));
@@ -39,19 +46,25 @@
     const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   };
-  const commandPayload = (action, revision) => ({ action, requestId: uuid(), revision });
+  // start-record is a start with recordOnly: the engine places no order, signs
+  // nothing and settles nothing. A real start never carries the key.
+  const commandPayload = (action, revision) => (action === "start-record"
+    ? { action: "start", requestId: uuid(), revision, recordOnly: true }
+    : { action, requestId: uuid(), revision });
   // Several accounts share the console: the dialog names the one being started or stopped.
   const confirmText = (action, revision, config, account = P.accountLabel()) => {
     const who = account ? ` ${account} ` : "";
     return action === "start"
       ? `确认启动${who}实盘交易？\n\n这是真钱。引擎会按已发布的参数 r${revision} 自动下单：每场最多一笔，每笔 ${config?.shares ?? "?"} 股。中途启动会等下一场开始。`
+      : action === "start-record"
+        ? `确认启动${who}只记录运行？\n\n不会下任何单，一分钱都不花。引擎只接行情，按已发布的参数 r${revision} 把每个信号「本来会不会买、买哪边、限价多少」记下来，「信号对比」页照常出数。\n\n这次运行不结算：上一次没领的奖金要等下次正式启动才会领。统计页的下单、胜率、盈亏不算这次。`
       : action === "stop" ? `确认停止${who}实盘交易？\n\n这是真钱账户。停止后不再下新单；已经买到的持仓不会卖出，等市场结算。` : null;
   };
-  // Sends one command. start and stop need the operator's confirmation;
-  // returns null when nothing was sent.
+  // Sends one command. start, start-record and stop need the operator's
+  // confirmation; returns null when nothing was sent.
   const command = async (action, revision, config, ask = (text) => window.confirm(text)) => {
-    if (!["start", "pause", "resume", "stop"].includes(action)) throw new Error("未知操作");
-    if (action === "start" && !(Number.isInteger(revision) && revision > 0)) throw new Error("还没有发布策略参数，请先到设置页保存");
+    if (!["start", "start-record", "pause", "resume", "stop"].includes(action)) throw new Error("未知操作");
+    if ((action === "start" || action === "start-record") && !(Number.isInteger(revision) && revision > 0)) throw new Error("还没有发布策略参数，请先到设置页保存");
     const question = confirmText(action, revision, config);
     if (question && !ask(question)) return null;
     return P.api.runtimeCommand(commandPayload(action, revision));
@@ -106,6 +119,9 @@
   const ROUND_STATUS = { waiting_start: "等待开盘", waiting_next_round: "中途启动，本场不交易，等下一场", running: "进行中", ended: "已结束" };
   const signalResult = (signal) => signal.outcome === "order_submitted"
     ? html`<span class="tag up">已下单</span> 限价 ${fmt.price(signal.limit_price)}`
+    // A record-only run: every rule passed, nothing was sent.
+    : signal.outcome === "would_order"
+      ? html`<span class="tag">本会下单</span> 限价 ${fmt.price(signal.limit_price)} · ${fmt.shares(signal.order_shares)} 股（只记录，没下单）`
     : signal.outcome === "no_round" ? html`<span class="tag">不在场次内</span>`
     : signal.outcome === "stopping" ? html`<span class="tag warn">停机中</span>`
     : html`<span class="tag warn">跳过</span> ${P.label(signal.reason)}`;
@@ -266,10 +282,12 @@
     <section class="panel">
       <div class="panel-head"><div class="actions">
         <button class="btn primary" type="button" data-cmd="start">启动</button>
+        <button class="btn" type="button" data-cmd="start-record" title="不下单、不结算，只记录信号">启动（只记录）</button>
         <button class="btn" type="button" data-cmd="pause">暂停</button>
         <button class="btn" type="button" data-cmd="resume">继续</button>
         <button class="btn danger" type="button" data-cmd="stop">停止</button>
       </div><span class="panel-meta" data-run-meta></span></div>
+      <div data-record-only></div>
       <p class="feedback" data-feedback role="status" aria-live="polite"></p>
     </section>
     <div class="cards" data-cards></div>
@@ -310,10 +328,17 @@
       <span class="panel-meta">参数版本 ${s?.processRunning && running ? `运行 r${running}` : ""}${published ? ` 已发布 r${published}` : " 未发布"}${s?.processRunning && running && published && running !== published ? "（下一场生效）" : ""}</span>`);
     const can = allowed(key);
     for (const button of root.querySelectorAll("[data-cmd]")) button.disabled = state.busy || !can[button.dataset.cmd];
+    const recordOnly = key === "record_only" || key === "record_only_paused";
     $("[data-run-meta]").textContent = key === "unreachable"
       ? `${s?.agent?.mismatch || s?.agent?.error || "连不上引擎机"}；引擎机上的交易不受影响，风控照常。恢复连接前不能启停。`
       : halt ? `${halt.note}；引擎在运行，启动于 ${fmt.dateTime(s.startedAt)}`
+      : recordOnly ? `只记录运行：不下单、不结算；启动于 ${fmt.dateTime(s.startedAt)}`
       : s?.startedAt && s.processRunning ? `启动于 ${fmt.dateTime(s.startedAt)}` : (s?.stopResult?.message || "");
+    // The engine's own run mode and what was started disagree: the most
+    // dangerous thing this page could hide.
+    P.put($("[data-record-only]"), s?.recordOnlyMismatch === true
+      ? html`<p class="error-line">运行方式不一致：引擎记录的和启动时选的不一样。先停机，再查。</p>`
+      : recordOnly ? html`<p class="note warn">只记录运行：这次运行不会下单、不会结算。统计页的下单、胜率、盈亏不算这次；「信号对比」页照常出数。</p>` : "");
   };
   const renderCards = () => {
     const risk = state.status?.risk;
@@ -393,7 +418,8 @@
         const result = await command(action, state.config?.savedRevision, state.config?.config);
         if (result) {
           if (action === "stop") state.pendingStop = true;
-          feedback({ start: "已发送启动，等引擎确认（中途启动会等下一场）", pause: "已发送暂停，等引擎确认", resume: "已发送继续，等引擎确认", stop: "已发送停止，等引擎退出" }[action]);
+          feedback({ start: "已发送启动，等引擎确认（中途启动会等下一场）", "start-record": "已发送只记录启动（不下单），等引擎确认",
+            pause: "已发送暂停，等引擎确认", resume: "已发送继续，等引擎确认", stop: "已发送停止，等引擎退出" }[action]);
         }
       } catch (error) {
         feedback(`${button.textContent}失败：${error.message}`, true);

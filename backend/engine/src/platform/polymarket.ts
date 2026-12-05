@@ -179,6 +179,19 @@ export class PolymarketGateway implements OrderGateway {
   cancel(orderId: string): Promise<boolean> { return this.client.cancel(orderId); }
 }
 
+/** Record-only runs (user 2026-12-05): the gateway's own guard, behind the
+ * strategy's and the CLI's. Every submit is answered "rejected" without an
+ * order id, which the core ends REJECTED with its reservation released and
+ * the account trading on (core.ts submitOrder). Never a throw or "unknown":
+ * those halt the account for reconciliation. Not durable: there is no signed
+ * identity to wait for. Cancels still go to the venue, so an order an earlier
+ * run left open stays cancellable. */
+export function recordOnlyGateway(inner: OrderGateway): OrderGateway {
+  return { mode: inner.mode, durableIdentity: false,
+    submit: async () => ({ status: "rejected", error: "record_only_run_places_no_orders" }),
+    cancel: orderId => inner.cancel(orderId) };
+}
+
 export interface ConnectOptions {
   mode: TradingMode;
   markets: MarketInfo[];
@@ -200,6 +213,9 @@ export interface ConnectOptions {
   /** Strategy that receives the feed/recovery notices (market_feed_unhealthy,
    * market_snapshot_rejected, account_recovery_started, ...). None without a strategy. */
   strategyId?: string;
+  /** Record-only run (cli --record-only): no order is posted (recordOnlyGateway,
+   * ClobWrapper.noOrders), nothing signed ahead, nothing settled. */
+  recordOnly?: boolean;
 }
 
 /** How long a matched fill may stay non-terminal before we stop waiting for it.
@@ -256,6 +272,9 @@ export function abandonsMissingFak(
 
 export async function connectPolymarketPlatform(options: ConnectOptions) {
   if (options.mode !== "live") throw new Error("the platform connector only supports live execution");
+  // A record-only run signs nothing and touches no chain: a caller that still
+  // passes either is a bug, caught before anything connects.
+  if (options.recordOnly && (options.settle || options.presignPlan)) throw new Error("record-only runs must not presign or settle");
   // Every market in one connection must be the same asset: feeds, the user
   // stream and recovery are all keyed per market, and the single-instance run
   // pool already allows only one asset at a time. The previous form of this
@@ -480,11 +499,14 @@ export async function connectPolymarketPlatform(options: ConnectOptions) {
   };
   account = await readAccount();
   client = await ClobWrapper.connect({ key });
-  gateway = new PolymarketGateway(client, instrument => {
+  // Record-only: the client refuses POST /order itself, whatever reaches it.
+  if (options.recordOnly) client.noOrders = true;
+  const venueGateway = new PolymarketGateway(client, instrument => {
     const user = usersByMarket.get(instrument.marketId);
     return !stopped && !!booksHealthy.get(instrument.marketId) && !!bookHealth.get(instrument.marketId)?.()
       && !!userHealthy.get(instrument.marketId) && !!user?.isHealthy() && (user.isContinuous?.() ?? true);
   });
+  gateway = options.recordOnly ? recordOnlyGateway(venueGateway) : venueGateway;
   platform = new TradingPlatform({ account, instruments: options.markets.flatMap(m => m.instruments),
     limits: options.limits, restored: options.restored,
     adapters: { gateway, readAccount, discoverMarkets: () => discoverMarket(options.assetId ?? "btc"), estimateFee: fee,

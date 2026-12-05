@@ -9,12 +9,12 @@ import { leadSignalFeed, readRelayKey, type RelayListenerOptions } from "../live
 import { FlowResultQueue, FlowShadowRecorder, flowSets, type FlowShadowRound } from "../live/feeds/flow-shadow.js";
 import { gammaMarketRow } from "../platform/live-settlement.js";
 import type { AssetId, CoreState, HardLimits, LeadVenue, MarketBookSnapshot, MarketInfo, OrderRecord, SettlementResult,
-  TradeFill, TradingEvent, TradingMode } from "../platform/contracts.js";
+  StrategyAction, TradeFill, TradingEvent, TradingMode } from "../platform/contracts.js";
 import { PlatformJournal } from "../platform/journal.js";
 import { connectPolymarketPlatform, discoverMarket } from "../platform/polymarket.js";
 import { PlatformStore } from "../platform/store.js";
 import { createStrategy, leadFairValue, normalizeBinanceLeadConfig, presignPrices, regimePause, retryNumber, type BinanceLeadConfig, type BinanceLeadState,
-  type BinanceLeadStrategy, type LeadRound, type LeadStage } from "../strategies/binance-lead.js";
+  type BinanceLeadStrategy, type LeadRound, type LeadShadowBuy, type LeadStage } from "../strategies/binance-lead.js";
 
 /** The only built-in strategy; also its key in CoreState.strategyStates. */
 export const STRATEGY_ID = "binance-lead";
@@ -122,6 +122,8 @@ export function statusRuntime(input: {
   leadLines: unknown;
   /** The flow recorder's counters (null when it is off). */
   leadFlow?: unknown;
+  /** --record-only: carried on every status line as run_mode. */
+  recordOnly?: boolean;
 }) {
   const { state, strategyStatus, now } = input;
   const currentMarket = currentMarketAt(input.markets, now);
@@ -153,6 +155,7 @@ export function statusRuntime(input: {
     depthSourceAt: side.depthSourceAt, depthExpiresAt: side.depthExpiresAt };
   return { schemaVersion: 1, engine: "platform", execution: strategyStatus ? "strategy" : "observation",
     strategy_id: input.strategyId, status: input.status, mode: input.mode, started_at: input.startedAt,
+    run_mode: input.recordOnly ? "record_only" : "live",
     cash_usd: state?.cashUsd ?? null, positions_count: state?.positions.length ?? null,
     positions: (state?.positions ?? []).map(({ tokenId, shares, costUsd }) => ({ tokenId, shares, costUsd })),
     orders_count: state?.orders.length ?? null,
@@ -416,6 +419,9 @@ function isShutdownTimeout(error: unknown, label: string): boolean {
 
 export interface PlatformCliOptions {
   mode: TradingMode;
+  /** --record-only (user 2026-12-05): a live connection that places no order,
+   * signs nothing ahead and settles nothing. Fixed for the run. */
+  recordOnly: boolean;
   limits: HardLimits;
   durationSec: number;
   /** Stop after this many rounds have closed. 0 disables. Preferred over
@@ -471,7 +477,8 @@ export function parsePlatformOptions(argv: string[]): PlatformCliOptions | undef
     .option("--state-file <path>", "Durable state and exclusive lock file")
     .option("--journal-file <path>", "Append pure JSONL platform status and execution events")
     .option("--stop-file <path>", "Stop normally when this controller-owned file exists")
-    .option("--control-file <path>", "Controller JSON containing paused true or false");
+    .option("--control-file <path>", "Controller JSON containing paused true or false")
+    .option("--record-only", "Record-only run: every rule judges every signal, no order is placed, nothing is signed or settled");
   try { command.parse(argv, { from: "user" }); }
   catch (error) {
     if (error instanceof CommanderError && error.code === "commander.helpDisplayed") return undefined;
@@ -532,7 +539,7 @@ export function parsePlatformOptions(argv: string[]): PlatformCliOptions | undef
     throw new CliInputError("--strategy-config must be separate from execution state and control files");
   }
   if (raw.live !== true) throw new CliInputError("--live is required; simulated platform execution has been removed");
-  return { mode, limits: { capitalUsd, dailyLossUsd, maxOrderUsd, maxOpenOrders }, durationSec, maxRounds, timerMs,
+  return { mode, recordOnly: raw.recordOnly === true, limits: { capitalUsd, dailyLossUsd, maxOrderUsd, maxOpenOrders }, durationSec, maxRounds, timerMs,
     statusSec, stateFile, journalFile, stopFile, controlFile, strategy: raw.strategy,
     strategyConfigFile,
     marketsFile: raw.markets ? resolve(raw.markets) : undefined,
@@ -708,8 +715,11 @@ export const leadSignalParams = (config: Pick<BinanceLeadConfig, "windowMs" | "t
  * reason does not carry. */
 export function leadJournalFields(event: Extract<TradingEvent, { kind: "lead" }>,
   round: Pick<LeadRound, "marketId" | "roundId" | "status" | "reason" | "stages"> | undefined,
-  stopping: boolean, note?: string): Record<string, unknown> {
+  stopping: boolean, note?: string,
+  /** Record-only: the order this signal would have placed (shadowBuy). */
+  shadow?: Readonly<LeadShadowBuy>, recordOnly = false): Record<string, unknown> {
   const placed = round?.stages.find(stage => stage.signal.tradeId === event.tradeId && stage.signal.venue === event.venue);
+  const would = !stopping && !placed && round ? shadow : undefined;
   return { asset_id: event.assetId, direction: event.direction, price: event.price, ref_price: event.refPrice,
     move_bp: event.moveBp, open_price: event.openPrice ?? null, open_mean60: event.openMean60 ?? null,
     signals300: event.signals300 ?? null, vol300_bp: event.vol300Bp ?? null,
@@ -717,10 +727,25 @@ export function leadJournalFields(event: Extract<TradingEvent, { kind: "lead" }>
     trade_id: event.tradeId, trade_time_ms: event.tradeTimeMs,
     received_at: event.receivedAtUnix, received_at_mono_ms: event.receivedAtMonoMs,
     market_id: round?.marketId ?? null, round_id: round?.roundId ?? null, round_status: round?.status ?? null,
-    outcome: stopping ? "stopping" : placed ? "order_submitted" : round ? "skipped" : "no_round",
-    reason: stopping ? "停机中，不处理信号" : placed ? round?.reason ?? null : note ?? round?.reason ?? null, attempted: (round?.stages.length ?? 0) > 0,
-    client_order_id: placed?.clientOrderId ?? null, token_id: placed?.tokenId ?? null,
-    limit_price: placed?.price ?? null, ask_at_signal: placed?.askAtSignal ?? null, shares: placed?.shares ?? null };
+    outcome: stopping ? "stopping" : placed ? "order_submitted" : would ? "would_order" : round ? "skipped" : "no_round",
+    reason: stopping ? "停机中，不处理信号" : placed || would ? round?.reason ?? null : note ?? round?.reason ?? null, attempted: (round?.stages.length ?? 0) > 0,
+    client_order_id: placed?.clientOrderId ?? null, token_id: placed?.tokenId ?? would?.tokenId ?? null,
+    limit_price: placed?.price ?? would?.price ?? null, ask_at_signal: placed?.askAtSignal ?? would?.askAtSignal ?? null,
+    shares: placed?.shares ?? would?.shares ?? null,
+    run_mode: recordOnly ? "record_only" : "live", would_order_nth: would?.nth ?? null,
+    fair: would?.fair ?? null, edge: would?.edge ?? null };
+}
+
+/** The CLI's own record-only guard (user 2026-12-05), between the strategy and
+ * the core: a submit or replace that reaches here in a record-only run is
+ * dropped before any cash is reserved; cancels pass. `dropped` names what was
+ * stopped: with the strategy's own guard working it is always empty. */
+export function suppressOrderActions(actions: readonly StrategyAction[], recordOnly: boolean):
+  { kept: readonly StrategyAction[]; dropped: string[] } {
+  if (!recordOnly) return { kept: actions, dropped: [] };
+  const dropped = actions.filter(action => action.kind === "submit" || action.kind === "replace")
+    .map(action => action.kind === "submit" || action.kind === "replace" ? action.order.clientOrderId : "");
+  return { kept: dropped.length ? actions.filter(action => action.kind === "cancel") : actions, dropped };
 }
 
 const msOf = (seconds: number | undefined) => seconds === undefined || !Number.isFinite(seconds) ? null : seconds * 1000;
@@ -1162,7 +1187,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       leadRelay: leadFeed ? leadFeed.relay : null, leadDirect: leadFeed ? leadFeed.direct : null,
       leadLines: leadFeed?.stats() ?? null,
       leadFlow: flowRecorder ? { ...flowRecorder.stats(), flowOnly: leadFeed?.flowOnly ?? [],
-        awaitingResult: flowResultQueue?.size ?? 0, linesSkipped: flowLinesSkipped } : null });
+        awaitingResult: flowResultQueue?.size ?? 0, linesSkipped: flowLinesSkipped } : null,
+      recordOnly: options.recordOnly });
     journal?.write("platform_status", { runtime });
     const reason = signalReason ?? null, printedAtMs = Date.now();
     if (!statusStdoutDue(lastStdoutStatus, status, reason, printedAtMs)) return;
@@ -1207,7 +1233,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       // Only this strategy's key is read; an older file's btc-reversal key is ignored.
       const lead = strategy = createStrategy(strategyConfig.config,
         restored?.strategyStates?.[STRATEGY_ID] as BinanceLeadState | undefined,
-        { persist: state => connection?.platform.core.setStrategyState(STRATEGY_ID, state) });
+        { persist: state => connection?.platform.core.setStrategyState(STRATEGY_ID, state), recordOnly: options.recordOnly });
       const roundConfig = (now: number) => lead.activeRoundConfig(now) ?? strategyConfig!.config;
       let detectorParams = leadSignalParams(roundConfig(Date.now() / 1000));
       // Taker-flow recorder (2026-12-04): records only, places nothing. Its
@@ -1268,7 +1294,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       // order is on its way.
       const journalLead = (event: Extract<TradingEvent, { kind: "lead" }>, stopping: boolean) => {
         if (!journal) return;
-        const fields = { ...leadJournalFields(event, lead.roundAt(event.receivedAtUnix), stopping, lead.signalNote(event)), engine_ts: Date.now() / 1000 };
+        const fields = { ...leadJournalFields(event, lead.roundAt(event.receivedAtUnix), stopping, lead.signalNote(event),
+          lead.shadowBuy(event), options.recordOnly), engine_ts: Date.now() / 1000 };
         setImmediate(() => journal?.write("lead_signal", fields, `lead:${JSON.stringify([event.assetId, event.venue, event.tradeId])}`));
       };
       const orderLog = leadOrders = createLeadOrderLog(clientOrderId => lead.stageFor(clientOrderId),
@@ -1294,7 +1321,12 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
             } catch { /* Observability is outside execution. */ }
           }
         }
-        return actions;
+        // Record-only: the second guard. With the strategy's own working, nothing is dropped here.
+        const guarded = suppressOrderActions(actions, options.recordOnly);
+        if (guarded.dropped.length) {
+          journal?.write("platform_error", { phase: "record_only", code: "order_action_suppressed", client_order_ids: guarded.dropped });
+        }
+        return guarded.kept;
       };
       const handleLead: typeof onEvent = (event, context) => {
         // Shutdown is local to this run. Do not persist it as an operator
@@ -1367,7 +1399,15 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
     watchMarketExpiry();
     if (!signalReason) {
       phase = "platform_connect";
-      const settle = options.mode === "live" && strategy
+      // Record-only (user 2026-12-05): no chain transaction at all, so no
+      // settlement adapter; a payout an earlier run left is collected by the
+      // next real run (its record stays in the settlements file), and named here.
+      if (options.recordOnly && settlementRecoveryMarketIds.size) {
+        const marketIds = [...settlementRecoveryMarketIds];
+        journal?.write("platform_error", { phase: "record_only", code: "settlement_recovery_skipped", market_ids: marketIds });
+        console.error(JSON.stringify({ kind: "platform_error", phase: "record_only", code: "settlement_recovery_skipped", marketIds }));
+      }
+      const settle = options.mode === "live" && strategy && !options.recordOnly
         ? await (await import("../platform/live-settlement.js")).createLiveSettlementAdapter({ stateFile: `${options.stateFile}.settlements.json` })
         : undefined;
       connection = await connectPolymarketPlatform({ mode: options.mode, markets, limits: options.limits,
@@ -1380,8 +1420,10 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         record: event => { if (!connection) record(event); },
         durationSec: options.durationSec === 0 ? Infinity : options.durationSec,
         assetId: options.assetId, strategyId: strategy?.id, leadFeed: leadFeed?.feed,
+        recordOnly: options.recordOnly,
         // The saved config's limits; a round frozen with other values signs on the spot.
-        presignPlan: strategyConfig ? market => market.instruments.map(instrument => {
+        // A record-only run signs nothing.
+        presignPlan: strategyConfig && !options.recordOnly ? market => market.instruments.map(instrument => {
           const plan = presignPrices(strategyConfig!.config, instrument.tickSize);
           const sizes = new Map(plan.map(item => [item.price, item.sizes]));
           return { tokenId: instrument.tokenId, tickSize: instrument.tickSize, prices: plan.map(item => item.price),
@@ -1479,7 +1521,9 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
             }
           } catch { reportError("strategy_control", "strategy_configuration_unavailable"); }
         }, 1000);
-        if (options.mode === "live") {
+        // Record-only: no settlement pass at all (there is no adapter; without
+        // this the pass would retry an "unsupported" redeem every 15 s).
+        if (options.mode === "live" && !options.recordOnly) {
           const pendingSettlements = new Set<string>();
           const terminalSettlements = new Set<string>();
           // The account snapshot also contains positions from older runs. They

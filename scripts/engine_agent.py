@@ -656,6 +656,16 @@ def _start_trading(payload: dict, *, config_revision: int | None = None, request
     max_rounds = int(rounds_raw)
     if not math.isfinite(duration_min) or duration_min < 0 or (duration_min != 0 and duration_min < 0.1):
         raise ValueError("duration_min 必须为 0（一直运行）或至少 0.1 分钟")
+    # Record-only run (user 2026-12-05): the engine places no order, signs
+    # nothing and settles nothing (--record-only). Every live precondition
+    # above still holds: it connects to the real account and holds its state
+    # lock, one engine a wallet. Starting it paused would judge no signal at
+    # all (the pause comes before the rules), so the two are refused together.
+    record_only = payload.get("record_only") is True
+    if record_only and not strategy_config:
+        raise ValueError("只记录运行需要策略参数")
+    if record_only and payload.get("start_paused") is True:
+        raise ValueError("只记录运行不能同时从暂停开始")
     with _trading_lock:
         if _account_check_lock.locked():
             raise account_store.AccountCheckError("account_check_busy")
@@ -726,6 +736,8 @@ def _start_trading(payload: dict, *, config_revision: int | None = None, request
             args.extend(["--strategy", STRATEGY_ID, "--asset", configured_asset,
                          "--strategy-config", str(strategy_config_store().path),
                          "--control-file", str(candidate_log.with_suffix(".control.json"))])
+            if record_only:
+                args.append("--record-only")
         env = _trading_environment()
         env["LIVE"] = "true"
         # The engine runs in its own systemd scope: in this unit's cgroup a
@@ -761,7 +773,8 @@ def _start_trading(payload: dict, *, config_revision: int | None = None, request
                                "duration_min": duration_min, "assetId": strategy_config["config"].get("assetId", "btc"),
                                "config": strategy_config["config"],
                                # A paused start's confirmation expects a paused engine.
-                               "startPaused": payload.get("start_paused") is True}
+                               "startPaused": payload.get("start_paused") is True,
+                               "recordOnly": record_only}
         _trading_exit_code = None
         _trading_stop_result = None
         _persist_trading_state()
@@ -1036,6 +1049,9 @@ def trading_status() -> dict:
             "exit_code": _trading_exit_code,
             "started_at": _trading_started_at,
             "params": dict(_trading_params or {}),
+            # The run was started --record-only (the engine's own run_mode on its
+            # status line is the authority; the console compares the two).
+            "record_only": (_trading_params or {}).get("recordOnly") is True,
             "stop_result": dict(_trading_stop_result or {}),
             "live_unlocked": os.environ.get("PM_TRADING_LIVE_UNLOCK") == "1",
             # A present .env is not enough: report configured only when the key
@@ -1099,7 +1115,8 @@ def strategy_control(payload: dict) -> dict:
         # itself (Gamma) and waits for the next one when started mid-round.
         return start_trading({"mode": saved["config"]["mode"], "confirm_live": True,
                               "duration_min": saved["config"]["durationMinutes"],
-                              "start_paused": payload.get("start_paused") is True},
+                              "start_paused": payload.get("start_paused") is True,
+                              "record_only": payload.get("record_only") is True},
                              config_revision=saved["savedRevision"], request_id=request_id,
                              strategy_config=saved)
 

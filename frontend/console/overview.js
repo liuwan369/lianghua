@@ -9,7 +9,8 @@
   const { html, fmt, num } = P;
   const SMALL = 20;   // fewer settled rounds than this: the rates are noise
   const RANGES = [["today", "今天"], ["7d", "7 天"], ["run", "本次运行"]];
-  const STATE_TEXT = { running: "运行中", paused: "已暂停", stopped: "已停止", failed: "异常退出", starting: "启动中" };
+  const STATE_TEXT = { running: "运行中", paused: "已暂停", stopped: "已停止", failed: "异常退出", starting: "启动中",
+    record_only: "只记录（不下单）" };
 
   // The config rows compared, in the order the settings page groups them.
   const CONFIG_ROWS = [
@@ -55,10 +56,12 @@
 
   const card = (item) => {
     const s = item.status || {};
-    const base = s.processRunning === null ? "unreachable" : s.processRunning ? (s.status || "starting") : (s.status === "failed" ? "failed" : "stopped");
+    // A record-only run (2026-12-05) places nothing: never shown as 运行中.
+    const base = s.processRunning === null ? "unreachable" : s.processRunning ? (s.recordOnly === true ? "record_only" : s.status || "starting")
+      : (s.status === "failed" ? "failed" : "stopped");
     const halt = base === "running" ? P.haltOf(s) : null;
     const state = halt ? halt.key : base;
-    const tone = state === "running" ? "ok" : state === "paused" || state === "starting" || state === "held" ? "warn"
+    const tone = state === "running" ? "ok" : state === "paused" || state === "starting" || state === "held" || state === "record_only" ? "warn"
       : state === "unreachable" || state === "failed" || state === "day_stop" ? "bad" : "";
     const today = item.today?.funnel || {};
     const cpu = item.health?.resources?.cpu || {};

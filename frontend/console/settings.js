@@ -256,7 +256,7 @@
       ${group("成交流信号（四路吃单量）", html`
         <label class="switch"><input type="checkbox" data-field="flowShadow"><span><b>模拟记录</b><small>只记录、不下单：固定 5 组（0.2 秒/20、0.5 秒/30、0.1 秒/40、0.5 秒/40、0.2 秒/30 BTC）加下面这一组，信号源对比页看结果</small></span></label>
         ${FLOW.map(field)}
-        <div class="field"><span>实盘下单</span><div class="checks"><label><input type="checkbox" disabled> 开启</label></div><small>还没开放：先看对比页的数据，再决定怎么下单</small></div>`,
+        <div class="field"><span>实盘下单</span><div class="checks"><label><input type="checkbox" disabled> 开启</label></div><small>还没开放：先看对比页的数据，再决定怎么下单。想只收数据不下单，到实盘页点「启动（只记录）」</small></div>`,
         "四路 = Bybit、币安合约、OKX、币安现货；单位都是 BTC")}
       <details><summary>高级</summary><div class="form" style="margin-top:10px">${ADVANCED.map(field)}</div></details>
       <div class="form-foot"><button class="btn primary" type="button" data-save>保存并发布</button><button class="btn" type="button" data-reset>恢复已发布的值</button><span class="feedback" data-save-feedback role="status"></span></div>

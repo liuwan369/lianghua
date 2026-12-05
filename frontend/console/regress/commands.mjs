@@ -28,11 +28,11 @@ const L = window.PolyLive;
 
 // --- state for each server status ---
 const cases = [
-  [{ processRunning: true, status: "running" }, "running", { start: false, pause: true, resume: false, stop: true }],
-  [{ processRunning: true, status: "paused" }, "paused", { start: false, pause: false, resume: true, stop: true }],
-  [{ processRunning: true, status: "starting" }, "starting", { start: false, pause: false, resume: false, stop: true }],
-  [{ processRunning: false, status: "stopped" }, "stopped", { start: true, pause: false, resume: false, stop: false }],
-  [{ processRunning: false, status: "failed" }, "failed", { start: true, pause: false, resume: false, stop: false }],
+  [{ processRunning: true, status: "running" }, "running", { start: false, "start-record": false, pause: true, resume: false, stop: true }],
+  [{ processRunning: true, status: "paused" }, "paused", { start: false, "start-record": false, pause: false, resume: true, stop: true }],
+  [{ processRunning: true, status: "starting" }, "starting", { start: false, "start-record": false, pause: false, resume: false, stop: true }],
+  [{ processRunning: false, status: "stopped" }, "stopped", { start: true, "start-record": true, pause: false, resume: false, stop: false }],
+  [{ processRunning: false, status: "failed" }, "failed", { start: true, "start-record": true, pause: false, resume: false, stop: false }],
 ];
 for (const [status, state, buttons] of cases) {
   assert.equal(L.runState(status), state, JSON.stringify(status));
@@ -42,11 +42,11 @@ assert.equal(L.runState({ processRunning: true, status: "running" }, true), "sto
 // The engine box is out of reach (processRunning null): unknown, never 已停止, and no button is offered.
 const unreachable = { processRunning: null, status: "stopped", agent: { reachable: false, error: "连不上引擎机" } };
 assert.equal(L.runState(unreachable), "unreachable", "an engine box nobody can see is not stopped");
-assert.deepEqual({ ...L.allowed("unreachable") }, { start: false, pause: false, resume: false, stop: false });
+assert.deepEqual({ ...L.allowed("unreachable") }, { start: false, "start-record": false, pause: false, resume: false, stop: false });
 assert.ok(L.STATES.unreachable.text.includes("连不上"), L.STATES.unreachable.text);
 assert.equal(L.STATES.stopping.text, "停止中");
 assert.equal(L.STATES.starting.text, "启动中");
-assert.deepEqual({ ...L.allowed("stopping") }, { start: false, pause: false, resume: false, stop: false });
+assert.deepEqual({ ...L.allowed("stopping") }, { start: false, "start-record": false, pause: false, resume: false, stop: false });
 
 // --- payload shapes ---
 // --- the confirmation names the account (several accounts, one console) ---

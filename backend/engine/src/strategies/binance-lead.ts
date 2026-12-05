@@ -218,6 +218,17 @@ export interface BinanceLeadState {
 export interface BinanceLeadOptions {
   persist?: (state: BinanceLeadState) => void;
   restoredState?: BinanceLeadState;
+  /** Record-only run (cli --record-only, user 2026-12-05): every rule judges
+   * every signal, nothing is placed. A run's mode, never a config field: the
+   * config hot-reloads and is published from the console. */
+  recordOnly?: boolean;
+}
+/** The order a record-only run would have sent for a signal (shadowBuy). */
+export interface LeadShadowBuy {
+  direction: LeadDirection; tokenId: string; price: number; shares: number; askAtSignal: number;
+  /** This round's passing signals so far, this one included: 1 is the one a live run buys. */
+  nth: number;
+  fair?: number; edge?: number;
 }
 
 export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze({
@@ -441,6 +452,10 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   /** Why the latest retry signal was declined, for its lead_signal line only
    * (the round's reason keeps the previous buy's state). Not persisted. */
   private retryNote?: { venue: string; tradeId: number; text: string };
+  /** Record-only: the latest passing signal's would-be order, for its
+   * lead_signal line only, and each round's count of them. Not persisted. */
+  private shadowNote?: { venue: string; tradeId: number; buy: LeadShadowBuy };
+  private readonly shadowCounts = new Map<string, number>();
   /** Strategy clock of the latest event; updateConfig has no context of its own. */
   private lastNow = 0;
   private pendingSave = false;
@@ -476,6 +491,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     for (const round of this.state.rounds) {
       if (!marketIds.has(round.marketId)) continue;
       this.roundsByMarket.delete(round.marketId); this.workingRounds.delete(round.marketId); this.blockNoted.delete(round.marketId);
+      this.shadowCounts.delete(round.marketId);
       for (const stage of round.stages) { this.stagesByClient.delete(stage.clientOrderId); this.createdStages.delete(stage.clientOrderId); }
     }
     this.state.rounds = kept;
@@ -495,6 +511,11 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   signalNote(event: Pick<LeadEvent, "venue" | "tradeId">): string | undefined {
     const note = this.retryNote;
     return note && note.venue === event.venue && note.tradeId === event.tradeId ? note.text : undefined;
+  }
+  /** Record-only: the order this signal would have placed, when it was the latest one judged. */
+  shadowBuy(event: Pick<LeadEvent, "venue" | "tradeId">): Readonly<LeadShadowBuy> | undefined {
+    const note = this.shadowNote;
+    return note && note.venue === event.venue && note.tradeId === event.tradeId ? note.buy : undefined;
   }
   /** The running round's config without cloning the state. Callers must not mutate it. */
   activeRoundConfig(now: number): Readonly<BinanceLeadConfig> | undefined {
@@ -665,6 +686,20 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       }
       const decision = this.decide(round, event, context, knownClients);
       if (!decision) continue;
+      if (this.options.recordOnly) {
+        // Every rule passed: what would have been sent is recorded, nothing is.
+        // No stage, so nothing is reserved, no lead_order is written, and the
+        // round's later signals are judged too (as the first buy would be).
+        const nth = (this.shadowCounts.get(round.marketId) ?? 0) + 1;
+        this.shadowCounts.set(round.marketId, nth);
+        const { stage } = decision;
+        this.shadowNote = { venue: event.venue, tradeId: event.tradeId, buy: { direction: stage.direction, tokenId: stage.tokenId,
+          price: stage.price, shares: stage.shares, askAtSignal: stage.askAtSignal, nth,
+          ...(stage.fair !== undefined ? { fair: stage.fair } : {}), ...(stage.edge !== undefined ? { edge: stage.edge } : {}) } };
+        round.reason = `只记录：本会买${stage.direction === "UP" ? "涨" : "跌"}，限价 ${stage.price}，${stage.shares} 股（不下单）`;
+        changed = true;
+        continue;
+      }
       round.stages.push(decision.stage);
       round.reason = BinanceLeadStrategy.roundReason(round);
       this.indexStage(round, decision.stage);

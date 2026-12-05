@@ -641,6 +641,17 @@ def _money(value):
     return value if type(value) in (int, float) and math.isfinite(value) else None
 
 
+def _record_only(runtime: dict, status: dict, process_running) -> bool | None:
+    """Whether the running engine is a record-only run: its journal's run_mode,
+    else (no status line yet) what the agent started. None when not running."""
+    if process_running is not True:
+        return None
+    mode = runtime.get("run_mode")
+    if mode in ("record_only", "live"):
+        return mode == "record_only"
+    return status.get("record_only") is True
+
+
 def _modern_runtime(status: dict) -> dict:
     stats = status.get("stats") if isinstance(status, dict) else {}
     projection = stats.get("projection") if isinstance(stats, dict) else {}
@@ -715,6 +726,13 @@ def _modern_runtime(status: dict) -> dict:
             "configRevision": status.get("config_revision"),
             "startedAt": status.get("started_at"),
             "paused": strategy_runtime.get("paused") is True if strategy_runtime else None,
+            # Record-only run (2026-12-05). The engine's own status line decides
+            # (run_mode); while it has written none yet, what the agent started.
+            # A disagreement is shown in red: a run must never look record-only
+            # while it trades, or the other way round.
+            "recordOnly": _record_only(runtime, status, process_running),
+            "recordOnlyMismatch": (runtime.get("run_mode") in ("record_only", "live") and process_running is True
+                                   and (runtime.get("run_mode") == "record_only") != (status.get("record_only") is True)),
             "leadFeedHealthy": runtime.get("lead_feed_healthy") if isinstance(runtime.get("lead_feed_healthy"), bool) else None,
             # The running feed's venues and lines, fixed when the engine started.
             "leadVenues": runtime.get("lead_venues"),
@@ -1467,7 +1485,9 @@ def make_handler(root: Path):
                     action = payload.get("action")
                     translated = {"action": action, "strategy_id": payload.get("strategyId", STRATEGY_ID),
                                   "revision": payload.get("revision"), "request_id": payload.get("requestId"),
-                                  "start_paused": payload.get("startPaused") is True}
+                                  "start_paused": payload.get("startPaused") is True,
+                                  # 启动（只记录）: no order, no signing, no settlement.
+                                  "record_only": payload.get("recordOnly") is True}
                     if action == "start" and translated["revision"] is None:
                         translated["revision"] = payload.get("expectedRevision")
                     result = strategy_control(translated)

@@ -348,6 +348,11 @@ export class ClobWrapper {
   private heartbeatId?: string;
   private orderVersion: 2 = 2;
   private requestTimeoutMs = DEFAULT_ORDER_TIMEOUT_MS;
+  /** Record-only run (user 2026-12-05): POST /order is refused here, the one
+   * place an order leaves the process (submitOrder and resubmitPrepared both
+   * come through postSignedOrder). The last of four guards; reaching it means
+   * the three before it failed, and then a halted account is the right result. */
+  noOrders = false;
   private negRiskByToken = new Map<string, boolean>();
   /** Exchange a token's orders are signed for, from /clob-markets "v": 2 a CTF
    * (V1) market (CTF Exchange V2), 3 a Polymarket Protocol V2 market
@@ -709,6 +714,7 @@ export class ClobWrapper {
     onTiming?: RequestTimingSink,
     onSent?: () => void,
   ): Promise<OrderResponse> {
+    if (this.noOrders) throw new Error("record_only_run_places_no_orders");
     const payload = isV2Order(order)
       ? orderToJsonV2(order, this.creds.key, orderType, postOnly, deferExec())
       : orderToJsonV1(order, this.creds.key, orderType, postOnly, deferExec());

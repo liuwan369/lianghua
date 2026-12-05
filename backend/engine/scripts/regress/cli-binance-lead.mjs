@@ -131,7 +131,10 @@ try {
     venue: "okx", line: "tokyo", relay_recv_ms: (START + 23) * 1000 - 40, trade_id: 42, trade_time_ms: (START + 23) * 1000 - 100,
     received_at: START + 23, received_at_mono_ms: 5, market_id: "0xm", round_id: ROUND, round_status: "running",
     outcome: "order_submitted", reason: "买涨，已下单（限价单），等待成交回报", attempted: true, client_order_id: "binance-lead:0xm:1",
-    token_id: UP, limit_price: 0.6, ask_at_signal: 0.57, shares: 5 });
+    token_id: UP, limit_price: 0.6, ask_at_signal: 0.57, shares: 5,
+    // 2026-12-05 (record-only runs): every line says which kind of run wrote it;
+    // the would-be-order fields stay empty in a live run.
+    run_mode: "live", would_order_nth: null, fair: null, edge: null });
   // Another venue's signal with the same trade id is not the one that placed.
   const twin = lead(START + 23.5, 42, "bybit");
   s.onEvent(twin, ctx(START + 23.5));
