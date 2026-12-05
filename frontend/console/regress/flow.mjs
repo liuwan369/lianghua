@@ -72,7 +72,10 @@ const boot = (replies) => {
   assert.equal(gates.maxAsk, "0.65");
   assert.equal(F.gatesFrom({ ...CONFIG.config, openBandBp: 4, regimePause: true }).openBandBp, "4");
   assert.equal(F.gatesFrom({ ...CONFIG.config, regimePause: true }).regimePause, true);
-  assert.deepEqual([...F.sorted(ANSWER(0)).map((s) => s.source)], ["lead2bp", "w200n20", "w100n40", "custom"], "2 bp first, then the sets in order");
+  // 2 bp first, then by window and net (0.1 s before 0.2 s, since 2026-12-05), the custom set last.
+  assert.deepEqual([...F.sorted(ANSWER(0)).map((s) => s.source)], ["lead2bp", "w100n40", "w200n20", "custom"], "2 bp first, then the sets in order");
+  assert.equal(F.NAMES.w100n10, "成交流 0.1 秒 / 10 BTC", "the 10 BTC sets are named");
+  assert.equal(F.NAMES.w200n15, "成交流 0.2 秒 / 15 BTC");
   assert.equal(F.name("custom", CONFIG.config), "成交流 自定义 0.3 秒 / 25 BTC", "the custom set is named by its settings");
 
   const main = String(F.renderMain(ANSWER(0), CONFIG.config));

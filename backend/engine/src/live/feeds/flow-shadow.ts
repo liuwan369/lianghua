@@ -18,7 +18,7 @@
  * inside their window hold rows. */
 import type { LeadVenue } from "../../platform/contracts.js";
 import type { LeadDirection, LeadSignal } from "./binance-trades.js";
-import { FlowSignalDetector, type FlowSignal } from "./flow-signal.js";
+import { FlowSignalDetector, MIN_NET_BTC, OBSERVE_MIN_NET_BTC, type FlowSignal } from "./flow-signal.js";
 import type { LeadTrade } from "./lead-trades.js";
 
 export interface FlowSet { id: string; windowMs: number; minNetBtc: number }
@@ -31,6 +31,12 @@ export const FLOW_SETS: readonly FlowSet[] = [
   { id: "w100n40", windowMs: 100, minNetBtc: 40 },
   { id: "w500n40", windowMs: 500, minNetBtc: 40 },
   { id: "w200n30", windowMs: 200, minNetBtc: 30 },
+  // User 2026-12-05: under the research's 15 BTC floor too, recorded only, so
+  // the whole curve 10..40 is seen in one run (pick three or four from it).
+  { id: "w100n10", windowMs: 100, minNetBtc: 10 },
+  { id: "w100n15", windowMs: 100, minNetBtc: 15 },
+  { id: "w200n10", windowMs: 200, minNetBtc: 10 },
+  { id: "w200n15", windowMs: 200, minNetBtc: 15 },
 ];
 /** The sets a run records: the fixed ones and the config's custom one. */
 export function flowSets(custom: { windowMs: number; minNetBtc: number }): FlowSet[] {
@@ -128,7 +134,10 @@ export class FlowShadowRecorder {
     this.runs = sets.map(set => {
       if (ids.has(set.id)) throw new Error(`flow set ${set.id} appears twice`);
       ids.add(set.id);
-      return { id: set.id, detector: new FlowSignalDetector({ windowMs: set.windowMs, minNetBtc: set.minNetBtc }) };
+      // The fixed comparison sets may go down to 10 BTC; the custom one comes
+      // from a setting and keeps the 15 BTC floor (it was validated there too).
+      const floor = set.id === "custom" ? MIN_NET_BTC : OBSERVE_MIN_NET_BTC;
+      return { id: set.id, detector: new FlowSignalDetector({ windowMs: set.windowMs, minNetBtc: set.minNetBtc }, floor) };
     });
   }
 

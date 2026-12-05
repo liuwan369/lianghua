@@ -14,7 +14,7 @@
 //
 //   node scripts/regress/flow-signal.mjs
 import assert from "node:assert/strict";
-import { FlowSignalDetector, normalizeFlowParams, MIN_NET_BTC, COOLDOWN_MS, MAX_WINDOW_MS } from "../../dist/live/feeds/flow-signal.js";
+import { FlowSignalDetector, normalizeFlowParams, MIN_NET_BTC, OBSERVE_MIN_NET_BTC, COOLDOWN_MS, MAX_WINDOW_MS } from "../../dist/live/feeds/flow-signal.js";
 
 const T0 = 1_800_000_000_000;
 const trade = (ms, size, side, venue = "bybit", id = `${venue}-${ms}-${size}`) =>
@@ -122,6 +122,15 @@ const trade = (ms, size, side, venue = "bybit", id = `${venue}-${ms}-${size}`) =
 {
   assert.throws(() => normalizeFlowParams({ windowMs: 200, minNetBtc: MIN_NET_BTC - 0.01 }), /at least 15/);
   assert.deepEqual(normalizeFlowParams({ windowMs: 200, minNetBtc: MIN_NET_BTC }), { windowMs: 200, minNetBtc: 15 });
+  // The fixed observation sets (user 2026-12-05) go down to 10 BTC; the floor
+  // a setting may take stays 15 (the research's 40 days turned negative under it).
+  assert.equal(OBSERVE_MIN_NET_BTC, 10);
+  assert.deepEqual(normalizeFlowParams({ windowMs: 100, minNetBtc: 10 }, OBSERVE_MIN_NET_BTC), { windowMs: 100, minNetBtc: 10 });
+  assert.throws(() => normalizeFlowParams({ windowMs: 100, minNetBtc: 9.99 }, OBSERVE_MIN_NET_BTC), /at least 10/);
+  assert.throws(() => normalizeFlowParams({ windowMs: 100, minNetBtc: 10 }), /at least 15/, "without the observation floor: 15");
+  const ten = new FlowSignalDetector({ windowMs: 100, minNetBtc: 10 }, OBSERVE_MIN_NET_BTC);
+  assert.equal(ten.push(trade(T0, 10.5, "B"))?.direction, "UP", "a 10 BTC set fires on 10.5 net");
+  assert.throws(() => new FlowSignalDetector({ windowMs: 100, minNetBtc: 10 }), /at least 15/, "a detector refuses 10 unless asked");
   assert.throws(() => normalizeFlowParams({ windowMs: 0, minNetBtc: 20 }), /windowMs/);
   assert.throws(() => normalizeFlowParams({ windowMs: MAX_WINDOW_MS + 1, minNetBtc: 20 }), /windowMs/);
   assert.throws(() => normalizeFlowParams({ windowMs: 200, minNetBtc: NaN }), /minNetBtc/);

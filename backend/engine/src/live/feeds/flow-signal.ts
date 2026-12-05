@@ -20,8 +20,12 @@ import type { LeadVenue } from "../../platform/contracts.js";
 import type { LeadDirection } from "./binance-trades.js";
 import type { LeadTrade } from "./lead-trades.js";
 
-/** A net under this made the direction fall below 60% and 40 days go negative. */
+/** A net under this made the direction fall below 60% and 40 days go negative:
+ * the floor a setting (the custom set, a future live set) may take. */
 export const MIN_NET_BTC = 15;
+/** The fixed sets recorded for comparison only may go lower (user 2026-12-05:
+ * 0.1 s and 0.2 s at 10 and 15 BTC, to see the whole curve in today's market). */
+export const OBSERVE_MIN_NET_BTC = 10;
 /** Same direction again only after this (one burst is one signal). */
 export const COOLDOWN_MS = 1_000;
 /** Trades kept per window. At 1000 trades/s a 1 s window holds ~1000; 4096
@@ -51,13 +55,15 @@ export interface FlowSignal {
   trades: number;
 }
 
-export function normalizeFlowParams(input: FlowParams): FlowParams {
+/** `floor`: MIN_NET_BTC for anything a setting decides; OBSERVE_MIN_NET_BTC
+ * only for the fixed comparison sets (FLOW_SETS). */
+export function normalizeFlowParams(input: FlowParams, floor: number = MIN_NET_BTC): FlowParams {
   const { windowMs, minNetBtc } = input;
   if (!Number.isFinite(windowMs) || windowMs <= 0 || windowMs > MAX_WINDOW_MS) {
     throw new Error(`flow windowMs must be in (0, ${MAX_WINDOW_MS}]`);
   }
-  if (!Number.isFinite(minNetBtc) || minNetBtc < MIN_NET_BTC) {
-    throw new Error(`flow minNetBtc must be at least ${MIN_NET_BTC}`);
+  if (!Number.isFinite(minNetBtc) || minNetBtc < floor) {
+    throw new Error(`flow minNetBtc must be at least ${floor}`);
   }
   return { windowMs, minNetBtc };
 }
@@ -79,7 +85,7 @@ export class FlowSignalDetector {
   private lateDrops = 0;
   private ringDrops = 0;
 
-  constructor(params: FlowParams) { this.params = normalizeFlowParams(params); }
+  constructor(params: FlowParams, floor: number = MIN_NET_BTC) { this.params = normalizeFlowParams(params, floor); }
 
   stats(): { lateDrops: number; ringDrops: number; trades: number; netBtc: number } {
     return { lateDrops: this.lateDrops, ringDrops: this.ringDrops, trades: this.count, netBtc: this.net };

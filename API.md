@@ -161,14 +161,14 @@
 ```
 {available, since, to, gates, rounds_unknown,   // 还没官方结果的场（不算输）
  rounds_judged,                                 // 至少一个来源有信号、有结果的场
- sources: [{source,                             // lead2bp | w200n20 | w500n30 | w100n40 | w500n40 | w200n30 | custom
+ sources: [{source,                             // lead2bp | w100n10 | w100n15 | w100n40 | w200n10 | w200n15 | w200n20 | w200n30 | w500n30 | w500n40 | custom
    rounds, won, win_rate, win_ci,               // 每场只取第一个过了条件的信号，按官方结果判
    ask_median, fill_rate, fill_known,           // 信号后 600 ms 卖价 <= 限价算买得到；fill_known 是有这个卖价的场数
    per_share, t, per_share_filled, pnl_filled_5,// 按限价（卖价 + 加价）买、扣吃单费的纸面每股；只算买得到的；买得到的 5 股合计
    first_half, second_half,                     // 按场次时间分前后两半的每股
    vs_2bp: {both, only_this, earlier, earlier_ms_median, same_direction,
             this_win_rate, lead_win_rate, only_this_win_rate},   // 只有成交流各组有
-   by_net: [{from, to, rounds, won, win_rate, per_share, …}]}]}   // 净量 15~25、25~40、40~60、60 以上，只有成交流各组有
+   by_net: [{from, to, rounds, won, win_rate, per_share, …}]}]}   // 净量 10~15、15~25、25~40、40~60、60 以上，只有成交流各组有
 ```
 
 journal 的 `lead_flow_round`（`cli/platform.ts leadFlowRoundLines`，每场按每 100 行一条分开写，`event_id = lead_flow_round:<marketId>`，第 2 条起加 `:<part>`）：`market_id, round_id, round_start, round_end, winner`（`UP`/`DOWN`，30 分钟没拿到官方结果为 null）`, capped`（有来源到了每场 200 条的上限）`, part, parts, seq_base`（这一条第一行在整场里的序号；12-04 的旧行没有这三个字段，是整场一条）`, rows[]`；journal 缓冲区剩不到一半时这一条跳过不写（运行快照 `lead_flow.linesSkipped` 计数），不会因为它停引擎；每行 `source, direction, trade_time_ms, received_at, sec_since_open, venue, lead_price, net_btc, window_trades, move_bp, ask, other_ask, band_bp, signals300, vol300_bp, fair, edge, ask_after, ask_after_at_ms`。

@@ -134,8 +134,8 @@ const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20 }];
   h.trade(90_000, 25, "B");
   const [round] = h.rec.take(R + 301);
   const fired = round.rows.map(r => r.source).sort();
-  // 25 BTC clears every fixed set at 20 but not those at 30 or 40, and the custom set at 25.
-  assert.deepEqual(fired, ["custom", "w200n20"].sort(), `fired: ${fired}`);
+  // 25 BTC clears every fixed set at 10, 15 and 20 but not those at 30 or 40, and the custom set at 25.
+  assert.deepEqual(fired, ["custom", "w100n10", "w100n15", "w200n10", "w200n15", "w200n20"].sort(), `fired: ${fired}`);
   assert.throws(() => new FlowShadowRecorder({ roundAt: () => undefined, asksFor: () => undefined, edgeFor: () => undefined },
     [{ id: "x", windowMs: 100, minNetBtc: 20 }, { id: "x", windowMs: 200, minNetBtc: 30 }]), /twice/,
     "a duplicate id is refused");
@@ -189,13 +189,21 @@ const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20 }];
   assert.equal(h.rec.stats().rows, 0);
 }
 
-// The shipped sets: ids unique, thresholds at or above the floor, windows bounded.
+// The shipped sets: ids unique, thresholds at or above the observation floor
+// (10 BTC, user 2026-12-05), windows bounded, each id saying its own window and net.
 {
   assert.equal(new Set(FLOW_SETS.map(s => s.id)).size, FLOW_SETS.length, "ids are unique");
   for (const set of FLOW_SETS) {
-    assert.ok(set.minNetBtc >= 15, `${set.id} is at or above the 15 BTC floor`);
+    assert.ok(set.minNetBtc >= 10, `${set.id} is at or above the 10 BTC observation floor`);
     assert.ok(set.windowMs > 0 && set.windowMs <= 2000, `${set.id} window ${set.windowMs}`);
+    assert.equal(set.id, `w${set.windowMs}n${set.minNetBtc}`, `${set.id} names its parameters`);
   }
+  // 2026-12-05: 0.1 s and 0.2 s at 10 and 15 BTC, beside the five research sets.
+  assert.deepEqual(FLOW_SETS.map(s => s.id).sort(),
+    ["w100n10", "w100n15", "w100n40", "w200n10", "w200n15", "w200n20", "w200n30", "w500n30", "w500n40"].sort());
+  // The recorder builds them all (a 10 BTC set is accepted there).
+  const all = new FlowShadowRecorder(harness().context, flowSets({ windowMs: 300, minNetBtc: 25 }));
+  assert.equal(all.stats().rows, 0);
 }
 
 console.log("flow-shadow OK");

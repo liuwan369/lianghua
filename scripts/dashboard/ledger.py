@@ -3499,7 +3499,8 @@ class Ledger:
                     "only_this_win_rate": (sum(1 for r, s in items if r["market_id"] not in lead and s["won"])
                                            / (len(items) - len(both))) if len(items) > len(both) else None}
                 # By net size: does a bigger burst win more (the case for sizing by it)?
-                bands = ((15, 25), (25, 40), (40, 60), (60, None))
+                # 10~15 since 2026-12-05 (the 10 BTC sets).
+                bands = ((10, 15), (15, 25), (25, 40), (40, 60), (60, None))
                 entry["by_net"] = []
                 for low, high in bands:
                     band = [(r, s) for r, s in items if r["net_btc"] is not None

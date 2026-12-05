@@ -11,9 +11,14 @@
   const P = window.PolyPreview;
   const { html, fmt, num } = P;
   const SMALL = 30;   // fewer judged rounds than this: the rates are noise
+  // Row order on the page: 2bp, then each window from small net to large, then the custom set.
   const NAMES = {
-    lead2bp: "2bp（现在实盘用的）", w200n20: "成交流 0.2 秒 / 20 BTC", w500n30: "成交流 0.5 秒 / 30 BTC",
-    w100n40: "成交流 0.1 秒 / 40 BTC", w500n40: "成交流 0.5 秒 / 40 BTC", w200n30: "成交流 0.2 秒 / 30 BTC",
+    lead2bp: "2bp（现在实盘用的）",
+    // 2026-12-05: 10 and 15 BTC at 0.1 s and 0.2 s (under the research's 15 BTC floor too).
+    w100n10: "成交流 0.1 秒 / 10 BTC", w100n15: "成交流 0.1 秒 / 15 BTC", w100n40: "成交流 0.1 秒 / 40 BTC",
+    w200n10: "成交流 0.2 秒 / 10 BTC", w200n15: "成交流 0.2 秒 / 15 BTC", w200n20: "成交流 0.2 秒 / 20 BTC",
+    w200n30: "成交流 0.2 秒 / 30 BTC",
+    w500n30: "成交流 0.5 秒 / 30 BTC", w500n40: "成交流 0.5 秒 / 40 BTC",
     custom: "成交流 自定义",
   };
   const name = (source, config) => (source === "custom" && num(config?.flowCustomWindowMs) !== null
@@ -94,7 +99,7 @@
       研究里同一笔行情成交流只比 2bp 早几毫秒（实盘 207 单中位 8 毫秒），要看的主要是它挑的场准不准。</p>`;
   };
 
-  const BANDS = [[15, 25], [25, 40], [40, 60], [60, null]];
+  const BANDS = [[10, 15], [15, 25], [25, 40], [40, 60], [60, null]];
   const renderNet = (answer, config) => {
     const flows = sorted(answer).filter((r) => r.source !== "lead2bp");
     if (!flows.length) return html`<p class="empty">还没有成交流信号</p>`;
