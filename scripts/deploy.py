@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent   # remote: __file__ is "<stdin>", ROOT unused
 E = "backend/engine/"
-SITE, IRELAND_IP, TOKYO_IP, NODE = "3-254-138-119.sslip.io", "3.254.138.119", "52.195.223.179", "v24.13.0"
+SITE, IRELAND_IP, TOKYO_IP, NODE = "3-254-138-119.sslip.io", "3.254.138.119", "54.250.246.15", "v24.13.0"
 # The Ireland box sees only its private address (AWS Lightsail NAT). The Baxet
 # Dublin box (2026-11-20/21, went dark) must never get a release again.
 IRELAND_PRIVATE = "172.26.1.100"

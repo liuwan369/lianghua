@@ -30,7 +30,8 @@
 ## 服务器的特殊情况
 
 - Lightsail 没有静态 IP：面板上「停止」再「启动」IP 会变。交易机 IP 变了，要改三处：本机 `~/.ssh/config`、pm-ire 的 `/root/.ssh/tunnels.config` 里的 `HostName`、东京 `/root/.config/pm-system/relay.env` 的 `PM_RELAY_TARGET_HOST`。
-- pm-ire、pm-a/b/c 不在同一个 AWS 账户，没有内网，走公网（都在 eu-west-1，延迟约 1 ms）。交易机的防火墙（nftables）只开 22（SSH，只认钥匙）和 47001（只收东京 52.195.223.179 的转发）。
+- **东京 IP 变了**（12-05 发生过一次：52.195.223.179 → 54.250.246.15，三台交易机约 6 小时没收到转发，引擎仍显示行情正常，因为 Bybit 直连还通；币安、OKX、币安现货只走东京，全断）：每台交易机改两处，`/etc/nftables.conf` 里放行 47001 的来源 IP（TCP、UDP 各一行，改完 `nft -c -f` 检查再 `nft -f` 加载），`/root/.config/pm-system/agent.env` 的 `PM_RELAY_ALLOW_IP`（这个文件是 Windows 换行，替换别带行尾锚点），然后 `systemctl restart pm-agent`（代理启动时读这个文件），再启动引擎；本机还有 `~/.ssh/config`、`scripts/deploy.py` 的 `TOKYO_IP`。建议在 Lightsail 面板给东京绑静态 IP（绑在运行中的实例上免费）。
+- pm-ire、pm-a/b/c 不在同一个 AWS 账户，没有内网，走公网（都在 eu-west-1，延迟约 1 ms）。交易机的防火墙（nftables）只开 22（SSH，只认钥匙）和 47001（只收东京 54.250.246.15 的转发）。
 - pm-ire 是 2 核可突发 CPU，保底每核 20%：积分用光会被限速，直连行情会卡，所以只开 Bybit 直连、账户 60 秒读一次。pm-a 比 pm-b 慢约两成（所在物理机忙，不是代码）。
 - 伦敦 `pm-rec` 是 t3.micro（945 MB + 2 GB swap），只跑录制，别在上面分析。数据在 `/root/rec/data/<UTC 日>/`，留 10 天；本机 `bash backend/engine/scripts/recorder/pull-rec.sh` 拉到 `E:/pm-backup/rec-london/`。
 - 都柏林旧机器 `pm-new`（本机走代理 127.0.0.1:10808）只做研究下载：predict.fun 的 key 在 `/root/.config/pm-system/predictfun.key`，历史在 `/root/pf-history/`。
