@@ -3476,7 +3476,7 @@ class Ledger:
             # not used for it (they called 70% filled against live's 53%).
             calibrated = r["ask_after"] is not None and r["ask_after_ms"] == FLOW_FILL_DELAY_MS
             fills = calibrated and r["ask_after"] <= limit + 1e-9
-            return {"won": won, "limit": limit, "per": (1 - limit - fee) if won else -(limit + fee),
+            return {"won": won, "limit": limit, "cost": limit + fee, "per": (1 - limit - fee) if won else -(limit + fee),
                     "fills": fills, "known_fill": calibrated, "old_fill": r["ask_after"] is not None and not calibrated}
 
         by_source = {}
@@ -3497,6 +3497,8 @@ class Ledger:
             mean = sum(per) / n
             sd = (sum((x - mean) ** 2 for x in per) / (n - 1)) ** 0.5 if n > 1 else 0.0
             return {"rounds": n, "won": won, "win_rate": won / n,
+                    # The win rate that breaks even: a share costs limit + fee and pays 1.
+                    "breakeven": sum(s["cost"] for _, s in items) / n,
                     "win_ci": 1.96 * ((won / n) * (1 - won / n) / n) ** 0.5,
                     "ask_median": sorted(r["ask"] for r, _ in items)[n // 2],
                     # None until a row has the calibrated sample (not 0%: unknown).
@@ -3572,6 +3574,9 @@ class Ledger:
                 "hour_vol_bands": [list(band) for band in FLOW_HOUR_VOL_BANDS],
                 "hour_vol_unbanded": len({market for (_, market) in first if hour_vol.get(market) is None}),
                 "fill_delay_ms": FLOW_FILL_DELAY_MS, "fill_win_penalty": FLOW_FILL_WIN_PENALTY,
+                # The first round whose rows estimate fills (900 ms samples): the
+                # estimated columns cover only the rounds from here on.
+                "fill_since": min((r["round_start"] for r in first.values() if score(r)["known_fill"]), default=None),
                 "rounds_judged": len({market for (_, market) in first}), "sources": sources}
 
     def lead_orders_page(self, run_id, *, range="run", limit=200, before=None, official=None, now=None):

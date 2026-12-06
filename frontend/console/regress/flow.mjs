@@ -86,10 +86,17 @@ const boot = (replies) => {
   assert.ok(plain.includes("不一致"), "halves of opposite sign are marked");
   // 2026-12-05: the fill estimate is calibrated on live orders (900 ms, a 3 point
   // penalty on the filled ones) and the note says it is optimistic and why.
-  assert.ok(plain.includes("官方结果") && plain.includes("方向对」是最可信的一列"), "the note says what to trust");
+  assert.ok(plain.includes("官方结果") && plain.includes("横着比来源看这一列"), "the note says what to compare sources on");
   assert.ok(plain.includes("900 毫秒") && plain.includes("2930 单") && plain.includes("偏乐观"), `the calibration is stated: ${plain}`);
   assert.ok(plain.includes("低 3 个点"), "the penalty is stated");
   assert.ok(plain.includes("80.0%"), "the estimated fill rate is shown");
+  // 2026-12-06: the break-even win rate beside the direction, and the date the
+  // estimated columns start from (they cover fewer rounds than the rest).
+  const be = text(F.renderMain({ ...ANSWER(0), fill_since: 1_800_000_000,
+    sources: [entry("lead2bp", 100, 44, { breakeven: 0.474 })] }, CONFIG.config));
+  assert.ok(be.includes("打平线") && be.includes("47.4%") && be.includes("-3.4 点"), `break-even shown: ${be}`);
+  assert.ok(be.includes("不是和 50% 比"), "the note says what to compare the direction with");
+  assert.ok(/以后的场/.test(be) && be.includes("起）"), "the estimated columns say when they start");
   // Only old (600 ms) rows: no estimate, and they are counted apart.
   const old = text(F.renderMain({ ...ANSWER(0), fill_delay_ms: 900, fill_win_penalty: 0.03,
     sources: [entry("lead2bp", 10, 5, { fill_rate: null, fill_known: 0, fill_old: 10, per_share_filled: null })] }, CONFIG.config));

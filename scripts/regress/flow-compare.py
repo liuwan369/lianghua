@@ -131,6 +131,12 @@ class FlowCompare(unittest.TestCase):
         self.assertAlmostEqual(s["per_share_filled"], raw - 0.03, places=9, msg="3 points off the filled ones' win rate")
         self.assertAlmostEqual(s["pnl_filled_5"], round((raw - 0.03) * 2 * 5, 4), places=4)
         self.assertEqual(led.flow_compare(since=R - 1, now=NOW)["fill_win_penalty"], 0.03)
+        # 2026-12-06: the break-even win rate (mean limit + taker fee a share:
+        # buy at that, win 1) and when the 900 ms rows start, so the page can
+        # say which rounds the estimated columns cover.
+        self.assertAlmostEqual(s["breakeven"], 0.44 + fee, places=9, msg="every round at limit 0.44 here")
+        out = led.flow_compare(since=R - 1, now=NOW)
+        self.assertEqual(out["fill_since"], R, "round 0 is the first with a 900 ms row")
         # Only old rows: no estimate yet (None, never a 0% fill rate).
         led2, _ = self.ledger([old(0, "UP", 0.40, 0.41)])
         only_old = led2.flow_compare(since=R - 1, now=NOW)["sources"][0]

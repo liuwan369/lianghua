@@ -160,10 +160,10 @@
 
 ```
 {available, since, to, gates, rounds_unknown,   // 还没官方结果的场（不算输）
- fill_delay_ms, fill_win_penalty,              // 买到率估算的口径：900 ms、买到的胜率扣 0.03
+ fill_delay_ms, fill_win_penalty, fill_since,  // 买到率估算的口径：900 ms、买到的胜率扣 0.03；估算几列从哪一场起（有 900 ms 卖价的第一场）
  rounds_judged,                                 // 至少一个来源有信号、有结果的场
  sources: [{source,                             // lead2bp | w100n10 | w100n15 | w100n40 | w200n10 | w200n15 | w200n20 | w200n30 | w500n30 | w500n40 | custom
-   rounds, won, win_rate, win_ci,               // 每场只取第一个过了条件的信号，按官方结果判
+   rounds, won, win_rate, win_ci, breakeven,    // 每场只取第一个过了条件的信号，按官方结果判；breakeven 打平的胜率 = 平均（限价 + 吃单费）
    ask_median, fill_rate, fill_known, fill_old, // 信号后 900 ms 卖价 <= 限价算买得到（null = 还没有 900 ms 的行）；fill_known 有这个卖价的场数，fill_old 只有 12-05 前 600 ms 卖价、不算的场数
    per_share, t, per_share_filled, per_share_filled_raw, pnl_filled_5,// 按限价（卖价 + 加价）买、扣吃单费的纸面每股；只算买得到的（已扣 fill_win_penalty，raw 是没扣的）；买得到的 5 股合计
    first_half, second_half,                     // 按场次时间分前后两半的每股
