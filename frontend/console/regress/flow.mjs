@@ -100,6 +100,16 @@ const boot = (replies) => {
   const vs = text(F.renderVs(ANSWER(0), CONFIG.config));
   assert.ok(vs.includes("70") && vs.includes("57.1%") && vs.includes("12 ms") && vs.includes("90.0%"), `vs 2 bp: ${vs}`);
   assert.ok(!vs.includes("2bp（现在实盘用的）"), "the 2 bp rule is not compared with itself");
+  // 2026-12-05: by how wild the hour before the round was, every source on the same rounds.
+  const hv = { ...ANSWER(0), hour_vol_bands: [[0, 1], [1, 2], [2, 3], [3, null]], hour_vol_unbanded: 4,
+    sources: [entry("lead2bp", 20, 9, { by_hour_vol: [{ from: 3, to: null, rounds: 20, won: 9, win_rate: 0.45, per_share: -0.05 }] }),
+              entry("w200n30", 12, 7, { by_hour_vol: [{ from: 0, to: 1, rounds: 12, won: 7, win_rate: 0.583, per_share: 0.11 }] })] };
+  const hourVol = text(F.renderHourVol(hv, CONFIG.config));
+  assert.ok(hourVol.includes("前一小时波动 3 以上 bp/秒") && hourVol.includes("前一小时波动 0~1 bp/秒"), `bands: ${hourVol}`);
+  assert.ok(hourVol.includes("2bp") && hourVol.includes("-0.050"), "the 2 bp rule is banded too");
+  assert.ok(hourVol.includes("58.3%") && hourVol.includes("+0.110"), "a flow set's band");
+  assert.ok(hourVol.includes("开盘前一小时") && hourVol.includes("现在 4 场"), "the note says how and how many are unbanded");
+  assert.ok(text(F.renderHourVol({ sources: [] }, null)).includes("还没有数据"));
   const net = text(F.renderNet(ANSWER(0), CONFIG.config));
   assert.ok(net.includes("净量 60 以上 BTC") && net.includes("75.0%") && net.includes("+0.200"), `net bands: ${net}`);
 

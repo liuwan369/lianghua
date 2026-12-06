@@ -169,7 +169,9 @@
    first_half, second_half,                     // 按场次时间分前后两半的每股
    vs_2bp: {both, only_this, earlier, earlier_ms_median, same_direction,
             this_win_rate, lead_win_rate, only_this_win_rate},   // 只有成交流各组有
-   by_net: [{from, to, rounds, won, win_rate, per_share, …}]}]}   // 净量 10~15、15~25、25~40、40~60、60 以上，只有成交流各组有
+   by_net: [{from, to, rounds, won, win_rate, per_share, …}],     // 净量 10~15、15~25、25~40、40~60、60 以上，只有成交流各组有
+   by_hour_vol: [{from, to, rounds, won, win_rate, per_share, …}]}], // 按开盘前一小时 2bp 信号的平均 vol300_bp 分档，2bp 也有
+ hour_vol_bands, hour_vol_unbanded}           // 档位（bp/秒），前一小时信号不到 10 个、不分档的场数
 ```
 
 journal 的 `lead_flow_round`（`cli/platform.ts leadFlowRoundLines`，每场按每 100 行一条分开写，`event_id = lead_flow_round:<marketId>`，第 2 条起加 `:<part>`）：`market_id, round_id, round_start, round_end, winner`（`UP`/`DOWN`，30 分钟没拿到官方结果为 null）`, capped`（有来源到了每场 200 条的上限）`, part, parts, seq_base`（这一条第一行在整场里的序号；12-04 的旧行没有这三个字段，是整场一条）`, rows[]`；journal 缓冲区剩不到一半时这一条跳过不写（运行快照 `lead_flow.linesSkipped` 计数），不会因为它停引擎；每行 `source, direction, trade_time_ms, received_at, sec_since_open, venue, lead_price, net_btc, window_trades, move_bp, ask, other_ask, band_bp, signals300, vol300_bp, fair, edge, ask_after, ask_after_at_ms, ask_after_ms`（`ask_after` 是信号后几毫秒采的，12-05 起 900，之前没有这个字段 = 600）。

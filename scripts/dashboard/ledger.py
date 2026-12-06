@@ -5,6 +5,7 @@ reconciliation. Missing order identifiers prevent reliable order lifecycle metri
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -165,6 +166,13 @@ FLOW_SOURCES_RE = re.compile(r"(lead2bp|w\d{2,4}n\d{2,4}|custom)\Z")
 # that did not would have won 59.2%; the rule's filled ones win 49.6% against
 # 55.6%, half that gap, so its filled ones are taken to win 3 points less.
 FLOW_FILL_DELAY_MS = 900
+# How wild the hour before a round was (user 2026-12-05, to see whether wild
+# markets lose): the mean vol300_bp (1 s return std over 300 s, bp) of the 2 bp
+# signals in [open - 3600, open), known before the round opens. Fewer than
+# FLOW_HOUR_MIN_SIGNALS of them and the round gets no band. Bands in bp a second;
+# the live pause line is 0.89, 11-16..12-02 days ran ~1, 12-03..05 2~3.
+FLOW_HOUR_VOL_BANDS = ((0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, None))
+FLOW_HOUR_MIN_SIGNALS = 10
 FLOW_FILL_WIN_PENALTY = 0.03
 FLOW_KEEP_DAYS = 7
 # lead_signal (cli/platform.ts leadJournalFields): what the strategy did with one lead signal.
@@ -3431,6 +3439,10 @@ class Ledger:
                 WHERE round_start >= ? AND winner IS NOT NULL ORDER BY round_start, market_id, seq""", (since,)).fetchall()
             unknown = db.execute("SELECT COUNT(DISTINCT market_id) FROM flow_signals WHERE round_start >= ? AND winner IS NULL",
                                  (since,)).fetchone()[0]
+            # The 2 bp signals' volatility over time, for each round's hour before.
+            vol_rows = db.execute("""SELECT received_at, vol300_bp FROM flow_signals
+                WHERE source='lead2bp' AND vol300_bp IS NOT NULL AND received_at >= ? ORDER BY received_at""",
+                                  (since - 3600,)).fetchall()
 
         def passes(r):
             if r["sec_since_open"] is None or not (g["fromSec"] <= r["sec_since_open"] < g["toSec"]):
@@ -3501,6 +3513,23 @@ class Ledger:
                     "per_share_filled": sum(per_filled) / len(per_filled) - FLOW_FILL_WIN_PENALTY if per_filled else None,
                     "pnl_filled_5": round((sum(per_filled) - FLOW_FILL_WIN_PENALTY * len(per_filled)) * 5, 4)}
 
+        vol_t = [row[0] for row in vol_rows]
+        vol_sum = [0.0]
+        for row in vol_rows:
+            vol_sum.append(vol_sum[-1] + row[1])
+        hour_vol = {}
+        for (_, market), r in first.items():
+            if market in hour_vol:
+                continue
+            a = bisect.bisect_left(vol_t, r["round_start"] - 3600); b = bisect.bisect_left(vol_t, r["round_start"])
+            hour_vol[market] = (vol_sum[b] - vol_sum[a]) / (b - a) if b - a >= FLOW_HOUR_MIN_SIGNALS else None
+
+        def hour_band(market):
+            v = hour_vol.get(market)
+            if v is None:
+                return None
+            return next((band for band in FLOW_HOUR_VOL_BANDS if v >= band[0] and (band[1] is None or v < band[1])), None)
+
         sources = []
         for source in sorted(by_source, key=lambda name: (name != "lead2bp", name)):
             items = by_source[source]
@@ -3532,8 +3561,16 @@ class Ledger:
                             and abs(r["net_btc"]) >= low and (high is None or abs(r["net_btc"]) < high)]
                     if band:
                         entry["by_net"].append({"from": low, "to": high, **summarize(band)})
+            # By how wild the hour before the round was (FLOW_HOUR_VOL_BANDS).
+            entry["by_hour_vol"] = []
+            for band in FLOW_HOUR_VOL_BANDS:
+                part = [(r, s) for r, s in items if hour_band(r["market_id"]) == band]
+                if part:
+                    entry["by_hour_vol"].append({"from": band[0], "to": band[1], **summarize(part)})
             sources.append(entry)
         return {"available": True, "since": since, "to": now, "gates": g, "rounds_unknown": unknown,
+                "hour_vol_bands": [list(band) for band in FLOW_HOUR_VOL_BANDS],
+                "hour_vol_unbanded": len({market for (_, market) in first if hour_vol.get(market) is None}),
                 "fill_delay_ms": FLOW_FILL_DELAY_MS, "fill_win_penalty": FLOW_FILL_WIN_PENALTY,
                 "rounds_judged": len({market for (_, market) in first}), "sources": sources}
 

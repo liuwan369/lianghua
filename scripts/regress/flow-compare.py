@@ -138,6 +138,34 @@ class FlowCompare(unittest.TestCase):
         self.assertIsNone(only_old["per_share_filled"])
         self.assertEqual(only_old["fill_old"], 1)
 
+    def test_by_hour_vol(self):
+        # 2026-12-05 (user: a way to see wild markets): each round is put in a
+        # band by how wild the HOUR BEFORE its open was, known before it opens:
+        # the mean vol300_bp of the 2 bp signals in [start - 3600, start). A
+        # round with too few of them (under FLOW_HOUR_MIN_SIGNALS) has no band.
+        # Every source is cut by the same rounds, so the bands compare sources.
+        def at(r, start, sec):     # row() stamps times off R; move them to this round
+            return {**r, "received_at": start + sec, "trade_time_ms": (start + sec) * 1000, "sec_since_open": sec}
+        def rnd(k, winner, d, vol_before, n_before=20):
+            start = R + 7200 * (k + 1)
+            # n_before 2 bp signals spread over the hour before the open (the 5-min rounds before it).
+            before = flow_round(100 + k, None, [at(row("lead2bp", "UP", 0, 0.40, vol=vol_before), start - 3600, 60 + 150 * i)
+                                                for i in range(n_before)], start=start - 3600)
+            this = flow_round(k, winner, [at(row("w200n20", d, 0, 0.40, net=21.0), start, 40),
+                                          at(row("lead2bp", d, 0, 0.40), start, 41)], start=start)
+            return [before, this]
+        records = rnd(0, "UP", "UP", 0.5) + rnd(1, "UP", "DOWN", 3.0) + rnd(2, "UP", "UP", 3.2) + rnd(3, "UP", "UP", 1.0, n_before=3)
+        led, _ = self.ledger(records)
+        out = led.flow_compare(since=R - 1, now=R + 10 ** 6)
+        self.assertEqual(out["hour_vol_bands"], [[0, 1.0], [1.0, 2.0], [2.0, 3.0], [3.0, None]])
+        flow = {s["source"]: s for s in out["sources"]}["w200n20"]
+        bands = {(b["from"], b["to"]): (b["rounds"], b["won"]) for b in flow["by_hour_vol"]}
+        self.assertEqual(bands, {(0, 1.0): (1, 1), (3.0, None): (2, 1)},
+                         "0.5 calm and right; 3.0 and 3.2 wild, one right; round 3 has too few signals before it")
+        lead = {s["source"]: s for s in out["sources"]}["lead2bp"]
+        self.assertEqual(sum(b["rounds"] for b in lead["by_hour_vol"]), 3, "the 2 bp rule is banded on the same rounds")
+        self.assertEqual(out["hour_vol_unbanded"], 1)
+
     def test_bad_rows_are_skipped(self):
         led, _ = self.ledger([flow_round(0, "UP", [row("w200n20", "UP", 40, 0.42),
                                                    {**row("w200n20", "SIDEWAYS", 41, 0.4)},

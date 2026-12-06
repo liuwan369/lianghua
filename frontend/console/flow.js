@@ -119,6 +119,24 @@
       <p class="note">按信号那一刻窗口里的净吃单量（买量减卖量）分档。如果<b>净量越大每股越赚</b>，样本够、前后两半也一样，以后可以按净量定股数。</p>`;
   };
 
+  // By how wild the hour before the round was (2026-12-05): every source, 2 bp
+  // included, on the same rounds, so a band that loses for all says "wild market".
+  const renderHourVol = (answer, config) => {
+    const rows = sorted(answer);
+    const bands = answer?.hour_vol_bands || [];
+    if (!rows.length || !bands.length) return html`<p class="empty">还没有数据</p>`;
+    const label = ([low, high]) => (high === null ? `${low} 以上` : `${low}~${high}`);
+    const cell = (t, low) => {
+      const b = (t.by_hour_vol || []).find((x) => x.from === low);
+      return b ? html`<td>${fmt.pct(b.win_rate)} <small class="${sample(b.rounds) || "muted"}">${fmt.int(b.rounds)} 场</small><br><small class="${fmt.tone(b.per_share)}">每股 ${signed(b.per_share)}</small></td>` : html`<td class="muted">--</td>`;
+    };
+    return html`<div class="table-wrap"><table class="t compare">
+      <thead><tr><th class="l">信号源</th>${bands.map((b) => html`<th>前一小时波动 ${label(b)} bp/秒</th>`)}</tr></thead>
+      <tbody>${rows.map((t) => html`<tr${t.source === "lead2bp" ? html` class="differs"` : ""}><td class="l">${name(t.source, config)}</td>${bands.map(([low]) => cell(t, low))}</tr>`)}</tbody></table></div>
+      <p class="note">每场按<b>开盘前一小时</b>的行情有多乱分档：那一小时里 2bp 信号的「信号前 5 分钟每秒波动」取平均（开盘前就知道，将来真要用它挡单也来得及）。行情太乱就暂停的门槛是 0.89；11-16~12-02 平常的日子大约 1，12-03~05 剧烈时 2~3。
+      所有信号源都按同一批场次分档，所以能横着比：如果某一档<b>大家都亏</b>、样本够、前后两半也一样，才说明那种行情该躲。前一小时 2bp 信号不到 10 个的场不分档${num(answer.hour_vol_unbanded) ? `（现在 ${answer.hour_vol_unbanded} 场）` : ""}。</p>`;
+  };
+
   // Each account's 2 bp and 0.2 s / 20 BTC rows side by side: the boxes record
   // the same market, so these should be close; a box far off has a problem.
   const renderAccounts = (answers, accounts, current) => html`<div class="table-wrap"><table class="t compare">
@@ -135,7 +153,7 @@
     })}</tbody></table></div>
     <p class="note">黄色那行是上面正在看的账户，点上面的账户名切换。三台引擎机看的是同一个市场、同一套规则，记录应该差不多；某台差很多说明它那段时间行情断过或没开。每个账户都按上面同一组条件算。</p>`;
 
-  window.PolyFlow = Object.freeze({ NAMES, GATES, gatesFrom, name, sorted, renderMain, renderVs, renderNet, renderAccounts });
+  window.PolyFlow = Object.freeze({ NAMES, GATES, gatesFrom, name, sorted, renderMain, renderVs, renderNet, renderHourVol, renderAccounts });
 
   const root = P.mount("flow", "信号源对比", "成交流（四路吃单量）和 2bp 规则放一起比。只记录，不下单。", html`
     <section class="panel"><div class="panel-head"><h2>条件</h2><span class="actions seg" data-pick></span><span class="panel-meta" data-asof></span></div>
@@ -146,6 +164,7 @@
     <section class="panel"><div class="panel-head"><h2>每个信号源</h2></div><div data-main></div></section>
     <section class="panel"><div class="panel-head"><h2>和 2bp 比</h2></div><div data-vs></div></section>
     <section class="panel"><div class="panel-head"><h2>按净量分档</h2></div><div data-net></div></section>
+    <section class="panel"><div class="panel-head"><h2>按前一小时的行情分档</h2></div><div data-hourvol></div></section>
     <section class="panel"><div class="panel-head"><h2>各账户</h2></div><div data-accounts></div></section>`);
   if (!root) return;
   const $ = (selector) => root.querySelector(selector);
@@ -191,6 +210,7 @@
     P.put($("[data-main]"), renderMain(answer, config));
     P.put($("[data-vs]"), renderVs(answer, config));
     P.put($("[data-net]"), renderNet(answer, config));
+    P.put($("[data-hourvol]"), renderHourVol(answer, config));
     P.put($("[data-accounts]"), renderAccounts(answers, accounts, current));
     $("[data-asof]").textContent = `更新于 ${fmt.time(Date.now() / 1000)}`;
   };
