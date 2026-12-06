@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS flow_signals (
  signals300 REAL, vol300_bp REAL, fair REAL, edge REAL, ask_after REAL, capped INTEGER NOT NULL DEFAULT 0,
  winner TEXT,
  ask_after_ms REAL,
+ relay_recv_ms REAL,
  PRIMARY KEY(run_id, market_id, seq)
 );
 CREATE INDEX IF NOT EXISTS flow_signal_time ON flow_signals(round_start);
@@ -173,6 +174,12 @@ FLOW_FILL_DELAY_MS = 900
 # the live pause line is 0.89, 11-16..12-02 days ran ~1, 12-03..05 2~3.
 FLOW_HOUR_VOL_BANDS = ((0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, None))
 FLOW_HOUR_MIN_SIGNALS = 10
+# How busy the exchanges were before a round (user 2026-12-07, a third candidate
+# measure of a wild market): the median exchange -> Tokyo push delay (ms) of the
+# relayed 2 bp signals in the 5 minutes before its open. Measured from Tokyo
+# 12-06/07: calm 4~13 ms, busy Binance 150 ms median and 600 at the 90th.
+FLOW_RELAY_DELAY_BANDS = ((0, 20), (20, 100), (100, 250), (250, None))
+FLOW_RELAY_MIN_SIGNALS = 10
 FLOW_FILL_WIN_PENALTY = 0.03
 FLOW_KEEP_DAYS = 7
 # lead_signal (cli/platform.ts leadJournalFields): what the strategy did with one lead signal.
@@ -1085,8 +1092,12 @@ class Ledger:
                     db.execute("ALTER TABLE runs ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'live'")
                 # 2026-12-05: the delay a flow row's ask_after was sampled at
                 # (900 ms from then; NULL = the 600 ms of the rows before).
-                if "ask_after_ms" not in {row[1] for row in db.execute("PRAGMA table_info(flow_signals)")}:
+                flow_columns = {row[1] for row in db.execute("PRAGMA table_info(flow_signals)")}
+                if "ask_after_ms" not in flow_columns:
                     db.execute("ALTER TABLE flow_signals ADD COLUMN ask_after_ms REAL")
+                # 2026-12-07: Tokyo's receive time of the signal's trade (NULL when direct).
+                if "relay_recv_ms" not in flow_columns:
+                    db.execute("ALTER TABLE flow_signals ADD COLUMN relay_recv_ms REAL")
                 db.execute("CREATE INDEX IF NOT EXISTS market_asset ON markets(run_id,asset_id,market)")
                 db.execute("CREATE INDEX IF NOT EXISTS market_detail_asset ON market_details(run_id,asset_id,market)")
                 db.execute("CREATE INDEX IF NOT EXISTS alias_asset ON market_aliases(run_id,asset_id,market_id,market,round_id)")
@@ -1357,7 +1368,7 @@ class Ledger:
                            int(window) if window is not None else None,
                            *(_number(row.get(k)) for k in ("move_bp", "ask", "other_ask", "band_bp", "signals300",
                                                            "vol300_bp", "fair", "edge", "ask_after")), capped, winner,
-                           _number(row.get("ask_after_ms"))))
+                           _number(row.get("ask_after_ms")), _number(row.get("relay_recv_ms"))))
         if parted:
             # The round's earlier writing, whole or in parts: this part's range,
             # and on part 0 everything past the round's new row count too.
@@ -1366,7 +1377,7 @@ class Ledger:
                        (run_id, market_id, base, end))
         else:
             db.execute("DELETE FROM flow_signals WHERE run_id=? AND market_id=?", (run_id, market_id))
-        db.executemany("INSERT INTO flow_signals VALUES(" + ",".join("?" * 25) + ")", values)
+        db.executemany("INSERT INTO flow_signals VALUES(" + ",".join("?" * 26) + ")", values)
         return bool(values)
 
     def _prune_flow_signals(self, now=None):
@@ -3443,6 +3454,9 @@ class Ledger:
             vol_rows = db.execute("""SELECT received_at, vol300_bp FROM flow_signals
                 WHERE source='lead2bp' AND vol300_bp IS NOT NULL AND received_at >= ? ORDER BY received_at""",
                                   (since - 3600,)).fetchall()
+            delay_rows = db.execute("""SELECT received_at, relay_recv_ms - trade_time_ms FROM flow_signals
+                WHERE source='lead2bp' AND relay_recv_ms IS NOT NULL AND trade_time_ms IS NOT NULL AND received_at >= ?
+                ORDER BY received_at""", (since - 300,)).fetchall()
 
         def passes(r):
             if r["sec_since_open"] is None or not (g["fromSec"] <= r["sec_since_open"] < g["toSec"]):
@@ -3526,6 +3540,21 @@ class Ledger:
             a = bisect.bisect_left(vol_t, r["round_start"] - 3600); b = bisect.bisect_left(vol_t, r["round_start"])
             hour_vol[market] = (vol_sum[b] - vol_sum[a]) / (b - a) if b - a >= FLOW_HOUR_MIN_SIGNALS else None
 
+        delay_t = [row[0] for row in delay_rows]
+        relay_delay = {}
+        for (_, market), r in first.items():
+            if market in relay_delay:
+                continue
+            a = bisect.bisect_left(delay_t, r["round_start"] - 300); b = bisect.bisect_left(delay_t, r["round_start"])
+            window = sorted(row[1] for row in delay_rows[a:b])
+            relay_delay[market] = window[len(window) // 2] if len(window) >= FLOW_RELAY_MIN_SIGNALS else None
+
+        def delay_band(market):
+            v = relay_delay.get(market)
+            if v is None:
+                return None
+            return next((band for band in FLOW_RELAY_DELAY_BANDS if v >= band[0] and (band[1] is None or v < band[1])), None)
+
         def hour_band(market):
             v = hour_vol.get(market)
             if v is None:
@@ -3569,10 +3598,18 @@ class Ledger:
                 part = [(r, s) for r, s in items if hour_band(r["market_id"]) == band]
                 if part:
                     entry["by_hour_vol"].append({"from": band[0], "to": band[1], **summarize(part)})
+            # By how busy the exchanges were in the 5 minutes before (FLOW_RELAY_DELAY_BANDS).
+            entry["by_relay_delay"] = []
+            for band in FLOW_RELAY_DELAY_BANDS:
+                part = [(r, s) for r, s in items if delay_band(r["market_id"]) == band]
+                if part:
+                    entry["by_relay_delay"].append({"from": band[0], "to": band[1], **summarize(part)})
             sources.append(entry)
         return {"available": True, "since": since, "to": now, "gates": g, "rounds_unknown": unknown,
                 "hour_vol_bands": [list(band) for band in FLOW_HOUR_VOL_BANDS],
                 "hour_vol_unbanded": len({market for (_, market) in first if hour_vol.get(market) is None}),
+                "relay_delay_bands": [list(band) for band in FLOW_RELAY_DELAY_BANDS],
+                "relay_delay_unbanded": len({market for (_, market) in first if relay_delay.get(market) is None}),
                 "fill_delay_ms": FLOW_FILL_DELAY_MS, "fill_win_penalty": FLOW_FILL_WIN_PENALTY,
                 # The first round whose rows estimate fills (900 ms samples): the
                 # estimated columns cover only the rounds from here on.

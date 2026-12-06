@@ -117,6 +117,11 @@ const boot = (replies) => {
   assert.ok(hourVol.includes("58.3%") && hourVol.includes("+0.110"), "a flow set's band");
   assert.ok(hourVol.includes("开盘前一小时") && hourVol.includes("现在 4 场"), "the note says how and how many are unbanded");
   assert.ok(text(F.renderHourVol({ sources: [] }, null)).includes("还没有数据"));
+  // 2026-12-07: by how busy the exchanges were before the round (push delay).
+  const rd = text(F.renderRelayDelay({ ...ANSWER(0), relay_delay_bands: [[0, 20], [20, 100], [100, 250], [250, null]], relay_delay_unbanded: 7,
+    sources: [entry("lead2bp", 20, 9, { by_relay_delay: [{ from: 250, to: null, rounds: 20, won: 9, win_rate: 0.45, per_share: -0.07 }] })] }, CONFIG.config));
+  assert.ok(rd.includes("交易所推送 250 毫秒以上") && rd.includes("交易所推送 0~20 毫秒"), `bands: ${rd}`);
+  assert.ok(rd.includes("-0.070") && rd.includes("开盘前 5 分钟") && rd.includes("现在 7 场没分档"), "values and the note");
   const net = text(F.renderNet(ANSWER(0), CONFIG.config));
   assert.ok(net.includes("净量 60 以上 BTC") && net.includes("75.0%") && net.includes("+0.200"), `net bands: ${net}`);
 

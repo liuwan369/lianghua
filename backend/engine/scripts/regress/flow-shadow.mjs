@@ -101,6 +101,23 @@ const ONE = [{ id: "w200n20", windowMs: 200, minNetBtc: 20 }];
     "relay delivery is visible, not mixed in");
 }
 
+// 3b the relay delay (user 2026-12-07: how busy the exchange was): a row keeps
+// the completing trade's Tokyo receive time; the 2 bp rule's row keeps its
+// signal's. A trade that came direct (no relay) leaves it unset.
+{
+  const h = harness({ sets: ONE });
+  h.rec.onTrade({ venue: "binance", id: "a1", price: 60000, tradeTimeMs: T + 40_000, size: 12, side: "B", relayRecvMs: T + 40_030 }, R + 40.13);
+  h.rec.onTrade({ venue: "binance", id: "a2", price: 60000, tradeTimeMs: T + 40_050, size: 9, side: "B", relayRecvMs: T + 40_210 }, R + 40.31);
+  h.rec.onLeadSignal({ kind: "lead", assetId: "btc", direction: "UP", price: 60010, refPrice: 60000, moveBp: 2.1,
+    venue: "okx", line: "tokyo", tradeId: 7, tradeTimeMs: T + 41_000, receivedAtUnix: R + 41.1, receivedAtMonoMs: 0, relayRecvMs: T + 41_020 });
+  h.trade(60_000, 21, "S");                              // direct: no relay time
+  const [round] = h.rec.take(R + 301);
+  const by = Object.fromEntries(round.rows.map(r => [`${r.source}:${r.direction}`, r]));
+  assert.equal(by["w200n20:UP"].relayRecvMs, T + 40_210, "the completing trade's Tokyo receive time");
+  assert.equal(by["lead2bp:UP"].relayRecvMs, T + 41_020, "the 2 bp signal's");
+  assert.equal(by["w200n20:DOWN"].relayRecvMs, undefined, "a direct trade has none");
+}
+
 // 4 the ask is sampled again ASK_AFTER_MS later.
 {
   const h = harness({ sets: ONE });

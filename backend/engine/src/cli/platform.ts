@@ -889,7 +889,8 @@ export function leadFlowRoundFields(round: FlowShadowRound, capped: boolean,
       net_btc: row.netBtc ?? null, window_trades: row.windowTrades ?? null, move_bp: row.moveBp ?? null,
       ask: row.ask ?? null, other_ask: row.otherAsk ?? null, band_bp: row.bandBp ?? null,
       signals300: row.signals300 ?? null, vol300_bp: row.vol300Bp ?? null, fair: row.fair ?? null, edge: row.edge ?? null,
-      ask_after: row.askAfter ?? null, ask_after_at_ms: row.askAfterAtMs ?? null, ask_after_ms: row.askAfterMs ?? null })) };
+      ask_after: row.askAfter ?? null, ask_after_at_ms: row.askAfterAtMs ?? null, ask_after_ms: row.askAfterMs ?? null,
+      relay_recv_ms: row.relayRecvMs ?? null })) };
 }
 
 const LEAD_ORDER_TERMINAL = new Set(["FILLED", "CANCELLED", "REJECTED"]);

@@ -53,6 +53,8 @@ export interface FlowSignal {
   netBtc: number;
   /** Trades in the window then. */
   trades: number;
+  /** The completing trade's Tokyo receive time (ms), when it came by the relay. */
+  relayRecvMs?: number;
 }
 
 /** `floor`: MIN_NET_BTC for anything a setting decides; OBSERVE_MIN_NET_BTC
@@ -92,7 +94,7 @@ export class FlowSignalDetector {
   }
 
   /** A venue's trade, in trade-time order. Returns the signal it completed. */
-  push(trade: LeadTrade): FlowSignal | undefined {
+  push(trade: LeadTrade & { relayRecvMs?: number }): FlowSignal | undefined {
     const { size, side, tradeTimeMs } = trade;
     if (size === undefined || side === undefined || !(size > 0) || !Number.isFinite(tradeTimeMs)) return undefined;
     // Out of order beyond the window: including it would change a net already
@@ -120,7 +122,8 @@ export class FlowSignalDetector {
     if (tradeTimeMs - last < COOLDOWN_MS) return undefined;
     if (direction === "UP") this.lastUpMs = tradeTimeMs; else this.lastDownMs = tradeTimeMs;
     return { direction, venue: trade.venue, tradeId: trade.id, tradeTimeMs, price: trade.price,
-      netBtc: Number(this.net.toFixed(6)), trades: this.count };
+      netBtc: Number(this.net.toFixed(6)), trades: this.count,
+      ...(trade.relayRecvMs !== undefined ? { relayRecvMs: trade.relayRecvMs } : {}) };
   }
 
   private expire(nowMs: number): void {

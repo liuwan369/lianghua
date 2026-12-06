@@ -141,6 +141,24 @@
       所有信号源都按同一批场次分档，所以能横着比：如果某一档<b>大家都亏</b>、样本够、前后两半也一样，才说明那种行情该躲。前一小时 2bp 信号不到 10 个的场不分档${num(answer.hour_vol_unbanded) ? `（现在 ${answer.hour_vol_unbanded} 场）` : ""}。</p>`;
   };
 
+  // By how busy the exchanges were in the 5 minutes before the round (2026-12-07,
+  // a third candidate measure of a wild market, beside the two volatility ones).
+  const renderRelayDelay = (answer, config) => {
+    const rows = sorted(answer);
+    const bands = answer?.relay_delay_bands || [];
+    if (!rows.length || !bands.length) return html`<p class="empty">还没有数据</p>`;
+    const label = ([low, high]) => (high === null ? `${low} 毫秒以上` : `${low}~${high} 毫秒`);
+    const cell = (t, low) => {
+      const b = (t.by_relay_delay || []).find((x) => x.from === low);
+      return b ? html`<td>${fmt.pct(b.win_rate)} <small class="${sample(b.rounds) || "muted"}">${fmt.int(b.rounds)} 场</small><br><small class="${fmt.tone(b.per_share)}">每股 ${signed(b.per_share)}</small></td>` : html`<td class="muted">--</td>`;
+    };
+    return html`<div class="table-wrap"><table class="t compare">
+      <thead><tr><th class="l">信号源</th>${bands.map((b) => html`<th>交易所推送 ${label(b)}</th>`)}</tr></thead>
+      <tbody>${rows.map((t) => html`<tr${t.source === "lead2bp" ? html` class="differs"` : ""}><td class="l">${name(t.source, config)}</td>${bands.map(([low]) => cell(t, low))}</tr>`)}</tbody></table></div>
+      <p class="note">每场按<b>开盘前 5 分钟</b>交易所有多忙分档：那段时间经东京转发的 2bp 信号，从交易所成交到东京收到用了多久，取中位数。交易所越忙，推送排队越久（东京实测：平静时 4~13 毫秒，币安剧烈时中位 150、慢的 600 毫秒）。
+      它量的是交易所忙不忙，不完全等于行情难做，交易所自己出状况也会变慢。和上面两种波动分档一起看，等平静和剧烈的数据都攒够，看哪一种最能挑出亏钱的场。12-07 之前记的信号没有这个时间，不分档${num(answer.relay_delay_unbanded) ? `（现在 ${answer.relay_delay_unbanded} 场没分档）` : ""}。</p>`;
+  };
+
   // Each account's 2 bp and 0.2 s / 20 BTC rows side by side: the boxes record
   // the same market, so these should be close; a box far off has a problem.
   const renderAccounts = (answers, accounts, current) => html`<div class="table-wrap"><table class="t compare">
@@ -157,7 +175,7 @@
     })}</tbody></table></div>
     <p class="note">黄色那行是上面正在看的账户，点上面的账户名切换。三台引擎机看的是同一个市场、同一套规则，记录应该差不多；某台差很多说明它那段时间行情断过或没开。每个账户都按上面同一组条件算。</p>`;
 
-  window.PolyFlow = Object.freeze({ NAMES, GATES, gatesFrom, name, sorted, renderMain, renderVs, renderNet, renderHourVol, renderAccounts });
+  window.PolyFlow = Object.freeze({ NAMES, GATES, gatesFrom, name, sorted, renderMain, renderVs, renderNet, renderHourVol, renderRelayDelay, renderAccounts });
 
   const root = P.mount("flow", "信号源对比", "成交流（四路吃单量）和 2bp 规则放一起比。只记录，不下单。", html`
     <section class="panel"><div class="panel-head"><h2>条件</h2><span class="actions seg" data-pick></span><span class="panel-meta" data-asof></span></div>
@@ -169,6 +187,7 @@
     <section class="panel"><div class="panel-head"><h2>和 2bp 比</h2></div><div data-vs></div></section>
     <section class="panel"><div class="panel-head"><h2>按净量分档</h2></div><div data-net></div></section>
     <section class="panel"><div class="panel-head"><h2>按前一小时的行情分档</h2></div><div data-hourvol></div></section>
+    <section class="panel"><div class="panel-head"><h2>按交易所忙不忙分档</h2></div><div data-relaydelay></div></section>
     <section class="panel"><div class="panel-head"><h2>各账户</h2></div><div data-accounts></div></section>`);
   if (!root) return;
   const $ = (selector) => root.querySelector(selector);
@@ -215,6 +234,7 @@
     P.put($("[data-vs]"), renderVs(answer, config));
     P.put($("[data-net]"), renderNet(answer, config));
     P.put($("[data-hourvol]"), renderHourVol(answer, config));
+    P.put($("[data-relaydelay]"), renderRelayDelay(answer, config));
     P.put($("[data-accounts]"), renderAccounts(answers, accounts, current));
     $("[data-asof]").textContent = `更新于 ${fmt.time(Date.now() / 1000)}`;
   };

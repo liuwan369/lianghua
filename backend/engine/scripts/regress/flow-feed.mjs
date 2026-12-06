@@ -93,7 +93,7 @@ try {
     assert.deepEqual(fields.rows[0], { source: "w200n20", direction: "UP", trade_time_ms: 1_800_000_040_000,
       received_at: 1_800_000_040.1, sec_since_open: 40.1, venue: "okx", lead_price: 80000, net_btc: 21.5, window_trades: 14,
       move_bp: null, ask: 0.42, other_ask: 0.6, band_bp: 1.2, signals300: 8, vol300_bp: 0.6, fair: 0.55, edge: 0.07,
-      ask_after: 0.45, ask_after_at_ms: 1_800_000_040_900, ask_after_ms: 900 });
+      ask_after: 0.45, ask_after_at_ms: 1_800_000_040_900, ask_after_ms: 900, relay_recv_ms: null });
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });

@@ -172,6 +172,35 @@ class FlowCompare(unittest.TestCase):
         self.assertEqual(sum(b["rounds"] for b in lead["by_hour_vol"]), 3, "the 2 bp rule is banded on the same rounds")
         self.assertEqual(out["hour_vol_unbanded"], 1)
 
+    def test_by_relay_delay(self):
+        # 2026-12-07 (user: is the exchange's push queue a measure of a wild
+        # market?): each round is put in a band by the median exchange -> Tokyo
+        # delay of the relayed 2 bp signals in the 5 minutes before its open
+        # (known before it opens). Rounds without enough of them get no band.
+        def at(r, start, sec, relay=None):
+            out = {**r, "received_at": start + sec, "trade_time_ms": (start + sec) * 1000, "sec_since_open": sec}
+            if relay is not None:
+                out["relay_recv_ms"] = out["trade_time_ms"] + relay
+            return out
+        def rnd(k, winner, d, delay, n_before=12):
+            start = R + 7200 * (k + 1)
+            before = flow_round(100 + k, None, [at(row("lead2bp", "UP", 0, 0.40), start - 300, 10 + 20 * i, relay=delay)
+                                                for i in range(n_before)], start=start - 300)
+            this = flow_round(k, winner, [at(row("w200n20", d, 0, 0.40, net=21.0), start, 40),
+                                          at(row("lead2bp", d, 0, 0.40), start, 41)], start=start)
+            return [before, this]
+        records = rnd(0, "UP", "UP", 8) + rnd(1, "UP", "DOWN", 300) + rnd(2, "UP", "UP", 120) + rnd(3, "UP", "UP", 8, n_before=2)
+        led, _ = self.ledger(records)
+        with led._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM flow_signals WHERE relay_recv_ms IS NOT NULL").fetchone()[0], 38)
+        out = led.flow_compare(since=R - 1, now=R + 10 ** 6)
+        self.assertEqual(out["relay_delay_bands"], [[0, 20], [20, 100], [100, 250], [250, None]])
+        flow = {s["source"]: s for s in out["sources"]}["w200n20"]
+        bands = {(b["from"], b["to"]): (b["rounds"], b["won"]) for b in flow["by_relay_delay"]}
+        self.assertEqual(bands, {(0, 20): (1, 1), (100, 250): (1, 1), (250, None): (1, 0)},
+                         "8 ms calm and right; 120 busy and right; 300 very busy and wrong; round 3 too few")
+        self.assertEqual(out["relay_delay_unbanded"], 1)
+
     def test_bad_rows_are_skipped(self):
         led, _ = self.ledger([flow_round(0, "UP", [row("w200n20", "UP", 40, 0.42),
                                                    {**row("w200n20", "SIDEWAYS", 41, 0.4)},

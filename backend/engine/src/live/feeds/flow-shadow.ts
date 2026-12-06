@@ -78,6 +78,10 @@ export interface FlowShadowRow {
   askAfterAtMs?: number;
   /** The delay askAfter was sampled at (ASK_AFTER_MS then; 2026-12-05 on). */
   askAfterMs?: number;
+  /** Tokyo's receive time of the signal's trade (ms; unset when it came direct):
+   * minus tradeTimeMs, how long the exchange took to push it, i.e. how busy it
+   * was (user 2026-12-07, a candidate measure of a wild market). */
+  relayRecvMs?: number;
 }
 
 export interface FlowShadowRound {
@@ -148,7 +152,7 @@ export class FlowShadowRecorder {
   }
 
   /** Every delivered trade of every feed (all four count), in the order the feed gives them. */
-  onTrade(trade: LeadTrade, receivedAtUnix: number): void {
+  onTrade(trade: LeadTrade & { relayRecvMs?: number }, receivedAtUnix: number): void {
     for (let k = 0; k < this.runs.length; k += 1) {
       const run = this.runs[k]!;
       const signal = run.detector.push(trade);
@@ -164,6 +168,7 @@ export class FlowShadowRecorder {
     const row = this.base("lead2bp", round, signal.direction, signal.tradeTimeMs, signal.receivedAtUnix,
       signal.venue, signal.price);
     row.moveBp = signal.moveBp;
+    if (signal.relayRecvMs !== undefined) row.relayRecvMs = signal.relayRecvMs;
     if (signal.signals300 !== undefined) row.signals300 = signal.signals300;
     if (signal.vol300Bp !== undefined) row.vol300Bp = signal.vol300Bp;
     this.finish(row, round, signal.openMean60, signal.tradeTimeMs);
@@ -176,6 +181,7 @@ export class FlowShadowRecorder {
       signal.venue, signal.price);
     row.netBtc = signal.netBtc;
     row.windowTrades = signal.trades;
+    if (signal.relayRecvMs !== undefined) row.relayRecvMs = signal.relayRecvMs;
     // Binance spot runs no 2 bp detector: measure on the Binance perp, the
     // same price; the others on their own detector.
     const measures = this.context.measuresAt?.(signal.venue === "binance-spot" ? "binance" : signal.venue, signal.tradeTimeMs);
