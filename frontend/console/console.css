@@ -70,6 +70,8 @@ a { color: #8cc6f2; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
 .panel-head h2 { margin: 0; color: #f4f8fb; font-size: 17px; font-weight: 650; }
 .panel-meta, .muted { color: #7d94aa; font-size: 12px; }
+/* A signal of the source this run only records (live page, 2026-12-07). */
+tr.recorded td { opacity: .55; }
 .note { margin: 10px 0 0; color: #8da3b7; font-size: 12px; line-height: 1.6; }
 .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 18px; }
 /* The account cards set their own column count inline (one per account). */

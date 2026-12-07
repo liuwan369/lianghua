@@ -94,6 +94,29 @@ assert.match(flowRows, /成交流 41\.5 BTC/);
 assert.match(flowRows, /币安现货/);
 assert.doesNotMatch(flowRows, /0\.0 bp/);
 
+// The list on a flow account (2026-12-07): by default only the placing
+// source's signals; "all" shows both, the other source tagged 只记录 and dimmed.
+{
+  const both = [
+    { trade_id: 3, venue: "okx", line: "tokyo", direction: "UP", move_bp: 2.1, signal_source: "2bp", received_at: 1_800_000_040,
+      round_id: "1", market_id: "0xm", outcome: "skipped", reason: "x" },
+    { trade_id: 4, venue: "binance", line: "tokyo", direction: "UP", move_bp: 0, net_btc: 15.9, signal_source: "flow", received_at: 1_800_000_030,
+      round_id: "1", market_id: "0xm", outcome: "order_submitted", reason: "买涨" }];
+  const placing = String(L.renderSignals(both, "1", { source: "flow" }));
+  assert.match(text(placing), /成交流 15\.9 BTC/);
+  assert.doesNotMatch(text(placing), /2\.1 bp/, "default: only the placing source");
+  const all = String(L.renderSignals(both, "1", { source: "flow", all: true }));
+  assert.match(text(all), /2\.1 bp/);
+  assert.match(text(all), /2bp · 只记录/, "the other source says it is recorded only");
+  assert.match(all, /class="[^"]*recorded/, "and is dimmed");
+  // A 2 bp account (or an older engine with no source): as before, no tag.
+  const plain = text(L.renderSignals(both, "1", { source: "2bp", all: true }));
+  assert.match(plain, /成交流 · 只记录/);
+  assert.doesNotMatch(text(L.renderSignals(both, "1")), /只记录/, "no source known: nothing tagged, both shown");
+  // Only the other source in the round: the default view says so instead of an empty table.
+  assert.match(text(L.renderSignals([both[0]], "1", { source: "flow" })), /本场还没有成交流信号/);
+}
+
 // --- the overview card ---
 const card = text(O.card({ account_meta: { id: "2", label: "账户 2", color: "#fff", box: "pm-b" },
   status: { processRunning: true, status: "running", recordOnly: true } }));

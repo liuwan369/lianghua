@@ -2440,13 +2440,18 @@ class Ledger:
             runtime = {**json.loads(runtime_row["payload"]), "source_at": at,
                        "expires_at": at + RUNTIME_MAX_AGE, "age_seconds": age,
                        "stale": age > RUNTIME_MAX_AGE or at > time.time() + 1 or summary["completeness"] != "caught_up"}
-            # Why a round placed nothing: the strategy's verdict on each recent signal.
+            # Why a round placed nothing: the strategy's verdict on each recent
+            # signal, the newest LEAD_SIGNALS_KEPT of each source (2026-12-07: a
+            # flow run records ~20 times more 2 bp signals than it places on).
+            recent = self.events(run_id, limit=LEAD_SIGNALS_KEPT, kinds=["lead_signal"])["events"]
+            if sum(1 for signal in recent if signal.get("signal_source") == "flow") < LEAD_SIGNALS_KEPT:
+                recent += self._recent_flow_signals(run_id, {signal["id"] for signal in recent})
             runtime["lead_signals"] = [
                 {key: signal.get(key) for key in ("trade_id", "venue", "line", "direction", "move_bp", "received_at",
                                                   "round_id", "market_id", "outcome", "reason", "limit_price",
                                                   "ask_at_signal", "order_shares", "would_order_nth", "edge", "run_mode",
                                                   "signal_source", "net_btc")}
-                for signal in self.events(run_id, limit=LEAD_SIGNALS_KEPT, kinds=["lead_signal"])["events"]]
+                for signal in sorted(recent, key=lambda signal: signal["id"], reverse=True)]
         events = self.events(run_id, limit=20)["events"]
         for event in events:
             event["side"] = event["side"] or event.get("winner")
@@ -3390,6 +3395,24 @@ class Ledger:
         """Return the durable account owner for access control checks."""
         with self._connect() as db:
             return self._run(db, run_id)["account_id"]
+
+    def _recent_flow_signals(self, run_id, seen):
+        """The run's newest LEAD_SIGNALS_KEPT flow lead_signal events not in
+        `seen`. Reads the newest 2000 signals at most (the kind index, newest
+        first): a 2 bp run has none and stops there."""
+        with self._connect() as db:
+            rows = db.execute("SELECT id,byte_offset,payload FROM events INDEXED BY order_event_page "
+                              "WHERE run_id=? AND kind='lead_signal' ORDER BY id DESC LIMIT 2000", (run_id,))
+            found = []
+            for row in rows:
+                if row["id"] in seen:
+                    continue
+                payload = json.loads(row["payload"])
+                if payload.get("signal_source") == "flow":
+                    found.append({"id": row["id"], "byte_offset": row["byte_offset"], **payload})
+                    if len(found) >= LEAD_SIGNALS_KEPT:
+                        break
+            return found
 
     def events(self, run_id, *, before_id=None, limit=100, kinds=None, asset_id=None, market_id=None, round_id=None):
         limit = max(1, min(int(limit), 200))

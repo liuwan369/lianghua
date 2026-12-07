@@ -133,11 +133,18 @@
     : signal.outcome === "no_round" ? html`<span class="tag">不在场次内</span>`
     : signal.outcome === "stopping" ? html`<span class="tag warn">停机中</span>`
     : html`<span class="tag warn">跳过</span> ${P.label(signal.reason)}`;
-  const renderSignals = (signals, roundId) => {
-    const mine = (Array.isArray(signals) ? signals : []).filter((s) => roundId && String(s.round_id) === String(roundId))
+  // `source`: the signal the run places on (2026-12-07). By default only its
+  // signals are listed; with `all` the other source's too, tagged 只记录 and
+  // dimmed. No source known (an older engine): every signal, untagged.
+  const SOURCE_NAMES = { "2bp": "2bp", flow: "成交流" };
+  const renderSignals = (signals, roundId, { source = null, all = false } = {}) => {
+    const sourceOf = (s) => s.signal_source === "flow" ? "flow" : "2bp";
+    const round = (Array.isArray(signals) ? signals : []).filter((s) => roundId && String(s.round_id) === String(roundId));
+    const mine = round.filter((s) => !source || all || sourceOf(s) === source)
       .sort((a, b) => (b.received_at || 0) - (a.received_at || 0));
-    if (!mine.length) return html`<p class="empty">本场还没有信号</p>`;
-    return html`<div class="table-wrap"><table class="t"><thead><tr><th>时间</th><th class="l">交易所</th><th class="l">线路</th><th class="l">方向</th><th>涨跌 / 净吃单</th><th class="l">结果</th></tr></thead><tbody>${mine.map((s) => html`<tr><td class="num">${fmt.time(s.received_at)}</td><td class="l">${VENUES[s.venue] || s.venue || "--"}</td><td class="l">${LINES[s.line] || s.line || "--"}</td><td class="l ${s.direction === "UP" ? "up" : "down"}">${DIRECTIONS[s.direction] || s.direction || "--"}</td><td class="num">${s.signal_source === "flow" ? `成交流 ${fmt.shares(s.net_btc)} BTC` : fmt.bp(s.move_bp)}</td><td class="wrap">${signalResult(s)}</td></tr>`)}</tbody></table></div>`;
+    if (!mine.length) return html`<p class="empty">${source && round.length ? `本场还没有${SOURCE_NAMES[source]}信号` : "本场还没有信号"}</p>`;
+    const recorded = (s) => source && sourceOf(s) !== source;
+    return html`<div class="table-wrap"><table class="t"><thead><tr><th>时间</th><th class="l">交易所</th><th class="l">线路</th><th class="l">方向</th><th>涨跌 / 净吃单</th><th class="l">结果</th></tr></thead><tbody>${mine.map((s) => html`<tr${recorded(s) ? html` class="recorded"` : ""}><td class="num">${fmt.time(s.received_at)}</td><td class="l">${VENUES[s.venue] || s.venue || "--"}</td><td class="l">${LINES[s.line] || s.line || "--"}</td><td class="l ${s.direction === "UP" ? "up" : "down"}">${DIRECTIONS[s.direction] || s.direction || "--"}</td><td class="num">${s.signal_source === "flow" ? `成交流 ${fmt.shares(s.net_btc)} BTC` : fmt.bp(s.move_bp)}</td><td class="wrap">${recorded(s) ? html`<span class="tag">${SOURCE_NAMES[sourceOf(s)]} · 只记录</span> ` : ""}${signalResult(s)}</td></tr>`)}</tbody></table></div>`;
   };
   const sideTop = (name, side) => html`<div class="book-side"><h3 class="${name === "UP" ? "up" : "down"}">${DIRECTIONS[name]}</h3>
     <div class="quote"><span>买价</span><b class="num">${fmt.price(side?.bid)}</b><small class="muted">${fmt.shares(side?.bidSize)} 股</small></div>
@@ -308,7 +315,7 @@
       <details><summary>五档深度</summary><div data-book-depth></div></details>
       <div data-open-line></div>
       <div class="grid2">
-        <div class="panel"><div class="panel-head"><h2>本场信号</h2><span class="panel-meta">最新在前</span></div><div data-signals></div></div>
+        <div class="panel"><div class="panel-head"><h2>本场信号</h2><span class="panel-meta">最新在前 <label><input type="checkbox" data-signals-all> 也看只记录的信号源</label></span></div><div data-signals></div></div>
         <div class="panel"><div class="panel-head"><h2>本场下单与持仓</h2></div><div data-position></div></div>
       </div>
     </section>
@@ -316,7 +323,7 @@
     <p class="note" data-strategy-note></p>`);
   if (!root) return;
   const $ = (selector) => root.querySelector(selector);
-  const state = { status: null, book: null, config: null, account: null, today: null, run: null, position: null, orders: null, leadOrders: null, pendingStop: false, busy: false };
+  const state = { status: null, book: null, config: null, account: null, today: null, run: null, position: null, orders: null, leadOrders: null, pendingStop: false, busy: false, signalsAll: false };
   const feedback = (text, bad = false) => { const node = $("[data-feedback]"); node.textContent = text; node.classList.toggle("bad", bad); };
 
   const renderHeader = () => {
@@ -388,7 +395,7 @@
     $("[data-book-meta]").textContent = book.meta;
     const order = (state.leadOrders?.items || []).find((item) => round && String(item.round_id) === String(round.roundId));
     P.put($("[data-open-line]"), renderOpenLine(order));
-    P.put($("[data-signals]"), renderSignals(s?.leadSignals, round?.roundId));
+    P.put($("[data-signals]"), renderSignals(s?.leadSignals, round?.roundId, { source: s?.signalSource ?? null, all: state.signalsAll === true }));
     P.put($("[data-position]"), round ? renderPosition(state.position, state.orders) : html`<p class="empty">没有当前场</p>`);
   };
   const render = () => {
@@ -418,6 +425,7 @@
       load("today", () => P.api.statsLead("today"))(), load("run", () => P.api.statsLead("run"))()]);
     render();
   });
+  $("[data-signals-all]").addEventListener("change", (event) => { state.signalsAll = event.target.checked === true; render(); });
   for (const button of root.querySelectorAll("[data-cmd]")) {
     button.addEventListener("click", async () => {
       const action = button.dataset.cmd;

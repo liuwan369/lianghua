@@ -321,11 +321,23 @@ class LedgerRuns(unittest.TestCase):
         orders = self.led.lead_orders_page("flow1", range="run")["items"]
         self.assertEqual((orders[0]["venue"], orders[0]["signal_source"]), ("binance-spot", "flow"), "a spot-completed flow order keeps its venue")
         self.assertEqual(orders[0]["spot_price"], 92060, "and the spot print (its signal price is the Binance perp's)")
-        # The live page's recent signals carry the source and the net.
-        runtime = self.led.runtime_stats("flow1")
-        if runtime and runtime.get("lead_signals") is not None:
-            recent = {item["trade_id"]: item for item in runtime["lead_signals"]}
-            self.assertEqual((recent[13]["signal_source"], recent[13]["net_btc"]), ("flow", 41.5))
+        # The live page's recent signals carry the source and the net, and the
+        # flow ones are kept even behind a wall of newer 2 bp signals (a flow
+        # run records every 2 bp signal too): newest 20 of each source.
+        runtime = self.led.runtime_stats("flow1")["runtime"]
+        recent = {item["trade_id"]: item for item in runtime["lead_signals"]}
+        self.assertEqual((recent[13]["signal_source"], recent[13]["net_btc"]), ("flow", 41.5))
+        flood = [self.signal(now - 40 + i * 0.01, "skipped", 100 + i, signal_source="2bp") for i in range(30)]
+        self.run_journal("flood", [self.status(now - 300),
+                                   self.signal(now - 60, "order_submitted", 71, signal_source="flow", venue="binance-spot", net_btc=22),
+                                   *flood])
+        kept = self.led.runtime_stats("flood")["runtime"]["lead_signals"]
+        by_src = {}
+        for sig in kept:
+            by_src.setdefault(sig["signal_source"], []).append(sig["trade_id"])
+        self.assertIn(71, by_src.get("flow", []), "the one flow signal survives 30 newer 2 bp ones")
+        self.assertEqual(len(by_src.get("2bp", [])), 20, "newest 20 of the 2 bp source")
+        self.assertEqual([s["trade_id"] for s in kept], sorted([s["trade_id"] for s in kept], reverse=True), "newest first")
         # The round card: a flow stage on a Binance spot trade keeps its venue and source.
         from dashboard.ledger import _strategy_projection
         stage = {"direction": "UP", "tokenId": "tok", "clientOrderId": "c", "status": "FILLED", "price": 0.6, "shares": 5,
