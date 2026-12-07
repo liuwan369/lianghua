@@ -1090,38 +1090,6 @@ def make_handler(root: Path):
             if path == "/api/diagnostics/health":
                 self._send_json(json.dumps(health(), ensure_ascii=False, allow_nan=False).encode("utf-8"))
                 return
-            if path == "/api/stats/flow":
-                # The taker-flow comparison (2026-12-04): every source's first
-                # passing signal a round against its official result, over the
-                # last `days` (1..7). The gates come from the query so the page
-                # can try any setting on the same rows; cached per query and
-                # ledger version (rows land once a round).
-                try:
-                    days = min(7.0, max(0.25, float(query.get("days", ["7"])[0])))
-                    gates = {}
-                    for key in ("fromSec", "toSec", "openBandBp", "minAsk", "maxAsk", "limitPremium", "minEdge"):
-                        raw = query.get(key, [None])[0]
-                        if raw not in (None, ""):
-                            value = float(raw)
-                            if not math.isfinite(value):
-                                raise ValueError(key)
-                            gates[key] = value
-                    if query.get("regimePause", [""])[0] in ("1", "true"):
-                        gates["regimePause"] = True
-                except ValueError:
-                    self._send_json(b'{"error":"invalid_flow_query"}', 400)
-                    return
-                now = time.time()
-                # One cache bucket a minute: the window's start moves, rows land once a round.
-                key = ("/api/stats/flow", tuple(sorted(gates.items())), days, int(now // 60), _ledger_stamp())
-                try:
-                    data = _cached_view(key, lambda: _api_ledger().flow_compare(since=now - days * 86400, gates=gates, now=now))
-                except (OSError, sqlite3.Error):
-                    self._send_json(b'{"available":false,"error":"ledger_projection_unavailable"}', 503)
-                    return
-                self._send_json(json.dumps({"schemaVersion": 1, "accountId": ACCOUNT_ID, **data},
-                                           ensure_ascii=False, allow_nan=False).encode("utf-8"))
-                return
             if path in {"/api/stats/lead", "/api/orders/lead"}:
                 requested_range = query.get("range", ["run"])[0]
                 if requested_range not in LEAD_RANGES:

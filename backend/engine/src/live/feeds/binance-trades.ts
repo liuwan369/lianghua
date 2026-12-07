@@ -181,9 +181,9 @@ export class LeadSignalDetector {
   }
 
   /** The open line and the regime measures at trade time t, as a signal of
-   * this detector would carry them, without counting a signal. The flow
-   * recorder stamps its signals with them, so both sources are judged on the
-   * same open line and the same market measures. */
+   * this detector would carry them, without counting a signal. A live flow
+   * signal (lead-trades.ts leadSignalFeed) is stamped with them, so both
+   * sources are judged on the same open line and the same market measures. */
   measures(t: number): { openPrice?: number; openMean60?: number; signals300?: number; vol300Bp?: number } {
     const openMean60 = leadOpenMean60(g => this.secondPrice(g), Math.floor(t / 300_000) * 300);
     // The round's opening trade price (2026-12-07, for a flow signal judged on

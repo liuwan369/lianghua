@@ -38,7 +38,6 @@
 | `/api/accounts` | 见下文 |
 | `/api/stats/lead?range=run\|today\|7d\|all` | 领先策略统计，见下文 |
 | `/api/orders/lead?range=&limit=200&before=` | 领先单列表，见下文 |
-| `/api/stats/flow?days=&fromSec=&toSec=&openBandBp=&minAsk=&maxAsk=&limitPremium=&minEdge=&regimePause=1` | 信号源对比（成交流各组和 2bp），见下文 |
 | `/api/metrics/summary?range=run\|today\|month\|all&runId=&assetId=&marketId=&roundId=` | 统计：`fill_count`、`order_count`、`fill_notional`、`fees`、`settled_pnl`/`pnl`、`settled_wins`/`settled_losses`、`win_rate`、`unsettled_cost`、`unsettled_rounds`、`exposed_pnl`、`pending_settlements`、`pnl_source`、`pnl_source_error`、`pnl_source_as_of` |
 | `/api/rounds?runId=&roundId=&beforeRoundId=&limit=` | 按场次聚合：投入、份额、手续费、均价、`status`、`settled`、`pnl`、`pnlSource`；官方已结算的场次 `status="已结算"` |
 | `/api/rounds/{roundId}/orders?marketId=&limit=&offset=` | 该场订单 `orders[]`（含 `fills`）、`total` |
@@ -72,7 +71,7 @@
 
 #### `/api/strategy/config`
 
-`strategyId="binance-lead"`、已发布配置 `config`、`savedRevision`、`savedAt`、`draft`、`activeRevision`、`nextRoundRevision`、`activationScope="future_uncreated_round"`。`config` 字段恰好是：`assetId`（只能 `btc`）、`shares`、`thresholdBp`、`windowMs`、`limitPremium`、`fromSec`、`toSec`、`maxAsk`、`minAsk`（null = 不限，或 (0, `maxAsk`) 的数；信号那边卖价低于它就不下、等下一个信号）、`leadVenues`（`bybit/binance/okx` 中不重复的至少一个）、`tokyoRelay`（布尔）、`directVenues`（开爱尔兰直连的交易所，`leadVenues` 同样的取值、可以为空 = 只走东京；旧配置补成三家）、`openBandBp`、`openLine`（`tick` 开盘价 / `mean60` 开盘前 60 秒均价）、`restAfterMissSec`（限价单没成交的部分挂多少秒后撤，(0, 30]）、`regimePause`（布尔，默认 false；行情太乱就暂停：开着时跳过前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 的信号，以及算不出这两个数的信号〔启动不满 5 分钟〕）、`minEdge`（null = 不限，或 [−1, 1] 的数；本场那一单的优势低于它就不下、等下一个信号；算不出优势时也不下）、`retryMax`（0~3 的整数，默认 0；没买到后再试：一单 0 成交撤单并对账确认后，同一场下一个通过全部买入规则的信号（不限方向）再买一次，买到就停，最多这么多次）、`retrySameDirNoBand`（布尔，默认 false；只对再试的单，和第一单同方向时不看开盘线范围）、`flowShadow`、`flowCustomWindowMs`、`flowCustomNetBtc`（成交流模拟记录和自定义组）、`signalSource`（2026-12-07，`2bp` 或 `flow`，默认 `2bp`：用哪个信号下单，另一个只记录；`flow` 要 `tokyoRelay` 开着；引擎启动时生效）、`flowLiveWindowMs`（(0, 2000]，默认 500）、`flowLiveNetBtc`（≥ 15，默认 40）：成交流下单那一组、`maxQuoteAgeSeconds`、`maxQuoteSkewSeconds`、`roundBudgetUsd`、`totalBudgetUsd`、`dailyLossUsd`（后三个可为 null）、`ratchetStepUsd`、`ratchetLiftUsd`（盈利保护，null 或正数，两个都设才生效，`ratchetLiftUsd` 必须小于 `ratchetStepUsd`，且要先设 `dailyLossUsd`：止损线 = `floor(max(当天最高盈亏, 0) / ratchetStepUsd) * ratchetLiftUsd − dailyLossUsd`，跌到它就停新单，停止原因 `daily profit ratchet`，换日归零），和控制面的 `mode`、`durationMinutes`、`maxRounds`。`leadVenues`、`tokyoRelay` 在引擎启动时生效。已发布文件缺 `maxAsk/openBandBp/openLine/leadVenues/tokyoRelay/restAfterMissSec/regimePause/edgeSizing/minEdge/ratchetStepUsd/ratchetLiftUsd/retryMax/retrySameDirNoBand/minAsk` 时按引擎默认值读（0.80/0/tick/三家全开/开/5/关/关/null/null/null/0/关/null）；文件里残留的已退役字段（`makerHoldSec`、`leadSource`、分档、反转腿、追踪止盈，以及 2026-11-30 去掉的 `entryOrder`、`restShadow`、`exitOnReverse`、`retryReverse`、`retryReverseBp`，2026-12-04 去掉的 `edgeSizing`，2026-12-07 去掉的 `flowLive`）读时丢弃，和引擎一样。从没发布过时返回默认值、`savedRevision: 0`，此时启动被拒。
+`strategyId="binance-lead"`、已发布配置 `config`、`savedRevision`、`savedAt`、`draft`、`activeRevision`、`nextRoundRevision`、`activationScope="future_uncreated_round"`。`config` 字段恰好是：`assetId`（只能 `btc`）、`shares`、`thresholdBp`、`windowMs`、`limitPremium`、`fromSec`、`toSec`、`maxAsk`、`minAsk`（null = 不限，或 (0, `maxAsk`) 的数；信号那边卖价低于它就不下、等下一个信号）、`leadVenues`（`bybit/binance/okx` 中不重复的至少一个）、`tokyoRelay`（布尔）、`directVenues`（开爱尔兰直连的交易所，`leadVenues` 同样的取值、可以为空 = 只走东京；旧配置补成三家）、`openBandBp`、`openLine`（`tick` 开盘价 / `mean60` 开盘前 60 秒均价）、`restAfterMissSec`（限价单没成交的部分挂多少秒后撤，(0, 30]）、`regimePause`（布尔，默认 false；行情太乱就暂停：开着时跳过前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 的信号，以及算不出这两个数的信号〔启动不满 5 分钟〕）、`minEdge`（null = 不限，或 [−1, 1] 的数；本场那一单的优势低于它就不下、等下一个信号；算不出优势时也不下）、`retryMax`（0~3 的整数，默认 0；没买到后再试：一单 0 成交撤单并对账确认后，同一场下一个通过全部买入规则的信号（不限方向）再买一次，买到就停，最多这么多次）、`retrySameDirNoBand`（布尔，默认 false；只对再试的单，和第一单同方向时不看开盘线范围）、`signalSource`（2026-12-07，`2bp` 或 `flow`，默认 `2bp`：用哪个信号下单，另一个只记录；`flow` 要 `tokyoRelay` 开着；引擎启动时生效）、`flowLiveWindowMs`（(0, 2000]，默认 500）、`flowLiveNetBtc`（≥ 15，默认 40）：成交流下单那一组、`maxQuoteAgeSeconds`、`maxQuoteSkewSeconds`、`roundBudgetUsd`、`totalBudgetUsd`、`dailyLossUsd`（后三个可为 null）、`ratchetStepUsd`、`ratchetLiftUsd`（盈利保护，null 或正数，两个都设才生效，`ratchetLiftUsd` 必须小于 `ratchetStepUsd`，且要先设 `dailyLossUsd`：止损线 = `floor(max(当天最高盈亏, 0) / ratchetStepUsd) * ratchetLiftUsd − dailyLossUsd`，跌到它就停新单，停止原因 `daily profit ratchet`，换日归零），和控制面的 `mode`、`durationMinutes`、`maxRounds`。`leadVenues`、`tokyoRelay` 在引擎启动时生效。已发布文件缺 `maxAsk/openBandBp/openLine/leadVenues/tokyoRelay/restAfterMissSec/regimePause/edgeSizing/minEdge/ratchetStepUsd/ratchetLiftUsd/retryMax/retrySameDirNoBand/minAsk` 时按引擎默认值读（0.80/0/tick/三家全开/开/5/关/关/null/null/null/0/关/null）；文件里残留的已退役字段（`makerHoldSec`、`leadSource`、分档、反转腿、追踪止盈，以及 2026-11-30 去掉的 `entryOrder`、`restShadow`、`exitOnReverse`、`retryReverse`、`retryReverseBp`，2026-12-04 去掉的 `edgeSizing`，2026-12-07 去掉的 `flowLive`、`flowShadow`、`flowCustomWindowMs`、`flowCustomNetBtc`）读时丢弃，和引擎一样。从没发布过时返回默认值、`savedRevision: 0`，此时启动被拒。
 
 #### `/api/diagnostics/health`
 
@@ -154,28 +153,9 @@
 
 **旧记录（只读）**：引擎不再写、账本还会读的旧数据，历史页和统计照算。`stage` 为 `fak`（旧的吃单）、`rest`（没买到后的只挂单，`parent_client_order_id` 指向 FAK）、`exit`（反向信号卖单，`side = SELL`，`client_order_id` 以 `:exit` 结尾，带 `bid_at_signal`、`proceeds_usd`；账本给它 `order_side = SELL`、`pnl = null`、`exit_vs_hold_usd`，收回的钱并进同场买单行的 `pnl`，买单行带 `exit_shares`、`exit_proceeds_usd`，不进 `funnel`；收盘前全部卖光的场，交易机收盘时没有持仓、结算记录不写赢家，买单行按卖出算 `pnl`，`outcome` 按它的正负记 `won`/`lost`，不再一直 `pending`）；`rest_mode` 的 `live`/`shadow`/`off`；`rest_shadow_fill_ms`；journal 的 `lead_exit_shadow`（每场一行，存在 `lead_exit_shadows` 表）；没有 `nth` 的旧 `lead_retry_shadow`。统计里的 `rest`、`exit_first`、`switches` 三块 11-30 起不再输出。
 
-#### `/api/stats/flow`
+#### 已去掉的成交流对比（2026-12-04 ~ 12-07）
 
-成交流信号源的模拟记录（2026-12-04，只记录不下单）对 2bp 规则，账本 `flow_signals` 表里算（`ledger.flow_compare`）。`days` 0.25~7，默认 7。条件都从查询参数来，不传就不套（`fromSec` 30、`toSec` 265、`maxAsk` 0.65、`limitPremium` 0.04 有默认值）：信号在 `[fromSec, toSec)`，`-openBandBp <= band_bp < openBandBp`，`minAsk <= ask <= maxAsk`，`regimePause=1` 时挡掉 `signals300 > 12` 或 `vol300_bp > 0.89` 的，`edge >= minEdge`。参数不是有限数字回 400 `invalid_flow_query`。按查询和账本版本缓存，每分钟最多重算一次。
-
-```
-{available, since, to, gates, rounds_unknown,   // 还没官方结果的场（不算输）
- fill_delay_ms, fill_win_penalty, fill_since,  // 买到率估算的口径：900 ms、买到的胜率扣 0.03；估算几列从哪一场起（有 900 ms 卖价的第一场）
- rounds_judged,                                 // 至少一个来源有信号、有结果的场
- sources: [{source,                             // lead2bp | w100n10 | w100n15 | w100n40 | w200n10 | w200n15 | w200n20 | w200n30 | w500n30 | w500n40 | custom
-   rounds, won, win_rate, win_ci, breakeven,    // 每场只取第一个过了条件的信号，按官方结果判；breakeven 打平的胜率 = 平均（限价 + 吃单费）
-   ask_median, fill_rate, fill_known, fill_old, // 信号后 900 ms 卖价 <= 限价算买得到（null = 还没有 900 ms 的行）；fill_known 有这个卖价的场数，fill_old 只有 12-05 前 600 ms 卖价、不算的场数
-   per_share, t, per_share_filled, per_share_filled_raw, pnl_filled_5,// 按限价（卖价 + 加价）买、扣吃单费的纸面每股；只算买得到的（已扣 fill_win_penalty，raw 是没扣的）；买得到的 5 股合计
-   first_half, second_half,                     // 按场次时间分前后两半的每股
-   vs_2bp: {both, only_this, earlier, earlier_ms_median, same_direction,
-            this_win_rate, lead_win_rate, only_this_win_rate},   // 只有成交流各组有
-   by_net: [{from, to, rounds, won, win_rate, per_share, …}],     // 净量 10~15、15~25、25~40、40~60、60 以上，只有成交流各组有
-   by_hour_vol: [{from, to, rounds, won, win_rate, per_share, …}]}], // 按开盘前一小时 2bp 信号的平均 vol300_bp 分档，2bp 也有
- hour_vol_bands, hour_vol_unbanded,           // 档位（bp/秒），前一小时信号不到 10 个、不分档的场数
- relay_delay_bands, relay_delay_unbanded}     // 按开盘前 5 分钟经东京的 2bp 信号「成交 → 东京收到」中位延迟分档（毫秒），每个来源的 by_relay_delay；12-07 前没有这个时间
-```
-
-journal 的 `lead_flow_round`（`cli/platform.ts leadFlowRoundLines`，每场按每 100 行一条分开写，`event_id = lead_flow_round:<marketId>`，第 2 条起加 `:<part>`）：`market_id, round_id, round_start, round_end, winner`（`UP`/`DOWN`，30 分钟没拿到官方结果为 null）`, capped`（有来源到了每场 200 条的上限）`, part, parts, seq_base`（这一条第一行在整场里的序号；12-04 的旧行没有这三个字段，是整场一条）`, rows[]`；journal 缓冲区剩不到一半时这一条跳过不写（运行快照 `lead_flow.linesSkipped` 计数），不会因为它停引擎；每行 `source, direction, trade_time_ms, received_at, sec_since_open, venue, lead_price, net_btc, window_trades, move_bp, ask, other_ask, band_bp, signals300, vol300_bp, fair, edge, ask_after, ask_after_at_ms, ask_after_ms, relay_recv_ms`（`ask_after` 是信号后几毫秒采的，12-05 起 900，之前没有这个字段 = 600；`relay_recv_ms` 是这个信号那笔成交东京收到的时间，直连来的为 null，12-07 起）。
+`/api/stats/flow`、「信号对比」页和引擎里的模拟记录（`lead_flow_round`，10 组成交流参数加 2bp 对照）12-07 删了（用户：功能太多太耗费资源）。交易机 journal 里的旧 `lead_flow_round` 行原样保留，账本不再读；爱尔兰账本的 `flow_signals` 表原样保留，不再写、不再清理。
 
 #### `/api/accounts`
 
@@ -203,8 +183,6 @@ journal 的 `lead_flow_round`（`cli/platform.ts leadFlowRoundLines`，每场按
 | `/api/orders/lead` | 3 |
 | `/api/rounds`、`/api/events`、`/api/diagnostics/health` | 5 |
 | `/api/metrics/summary`、`/api/stats/lead` | 10 |
-
-`/api/stats/flow` 不走推送，页面每 60 s 直接请求。
 
 `/api/runtime/book` 在 `ledger.sqlite3`/WAL/`snapshot.json` 变了就重渲染（每条状态行都会变）。其余账本类路径（`/api/rounds`、`/api/fills`、`/api/settlements`、`/api/events`、`/api/metrics/*`、`/api/stats/lead`、`/api/orders/lead`）看账本的 `data_version`（每次信号、订单、成交、结算等业务写入加一，状态行不加）和投影状态，没变就不重渲染；`/api/stats/lead`、`/api/orders/lead`、`/api/rounds`、`/api/events`、`/api/fills` 的账本部分也按它缓存在内存里，`asOf`/`stale` 每次现取。账户快照看控制台从代理拿到的快照有没有换新。推送断开时 `shared/stream.js` 让页面退回普通轮询。
 

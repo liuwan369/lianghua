@@ -63,7 +63,7 @@
 
 信号源：${sourceText(config)}。`
       : action === "start-record"
-        ? `确认启动${who}只记录运行？\n\n不会下任何单，一分钱都不花。引擎只接行情，按已发布的参数 r${revision} 把每个信号「本来会不会买、买哪边、限价多少」记下来，「信号对比」页照常出数。\n\n这次运行不结算：上一次没领的奖金要等下次正式启动才会领。统计页的下单、胜率、盈亏不算这次。
+        ? `确认启动${who}只记录运行？\n\n不会下任何单，一分钱都不花。引擎只接行情，按已发布的参数 r${revision} 把每个信号「本来会不会买、买哪边、限价多少」记下来。\n\n这次运行不结算：上一次没领的奖金要等下次正式启动才会领。统计页的下单、胜率、盈亏不算这次。
 
 信号源：${sourceText(config)}。`
       : action === "stop" ? `确认停止${who}实盘交易？\n\n这是真钱账户。停止后不再下新单；已经买到的持仓不会卖出，等市场结算。` : null;
@@ -347,7 +347,7 @@
     // dangerous thing this page could hide.
     P.put($("[data-record-only]"), s?.recordOnlyMismatch === true
       ? html`<p class="error-line">运行方式不一致：引擎记录的和启动时选的不一样。先停机，再查。</p>`
-      : recordOnly ? html`<p class="note warn">只记录运行：这次运行不会下单、不会结算。统计页的下单、胜率、盈亏不算这次；「信号对比」页照常出数。</p>` : "");
+      : recordOnly ? html`<p class="note warn">只记录运行：这次运行不会下单、不会结算。统计页的下单、胜率、盈亏不算这次。</p>` : "");
   };
   const renderCards = () => {
     const risk = state.status?.risk;

@@ -42,14 +42,6 @@ export class PlatformJournal {
       event_id: eventId ?? `${this.runId}:${++this.sequence}` }) + "\n";
   }
 
-  /** Whether a line of `bytes` can be written leaving half the buffer free.
-   * For optional records (the flow comparison): one that does not fit is
-   * skipped, where write() would fail the journal and stop the engine. */
-  fits(bytes: number): boolean {
-    if (this.failure || this.closed) return false;
-    return this.stream.writableLength + bytes <= (this.options.maxBufferedBytes ?? 1024 * 1024) / 2;
-  }
-
   write(event: string, fields: Record<string, unknown>, eventId?: string): boolean {
     if (this.failure || this.closed) return false;
     let line: string;

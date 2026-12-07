@@ -92,15 +92,6 @@ export interface BinanceLeadConfig {
    * band; every other rule applies (user 2026-11-30, replay 23 orders, won
    * 77%, too few to trust: off by default). */
   retrySameDirNoBand: boolean;
-  /** Taker-flow signal (user 2026-12-04): record the flow sets' signals beside
-   * the 2 bp rule (FlowShadowRecorder), placing nothing. On by default: it
-   * costs ~370 ns a trade (1.6 M real trades, 8 sets) and is what the
-   * comparison page reads. */
-  flowShadow: boolean;
-  /** The one flow set the settings page can change (window ms, net BTC);
-   * recorded as "custom" beside the fixed FLOW_SETS. minNetBtc >= 15. */
-  flowCustomWindowMs: number;
-  flowCustomNetBtc: number;
   /** Which signal places orders (user 2026-12-07: "直接小额实盘"): "2bp" the
    * 2 bp rule (every account unless switched), "flow" the taker flow detector
    * below. The other one is judged by every rule and recorded only, never
@@ -126,7 +117,9 @@ export interface BinanceLeadConfig {
  * the FAK entry, its rest and rest shadow, the exit on a reverse signal, the
  * reverse-only retry). */
 export const RETIRED_CONFIG_KEYS = ["entryOrder", "restShadow", "exitOnReverse", "retryReverse", "retryReverseBp",
-  "edgeSizing", "flowLive"] as const;
+  "edgeSizing", "flowLive",
+  // 2026-12-07: the comparison page and its recorder are gone (user: 功能太多太耗费资源).
+  "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc"] as const;
 /** The signal that places orders (BinanceLeadConfig.signalSource). */
 export type SignalSource = "2bp" | "flow";
 /** Most retries a round can be configured for. */
@@ -244,7 +237,7 @@ export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze(
   instanceId: "binance-lead", assetId: "btc", revision: "1", shares: 5, thresholdBp: 2, windowMs: 250,
   limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_SIGNAL_VENUES], tokyoRelay: true,
   directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, minEdge: null, minAsk: null,
-  retryMax: 0, retrySameDirNoBand: false, flowShadow: true, flowCustomWindowMs: 300, flowCustomNetBtc: 25,
+  retryMax: 0, retrySameDirNoBand: false,
   signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40,
   maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
@@ -429,8 +422,6 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
     throw new Error(`retryMax must be an integer in [0, ${RETRY_MAX}]`);
   }
   if (typeof config.retrySameDirNoBand !== "boolean") throw new Error("retrySameDirNoBand must be true or false");
-  if (typeof config.flowShadow !== "boolean") throw new Error("flowShadow must be true or false");
-  normalizeFlowParams({ windowMs: config.flowCustomWindowMs, minNetBtc: config.flowCustomNetBtc });
   if (config.signalSource !== "2bp" && config.signalSource !== "flow") throw new Error("signalSource must be 2bp or flow");
   normalizeFlowParams({ windowMs: config.flowLiveWindowMs, minNetBtc: config.flowLiveNetBtc });
   for (const key of ["roundBudgetUsd", "totalBudgetUsd"] as const) {

@@ -29,7 +29,6 @@ def default_config() -> dict:
             "fromSec": 15, "toSec": 265, "maxAsk": 0.8, "leadVenues": list(LEAD_VENUES), "tokyoRelay": True,
             "directVenues": list(LEAD_VENUES), "openBandBp": 0, "openLine": "tick", "restAfterMissSec": 5, "regimePause": False,
             "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False,
-            "flowShadow": True, "flowCustomWindowMs": 300, "flowCustomNetBtc": 25,
             "signalSource": "2bp", "flowLiveWindowMs": 500, "flowLiveNetBtc": 40,
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
@@ -46,7 +45,6 @@ RETRY_MAX = 3
 ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
                 "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
                 "retryMax", "retrySameDirNoBand", "minAsk",
-                "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc",
                 "signalSource", "flowLiveWindowMs", "flowLiveNetBtc")
 # binance-lead.ts / flow-signal.ts: the flow detector's bounds.
 FLOW_MIN_NET_BTC = 15
@@ -65,11 +63,12 @@ RETIRED_FIELDS = ("makerHoldSec", "leadSource", "midEdge", "midShares", "highEdg
                   # against +308 at the configured size, worse on all three
                   # accounts). The flow signal replaces the idea with traded size.
                   "edgeSizing",
-                  # 2026-12-07: the always-off flow switch, replaced by signalSource.
-                  "flowLive")
+                  # 2026-12-07: the always-off flow switch, replaced by signalSource;
+                  # the comparison recorder and page (user: 功能太多太耗费资源).
+                  "flowLive", "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc")
 # Removed in the build being deployed: dropped from a submitted draft instead of
 # refused, so a browser page from before the deploy can still publish.
-JUST_RETIRED = ("edgeSizing", "flowLive")
+JUST_RETIRED = ("edgeSizing", "flowLive", "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc")
 
 
 def _stored(config):
@@ -160,12 +159,6 @@ def validate_config(config: dict) -> dict:
         raise ConfigValidationError(f"没买到后再试次数必须是 0 到 {RETRY_MAX} 的整数（0 = 不再试）")
     if not isinstance(result["retrySameDirNoBand"], bool):
         raise ConfigValidationError("再试时同方向不看开盘线必须是开或关")
-    # Taker-flow signal (2026-12-04): recorded only for now.
-    if not isinstance(result["flowShadow"], bool):
-        raise ConfigValidationError("成交流模拟必须是开或关")
-    within("flowCustomWindowMs", "成交流自定义窗口", 0, FLOW_MAX_WINDOW_MS, low_open=True)
-    if number("flowCustomNetBtc", "成交流自定义净量") < FLOW_MIN_NET_BTC:
-        raise ConfigValidationError(f"成交流自定义净量不能低于 {FLOW_MIN_NET_BTC} BTC（更低时 40 天回测由正转负）")
     # The signal that places orders (2026-12-07): 2bp, or the taker flow.
     if result["signalSource"] not in ("2bp", "flow"):
         raise ConfigValidationError("信号源只能是 2bp 或成交流")

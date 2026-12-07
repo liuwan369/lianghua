@@ -21,7 +21,7 @@ import { readFileSync } from "node:fs";
 import net from "node:net";
 import WebSocket from "ws";
 import { LEAD_VENUES, type LeadLine, type LeadVenue } from "../../platform/contracts.js";
-import type { AggTrade, LeadSignal, LeadSignalDetector } from "./binance-trades.js";
+import type { AggTrade, LeadSignalDetector } from "./binance-trades.js";
 import type { FlowSignalDetector } from "./flow-signal.js";
 import type { LeadPerpProducts } from "./btc.js";
 import type { FeedEvent } from "./index.js";
@@ -688,9 +688,6 @@ export function runLeadTrades(options: LeadTradesOptions, onTrade: (trade: AggTr
  * venue's own detector, signals out as lead feed events (S = local receive
  * time). `stats` reads the running feed's lines. */
 export function leadSignalFeed(detectors: Partial<Record<LeadVenue, LeadSignalDetector>>, options: LeadTradesOptions,
-  /** Sees every delivered trade of every feed after its detector (the flow
-   * recorder); its errors never reach the feed. */
-  tap?: (trade: AggTrade, signal: LeadSignal | undefined) => void,
   /** The live taker-flow detector (signalSource "flow", 2026-12-07): fed every
    * delivered trade of all four feeds; its signals go out as lead events with
    * source "flow", the open and the regime measures taken from the venue's 2 bp
@@ -715,9 +712,6 @@ export function leadSignalFeed(detectors: Partial<Record<LeadVenue, LeadSignalDe
           ...(measures?.signals300 !== undefined ? { signals300: measures.signals300 } : {}),
           ...(measures?.vol300Bp !== undefined ? { vol300Bp: measures.vol300Bp } : {}),
           source: "flow", netBtc: fired.netBtc, flowTrades: fired.trades });
-      }
-      if (tap) {
-        try { tap(trade, signal); } catch { /* Recording never stops the feed. */ }
       }
     })),
     stats: (): LeadLinesStats | null => control?.stats() ?? null,
