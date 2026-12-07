@@ -578,6 +578,8 @@ def _runtime_projection(value, mode):
     # 2026-12-05: "record_only" = the run places no order (--record-only);
     # absent (older engines) = a live run.
     result["run_mode"] = "record_only" if value.get("run_mode") == "record_only" else "live"
+    # 2026-12-07: the signal the run places on, fixed at start; absent (older engines) = unknown.
+    result["signal_source"] = value.get("signal_source") if value.get("signal_source") in ("2bp", "flow") else None
     snapshots = value.get("snapshots") if isinstance(value.get("snapshots"), list) else []
     # Keep the accepted paired snapshot lossless enough for the read-only
     # market DTO. Never rebuild it from the legacy token books below.

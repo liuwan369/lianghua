@@ -250,11 +250,13 @@ class LedgerRuns(unittest.TestCase):
             pass
 
     @staticmethod
-    def status(at, run_mode=None):
+    def status(at, run_mode=None, signal_source=None):
         runtime = {"schemaVersion": 1, "engine": "platform", "execution": "strategy", "strategy_id": "binance-lead",
                    "status": "running", "mode": "live", "positions": [], "positions_count": 0, "markets": []}
         if run_mode:
             runtime["run_mode"] = run_mode
+        if signal_source:
+            runtime["signal_source"] = signal_source
         return {"event": "platform_status", "recv_ts": at, "event_id": f"s{at}", "runtime": runtime}
 
     @staticmethod
@@ -301,7 +303,7 @@ class LedgerRuns(unittest.TestCase):
                  "direction": "UP", "token_id": "tok", "status": "FILLED", "venue": "binance-spot", "line": "tokyo",
                  "signal_source": "flow", "net_btc": 41.5, "spot_price": 92060, "limit_price": 0.6, "shares": 5, "filled_shares": 5,
                  "avg_fill_price": 0.6, "stage": "gtc", "trade_time_ms": (now - 60) * 1000, "signal_recv_ms": (now - 60) * 1000 + 100}
-        self.run_journal("flow1", [self.status(now - 300),
+        self.run_journal("flow1", [self.status(now - 300, signal_source="flow"),
                                    self.signal(now - 70, "would_order", 11, signal_source="2bp"),
                                    self.signal(now - 69, "would_order", 12, signal_source="2bp"),
                                    self.signal(now - 60, "order_submitted", 13, signal_source="flow", venue="binance-spot",
@@ -325,6 +327,9 @@ class LedgerRuns(unittest.TestCase):
         # flow ones are kept even behind a wall of newer 2 bp signals (a flow
         # run records every 2 bp signal too): newest 20 of each source.
         runtime = self.led.runtime_stats("flow1")["runtime"]
+        # The run's placing source, from its status line through the ledger's
+        # projection (the console reads it as signalSource; 2026-12-07 it was dropped here).
+        self.assertEqual(runtime.get("signal_source"), "flow")
         recent = {item["trade_id"]: item for item in runtime["lead_signals"]}
         self.assertEqual((recent[13]["signal_source"], recent[13]["net_btc"]), ("flow", 41.5))
         flood = [self.signal(now - 40 + i * 0.01, "skipped", 100 + i, signal_source="2bp") for i in range(30)]
@@ -349,6 +354,7 @@ class LedgerRuns(unittest.TestCase):
         # A 2 bp run (no signal_source anywhere, the older lines) counts every signal, as before.
         self.run_journal("old1", [self.status(now - 300), self.signal(now - 60, "skipped", 21), self.signal(now - 50, "skipped", 22)])
         self.assertEqual(self.led.lead_stats("old1", range="run")["funnel"]["signals"], 2)
+        self.assertIsNone(self.led.runtime_stats("old1")["runtime"].get("signal_source"), "an older engine: unknown")
 
     def test_old_ledger_migrates(self):
         path = self.root / "old.sqlite3"
