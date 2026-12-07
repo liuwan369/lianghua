@@ -214,6 +214,8 @@ assert.ok(!text(H.detail({ ...buy, edge: -0.05, edge_shares: null, edge_sizing: 
   const info = text(H.detail(flow));
   assert.ok(info.includes("成交流") && info.includes("41.5 BTC"), `flow detail: ${info}`);
   assert.ok(!info.includes("信号涨跌"), "a flow signal has no 2 bp move");
+  assert.ok(text(H.detail({ ...flow, spot_price: 92060.5 })).includes("币安现货成交价 92060.50"), "the spot print beside the perp price");
+  assert.ok(!info.includes("币安现货成交价"), "only when there is one");
   assert.ok(!one.includes("成交流"), "a 2 bp row has no source tag");
   assert.ok(text(H.detail(buy)).includes("信号源2bp") || text(H.detail(buy)).includes("2bp"), "the detail names 2 bp");
 }

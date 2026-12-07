@@ -741,7 +741,7 @@ export function leadJournalFields(event: Extract<TradingEvent, { kind: "lead" }>
     shares: placed?.shares ?? would?.shares ?? null,
     run_mode: recordOnly ? "record_only" : "live", would_order_nth: would?.nth ?? null,
     fair: would?.fair ?? null, edge: would?.edge ?? null,
-    signal_source: source, net_btc: event.netBtc ?? null, flow_trades: event.flowTrades ?? null };
+    signal_source: source, net_btc: event.netBtc ?? null, flow_trades: event.flowTrades ?? null, spot_price: event.spotPrice ?? null };
 }
 
 /** The CLI's own record-only guard (user 2026-12-05), between the strategy and
@@ -816,7 +816,7 @@ export function leadOrderFields(round: Readonly<LeadRound> | undefined, stage: R
     status: stage?.status === "ABANDONED" ? "ABANDONED" : order?.status ?? stage?.status ?? null,
     venue_status: order?.venueStatus ?? null, error: safeErrorMessage(order?.error ?? stage?.error) ?? null,
     venue: signal?.venue ?? null, line: signal?.line ?? null, relay_recv_ms: signal?.relayRecvMs ?? null,
-    signal_source: signal ? signal.source ?? "2bp" : null, net_btc: signal?.netBtc ?? null,
+    signal_source: signal ? signal.source ?? "2bp" : null, net_btc: signal?.netBtc ?? null, spot_price: signal?.spotPrice ?? null,
     trade_id: signal && signal.tradeTimeMs > 0 ? signal.tradeId : null, trade_time_ms: tradeTimeMs, signal_recv_ms: signalRecvMs,
     move_bp: signal && signal.tradeTimeMs > 0 ? signal.moveBp : null, signal_price: signal && signal.price > 0 ? signal.price : null,
     open_line: config?.openLine ?? null, open_value: open ?? null, band_bp: bandBp,

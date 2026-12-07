@@ -4,7 +4,8 @@
 //     dropped, the perps reach their 2 bp detectors, every event is source 2bp
 //  2  a flow run takes Binance spot for the flow sum (never a 2 bp detector,
 //     never a direct line) and emits source "flow" lead events, which spot can
-//     complete; without the relay a flow run is refused at start
+//     complete (priced on the Binance perp: the open line is the perp's);
+//     without the relay a flow run is refused at start
 //
 //   node scripts/regress/flow-feed.mjs
 import assert from "node:assert/strict";
@@ -67,7 +68,8 @@ try {
     assert.ok(await until(() => sender.stats().tcpConnected));
     const now = Date.now();
     sender.send({ venue: "binance", id: 5001, price: 80000, tradeTimeMs: now - 30, size: 12, side: "B" }, now - 10);
-    sender.send({ venue: "binance-spot", id: 6001, price: 80001, tradeTimeMs: now - 29, size: 9, side: "B" }, now - 9);
+    // Spot trades ~6.5 bp over the perp (measured from Tokyo 2026-12-07).
+    sender.send({ venue: "binance-spot", id: 6001, price: 80052, tradeTimeMs: now - 29, size: 9, side: "B" }, now - 9);
     assert.ok(await until(() => events.some(e => e.source === "flow")), `a flow event: ${JSON.stringify(events)}`);
     const f = events.find(e => e.source === "flow");
     assert.equal(f.kind, "lead");
@@ -76,6 +78,11 @@ try {
     assert.equal(f.netBtc, 21);
     assert.equal(f.moveBp, 0, "a flow signal has no 2 bp move");
     assert.equal(f.refPrice, f.price);
+    // A spot-completed signal is priced on the Binance perp (2026-12-07): its
+    // open line and regime measures are the perp's, and the spot premium
+    // (6~7 bp) would read as a move away from the open, failing the band.
+    assert.equal(f.price, 80000, "the Binance perp's last trade, not the spot print");
+    assert.equal(f.spotPrice, 80052, "the spot print is kept beside it");
     assert.ok(events.filter(e => e.kind === "lead" && e.source !== "flow").every(e => e.source === "2bp"), "2 bp events are stamped");
     sender.close(); control.stop();
     // Flow source without the relay: refused, never a run that silently cannot trade.

@@ -299,7 +299,7 @@ class LedgerRuns(unittest.TestCase):
         order = {"event": "lead_order", "event_id": "lead_order:binance-lead:0xm:1", "recv_ts": now - 40,
                  "client_order_id": "binance-lead:0xm:1", "market_id": "0xm", "round_id": "1", "round_start": now - 200,
                  "direction": "UP", "token_id": "tok", "status": "FILLED", "venue": "binance-spot", "line": "tokyo",
-                 "signal_source": "flow", "net_btc": 41.5, "limit_price": 0.6, "shares": 5, "filled_shares": 5,
+                 "signal_source": "flow", "net_btc": 41.5, "spot_price": 92060, "limit_price": 0.6, "shares": 5, "filled_shares": 5,
                  "avg_fill_price": 0.6, "stage": "gtc", "trade_time_ms": (now - 60) * 1000, "signal_recv_ms": (now - 60) * 1000 + 100}
         self.run_journal("flow1", [self.status(now - 300),
                                    self.signal(now - 70, "would_order", 11, signal_source="2bp"),
@@ -320,6 +320,7 @@ class LedgerRuns(unittest.TestCase):
                          [("flow", "binance-spot", 1)], "the by-source table names the signal source")
         orders = self.led.lead_orders_page("flow1", range="run")["items"]
         self.assertEqual((orders[0]["venue"], orders[0]["signal_source"]), ("binance-spot", "flow"), "a spot-completed flow order keeps its venue")
+        self.assertEqual(orders[0]["spot_price"], 92060, "and the spot print (its signal price is the Binance perp's)")
         # The live page's recent signals carry the source and the net.
         runtime = self.led.runtime_stats("flow1")
         if runtime and runtime.get("lead_signals") is not None:

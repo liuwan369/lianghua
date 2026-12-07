@@ -743,6 +743,8 @@ def _projection(record):
         # 2026-12-07: "2bp" or "flow" (the detector the signal came from); older lines are 2 bp.
         result["signal_source"] = "flow" if record.get("signal_source") == "flow" else "2bp"
         result["net_btc"] = _number(record.get("net_btc"))
+        # A flow signal completed on Binance spot: the spot print (its price is the perp's).
+        result["spot_price"] = _number(record.get("spot_price"))
         result["line"] = record.get("line") if record.get("line") in LEAD_LINES else None
         result["outcome"] = record.get("outcome") if record.get("outcome") in LEAD_OUTCOMES else None
         result["reason"] = _text(record.get("reason"))
@@ -808,6 +810,8 @@ def _projection(record):
         # 2026-12-07: "2bp" or "flow" (the detector the signal came from); older lines are 2 bp.
         result["signal_source"] = "flow" if record.get("signal_source") == "flow" else "2bp"
         result["net_btc"] = _number(record.get("net_btc"))
+        # A flow signal completed on Binance spot: the spot print (its price is the perp's).
+        result["spot_price"] = _number(record.get("spot_price"))
         result["line"] = record.get("line") if record.get("line") in LEAD_LINES else None
         # The round's first buy ("gtc"), or a retry after a miss ("retry",
         # retry_n its place). Before 2026-11-30 also the FAK, its rest order and

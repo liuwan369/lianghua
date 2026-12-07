@@ -693,7 +693,9 @@ export function leadSignalFeed(detectors: Partial<Record<LeadVenue, LeadSignalDe
    * source "flow", the open and the regime measures taken from the venue's 2 bp
    * detector (Binance spot from the Binance perp's) so every rule judges them as
    * it judges a 2 bp signal. A flow signal has no 2 bp move: moveBp 0, refPrice
-   * = its price. */
+   * = its price. One completed on Binance spot is priced on the Binance perp's
+   * latest trade: spot trades 6~7 bp over the perp (Tokyo 2026-12-07), which
+   * against the perp's open line would read as a move (spotPrice keeps the print). */
   flow?: FlowSignalDetector) {
   let control: LeadTradesControl | undefined;
   return {
@@ -701,10 +703,13 @@ export function leadSignalFeed(detectors: Partial<Record<LeadVenue, LeadSignalDe
       const signal = detectors[trade.venue]?.push(trade, trade.receivedAtUnix);
       if (signal) sink({ kind: "lead", ...signal, source: "2bp" });
       const fired = flow?.push(trade);
-      if (fired) {
-        const measures = detectors[fired.venue === "binance-spot" ? "binance" : fired.venue]?.measures(fired.tradeTimeMs);
-        sink({ kind: "lead", direction: fired.direction, price: fired.price,
-          refPrice: fired.price, moveBp: 0, venue: fired.venue, line: trade.line, tradeId: trade.id,
+      const spot = fired?.venue === "binance-spot";
+      const measures = fired && detectors[spot ? "binance" : fired.venue]?.measures(fired.tradeTimeMs);
+      // No perp trade yet to price a spot one on (the first moments of a run): dropped.
+      const price = spot ? measures?.lastPrice : fired?.price;
+      if (fired && price !== undefined) {
+        sink({ kind: "lead", direction: fired.direction, price, ...(spot ? { spotPrice: fired.price } : {}),
+          refPrice: price, moveBp: 0, venue: fired.venue, line: trade.line, tradeId: trade.id,
           tradeTimeMs: fired.tradeTimeMs, receivedAtUnix: trade.receivedAtUnix, receivedAtMonoMs: trade.receivedAtMonoMs,
           ...(trade.relayRecvMs !== undefined ? { relayRecvMs: trade.relayRecvMs } : {}),
           ...(measures?.openPrice !== undefined ? { openPrice: measures.openPrice } : {}),

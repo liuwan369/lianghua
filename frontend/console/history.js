@@ -32,7 +32,9 @@
       ["订单号", o.order_id || "--"], ["客户端编号", o.client_order_id || "--"], ["状态", `${ORDER_STATUS[o.status] || o.status || "--"}${o.venue_status ? ` · 交易所 ${o.venue_status}` : ""}`],
       ["成交均价", fmt.price(o.avg_fill_price)], ["手续费", fmt.usd(o.fee_usd)],
       // A flow signal (2026-12-07) has a net taker size where 2 bp has a move.
-      ...(o.signal_source === "flow" ? [["信号源", "成交流"], ["净吃单", `${fmt.shares(o.net_btc)} BTC`]] : [["信号源", "2bp"], ["信号涨跌", fmt.bp(o.move_bp)]]),
+      ...(o.signal_source === "flow" ? [["信号源", "成交流"], ["净吃单", `${fmt.shares(o.net_btc)} BTC`],
+        // Completed on Binance spot: the signal price is the perp's; the spot print beside it.
+        ...(num(o.spot_price) !== null ? [["币安现货成交价", fmt.btc(o.spot_price)]] : [])] : [["信号源", "2bp"], ["信号涨跌", fmt.bp(o.move_bp)]]),
       ["信号价", fmt.btc(o.signal_price)], ["开盘线", `${o.open_line === "mean60" ? "开盘前 60 秒均价" : o.open_line === "tick" ? "开盘那一笔" : "--"} ${fmt.btc(o.open_value)}`],
       ["离开盘线", fmt.bp(o.band_bp)], ["开盘后", num(o.sec_since_open) === null ? "--" : `${o.sec_since_open.toFixed(1)} 秒`],
       ["交易所成交", stamp(o.trade_time_ms)], ["东京转发收到", stamp(o.relay_recv_ms)], ["爱尔兰收到", stamp(o.signal_recv_ms)],

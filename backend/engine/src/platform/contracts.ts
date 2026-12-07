@@ -441,7 +441,7 @@ export type TradingEvent =
        * tradeId) identifies a signal: one trade can complete both. */
       source?: "2bp" | "flow";
       /** Flow only: the window's net taker BTC (signed) and its trade count. */
-      netBtc?: number; flowTrades?: number }
+      netBtc?: number; flowTrades?: number; spotPrice?: number }
   | { kind: "fill"; fill: TradeFill; marketId?: string; roundId?: string; assetId?: AssetId }
   | { kind: "order"; order: OrderRecord; marketId?: string; roundId?: string; assetId?: AssetId }
   | { kind: "account"; snapshot: AccountSnapshot }

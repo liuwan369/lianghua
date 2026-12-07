@@ -203,6 +203,19 @@ for (const [source, words] of [["flow", "信号源 成交流"], ["2bp", "信号�
     assert.equal(app.split(`data-field="${key}"`).length - 1, 1, `one input for ${key}`);
   }
   assert.ok(!app.includes("开前把单场预算调到"), "no stale note");
+  // Signal source (2026-12-07): with flow chosen, the two 2 bp-only fields are
+  // greyed and say so; they still save (2 bp keeps being recorded on them).
+  assert.equal(page.node('[data-field="thresholdBp"]').disabled, false, "2 bp published: the 2 bp fields are live");
+  page.node('[data-field="signalSource"]').value = "flow";
+  page.node('[data-field="signalSource"]').handlers.change?.({ target: page.node('[data-field="signalSource"]') });
+  for (const key of ["thresholdBp", "windowMs"]) {
+    assert.equal(page.node(`[data-field="${key}"]`).disabled, true, `${key} greyed with flow`);
+    assert.match(page.node(`[data-note="${key}"]`).textContent, /只影响 2bp 的记录/, `${key} says why`);
+  }
+  page.node('[data-field="signalSource"]').value = "2bp";
+  page.node('[data-field="signalSource"]').handlers.change?.({ target: page.node('[data-field="signalSource"]') });
+  assert.equal(page.node('[data-field="windowMs"]').disabled, false, "back to 2 bp: live again");
+  assert.doesNotMatch(page.node('[data-note="windowMs"]').textContent, /只影响 2bp/);
   for (const gone of ["entryOrder", "exitOnReverse", "retryReverse", "retryReverseBp", "restShadow"]) {
     assert.ok(!app.includes(`data-field="${gone}"`), `no input for the retired ${gone}`);
   }

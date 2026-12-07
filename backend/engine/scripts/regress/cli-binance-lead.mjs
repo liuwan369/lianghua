@@ -136,12 +136,14 @@ try {
     // the would-be-order fields stay empty in a live run.
     run_mode: "live", would_order_nth: null, fair: null, edge: null,
     // 2026-12-07: which detector the signal came from, and a flow signal's net.
-    signal_source: "2bp", net_btc: null, flow_trades: null });
+    signal_source: "2bp", net_btc: null, flow_trades: null, spot_price: null });
   // A flow signal on the very trade that placed the 2 bp order is not that order's signal.
   const flowTwin = { ...second, source: "flow", moveBp: 0, refPrice: second.price, netBtc: 41, flowTrades: 30 };
   const twinLine = leadJournalFields(flowTwin, s.roundAt(flowTwin.receivedAtUnix), false);
   assert.equal(twinLine.signal_source, "flow");
   assert.equal(twinLine.net_btc, 41);
+  assert.equal(leadJournalFields({ ...flowTwin, venue: "binance-spot", spotPrice: 100095 }, s.roundAt(flowTwin.receivedAtUnix), false).spot_price,
+    100095, "a spot-completed flow signal keeps the spot print beside the perp price");
   assert.equal(twinLine.client_order_id, null, "the order belongs to the 2 bp signal, not the flow one on the same trade");
   // Another venue's signal with the same trade id is not the one that placed.
   const twin = lead(START + 23.5, 42, "bybit");

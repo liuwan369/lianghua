@@ -1168,6 +1168,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
           || (signal.venue !== undefined && !(LEAD_SIGNAL_VENUES.includes(signal.venue)
             || (signal.source === "flow" && signal.venue === "binance-spot")))
           || (signal.netBtc !== undefined && !finite(signal.netBtc))
+          || (signal.spotPrice !== undefined && !positive(signal.spotPrice))
           || (signal.line !== undefined && signal.line !== "direct" && signal.line !== "tokyo")) throw new Error("invalid persisted binance-lead stage");
         // A signal saved before venues existed was Bybit's, direct.
         signal.venue ??= "bybit"; signal.line ??= "direct";

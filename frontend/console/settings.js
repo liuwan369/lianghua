@@ -299,11 +299,20 @@
     showErrors({});
   };
   // The source note: red while flow is chosen (it trades real money).
+  // The 2 bp rule's own fields: with flow chosen they only shape the 2 bp
+  // signals that are recorded, so they are greyed (still saved as they are).
+  const TWO_BP_ONLY = ["thresholdBp", "windowMs"];
+  const TWO_BP_ONLY_NOTE = "信号源是成交流：这一项只影响 2bp 的记录，不影响下单";
+  const flowChosen = () => $('[data-field="signalSource"]').value === "flow";
   const sourceNote = () => {
-    const flow = $('[data-field="signalSource"]').value === "flow";
+    const flow = flowChosen();
     const node = $("[data-source-note]");
     node.textContent = flow ? "成交流会用真钱下单，下次启动生效；要东京转发开着（四路 = Bybit、币安合约、OKX、币安现货）" : "2bp 下单";
     node.classList.toggle("bad", flow);
+    for (const key of TWO_BP_ONLY) {
+      $(`[data-field="${key}"]`).disabled = flow;
+      $(`[data-note="${key}"]`).textContent = flow ? TWO_BP_ONLY_NOTE : NOTES[key];
+    }
   };
   $('[data-field="signalSource"]').addEventListener("change", sourceNote);
   const NOTES = Object.fromEntries([...FIELDS, ...ADVANCED].map(([key, , note]) => [key, note]));
@@ -312,7 +321,7 @@
     for (const [key, note] of Object.entries(NOTES)) {
       const node = $(`[data-note="${key}"]`);
       if (!node) continue;
-      node.textContent = errors[key] || note;
+      node.textContent = errors[key] || (TWO_BP_ONLY.includes(key) && flowChosen() ? TWO_BP_ONLY_NOTE : note);
       node.classList.toggle("bad", Boolean(errors[key]));
       $(`[data-field="${key}"]`)?.classList.toggle("invalid", Boolean(errors[key]));
     }

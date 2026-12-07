@@ -62,6 +62,9 @@ export interface LeadSignal {
   source?: "2bp" | "flow";
   netBtc?: number;
   flowTrades?: number;
+  /** A flow signal completed on Binance spot: the spot print (price is the
+   * Binance perp's latest trade). */
+  spotPrice?: number;
 }
 export interface LeadSignalParams {
   windowMs: number;
@@ -184,13 +187,15 @@ export class LeadSignalDetector {
    * this detector would carry them, without counting a signal. A live flow
    * signal (lead-trades.ts leadSignalFeed) is stamped with them, so both
    * sources are judged on the same open line and the same market measures. */
-  measures(t: number): { openPrice?: number; openMean60?: number; signals300?: number; vol300Bp?: number } {
+  measures(t: number): { openPrice?: number; openMean60?: number; signals300?: number; vol300Bp?: number; lastPrice?: number } {
     const openMean60 = leadOpenMean60(g => this.secondPrice(g), Math.floor(t / 300_000) * 300);
     // The round's opening trade price (2026-12-07, for a flow signal judged on
     // openLine "tick"): only for the round this detector is in.
     const openPrice = this.openRoundMs === Math.floor(t / 300_000) * 300_000 ? this.openPrice : undefined;
+    // The latest trade's price (2026-12-07): a flow signal completed on Binance
+    // spot is priced on the perp, the market its open line is measured on.
     return { ...(openPrice !== undefined ? { openPrice } : {}), ...(openMean60 !== undefined ? { openMean60 } : {}),
-      ...this.regime(t, false) };
+      ...(this.lastPrice !== undefined ? { lastPrice: this.lastPrice } : {}), ...this.regime(t, false) };
   }
 
   /** Signals in the 300 s before t (this one not yet counted) and the std of
