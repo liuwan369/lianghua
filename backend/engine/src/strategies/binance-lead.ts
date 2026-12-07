@@ -101,9 +101,16 @@ export interface BinanceLeadConfig {
    * recorded as "custom" beside the fixed FLOW_SETS. minNetBtc >= 15. */
   flowCustomWindowMs: number;
   flowCustomNetBtc: number;
-  /** Place orders on flow signals. Not wired yet (user 2026-12-04: simulate
-   * first); normalize refuses true so it cannot be switched on by accident. */
-  flowLive: boolean;
+  /** Which signal places orders (user 2026-12-07: "直接小额实盘"): "2bp" the
+   * 2 bp rule (every account unless switched), "flow" the taker flow detector
+   * below. The other one is judged by every rule and recorded only, never
+   * placed. Read when the engine starts (the flow detector sits on the feed),
+   * as leadVenues; a change takes effect at the next start. */
+  signalSource: SignalSource;
+  /** The live flow detector (signalSource "flow"): window ms (<= 2000) and net
+   * taker BTC (>= 15) over the four feeds. Read when the engine starts. */
+  flowLiveWindowMs: number;
+  flowLiveNetBtc: number;
   maxQuoteAgeSeconds: number;
   maxQuoteSkewSeconds: number;
   roundBudgetUsd?: number;
@@ -119,7 +126,9 @@ export interface BinanceLeadConfig {
  * the FAK entry, its rest and rest shadow, the exit on a reverse signal, the
  * reverse-only retry). */
 export const RETIRED_CONFIG_KEYS = ["entryOrder", "restShadow", "exitOnReverse", "retryReverse", "retryReverseBp",
-  "edgeSizing"] as const;
+  "edgeSizing", "flowLive"] as const;
+/** The signal that places orders (BinanceLeadConfig.signalSource). */
+export type SignalSource = "2bp" | "flow";
 /** Most retries a round can be configured for. */
 export const RETRY_MAX = 3;
 type LeadEvent = Extract<TradingEvent, { kind: "lead" }>;
@@ -235,7 +244,8 @@ export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze(
   instanceId: "binance-lead", assetId: "btc", revision: "1", shares: 5, thresholdBp: 2, windowMs: 250,
   limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_SIGNAL_VENUES], tokyoRelay: true,
   directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, minEdge: null, minAsk: null,
-  retryMax: 0, retrySameDirNoBand: false, flowShadow: true, flowCustomWindowMs: 300, flowCustomNetBtc: 25, flowLive: false,
+  retryMax: 0, retrySameDirNoBand: false, flowShadow: true, flowCustomWindowMs: 300, flowCustomNetBtc: 25,
+  signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40,
   maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
 /** Every config field; anything else in a saved config (retired settings) is dropped. */
@@ -421,7 +431,8 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
   if (typeof config.retrySameDirNoBand !== "boolean") throw new Error("retrySameDirNoBand must be true or false");
   if (typeof config.flowShadow !== "boolean") throw new Error("flowShadow must be true or false");
   normalizeFlowParams({ windowMs: config.flowCustomWindowMs, minNetBtc: config.flowCustomNetBtc });
-  if (config.flowLive !== false) throw new Error("flowLive is not available yet: flow signals are recorded only");
+  if (config.signalSource !== "2bp" && config.signalSource !== "flow") throw new Error("signalSource must be 2bp or flow");
+  normalizeFlowParams({ windowMs: config.flowLiveWindowMs, minNetBtc: config.flowLiveNetBtc });
   for (const key of ["roundBudgetUsd", "totalBudgetUsd"] as const) {
     if (config[key] !== undefined && !positive(config[key])) throw new Error(`${key} must be positive when supplied`);
   }
@@ -451,10 +462,10 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   private readonly blockNoted = new Set<string>();
   /** Why the latest retry signal was declined, for its lead_signal line only
    * (the round's reason keeps the previous buy's state). Not persisted. */
-  private retryNote?: { venue: string; tradeId: number; text: string };
+  private retryNote?: { source: string; venue: string; tradeId: number; text: string };
   /** Record-only: the latest passing signal's would-be order, for its
    * lead_signal line only, and each round's count of them. Not persisted. */
-  private shadowNote?: { venue: string; tradeId: number; buy: LeadShadowBuy };
+  private shadowNote?: { source: string; venue: string; tradeId: number; buy: LeadShadowBuy };
   private readonly shadowCounts = new Map<string, number>();
   /** Strategy clock of the latest event; updateConfig has no context of its own. */
   private lastNow = 0;
@@ -508,14 +519,16 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     return this.stagesByClient.get(clientOrderId);
   }
   /** Why this retry signal was declined, when it was the latest one judged. */
-  signalNote(event: Pick<LeadEvent, "venue" | "tradeId">): string | undefined {
+  signalNote(event: Pick<LeadEvent, "venue" | "tradeId" | "source">): string | undefined {
     const note = this.retryNote;
-    return note && note.venue === event.venue && note.tradeId === event.tradeId ? note.text : undefined;
+    return note && note.source === (event.source ?? "2bp") && note.venue === event.venue && note.tradeId === event.tradeId
+      ? note.text : undefined;
   }
   /** Record-only: the order this signal would have placed, when it was the latest one judged. */
-  shadowBuy(event: Pick<LeadEvent, "venue" | "tradeId">): Readonly<LeadShadowBuy> | undefined {
+  shadowBuy(event: Pick<LeadEvent, "venue" | "tradeId" | "source">): Readonly<LeadShadowBuy> | undefined {
     const note = this.shadowNote;
-    return note && note.venue === event.venue && note.tradeId === event.tradeId ? note.buy : undefined;
+    return note && note.source === (event.source ?? "2bp") && note.venue === event.venue && note.tradeId === event.tradeId
+      ? note.buy : undefined;
   }
   /** The running round's config without cloning the state. Callers must not mutate it. */
   activeRoundConfig(now: number): Readonly<BinanceLeadConfig> | undefined {
@@ -671,8 +684,13 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       if (event.kind !== "lead") continue;
       const seenAt = event.receivedAtUnix;
       if (!(round.startsAt <= seenAt && seenAt < round.endsAt)) continue;
+      // The signal source (2026-12-07): only the configured detector's signals
+      // place; the other's are judged by every rule and recorded, never sent,
+      // and never take a stage or a retry. A record-only run records them all.
+      const recordThis = this.options.recordOnly === true || (event.source ?? "2bp") !== round.config.signalSource;
       // One position a round: after a buy, only a retry (retryMax) once the
-      // latest buy got nothing.
+      // latest buy got nothing. A recorded-only signal never retries.
+      if (round.stages.length && recordThis) continue;
       if (round.stages.length) {
         const retry = this.decideRetry(round, event, context, knownClients);
         if (retry.changed) changed = true;
@@ -686,14 +704,14 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       }
       const decision = this.decide(round, event, context, knownClients);
       if (!decision) continue;
-      if (this.options.recordOnly) {
+      if (recordThis) {
         // Every rule passed: what would have been sent is recorded, nothing is.
         // No stage, so nothing is reserved, no lead_order is written, and the
         // round's later signals are judged too (as the first buy would be).
         const nth = (this.shadowCounts.get(round.marketId) ?? 0) + 1;
         this.shadowCounts.set(round.marketId, nth);
         const { stage } = decision;
-        this.shadowNote = { venue: event.venue, tradeId: event.tradeId, buy: { direction: stage.direction, tokenId: stage.tokenId,
+        this.shadowNote = { source: event.source ?? "2bp", venue: event.venue, tradeId: event.tradeId, buy: { direction: stage.direction, tokenId: stage.tokenId,
           price: stage.price, shares: stage.shares, askAtSignal: stage.askAtSignal, nth,
           ...(stage.fair !== undefined ? { fair: stage.fair } : {}), ...(stage.edge !== undefined ? { edge: stage.edge } : {}) } };
         round.reason = `只记录：本会买${stage.direction === "UP" ? "涨" : "跌"}，限价 ${stage.price}，${stage.shares} 股（不下单）`;
@@ -835,7 +853,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (context.account.positions.some(position => tokens.has(position.tokenId) && position.shares > EPS)) return { changed: false };
     const nth = round.stages.length;                      // 1 = the first retry
     if (nth > config.retryMax) {
-      if (config.retryMax > 0) this.retryNote = { venue: event.venue, tradeId: event.tradeId,
+      if (config.retryMax > 0) this.retryNote = { source: event.source ?? "2bp", venue: event.venue, tradeId: event.tradeId,
         text: `再试次数已用完（最多 ${config.retryMax} 次），本场不再买` };
       if (round.retryShadow) return { changed: false };
       // Only a signal a retry would really have been sent on (every rule of
@@ -852,7 +870,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     const before = round.reason;
     const decision = this.decide(round, event, context, knownClients, nth);
     if (!decision) {
-      if (round.reason !== before) this.retryNote = { venue: event.venue, tradeId: event.tradeId, text: `第 ${nth} 次再试：${round.reason}` };
+      if (round.reason !== before) this.retryNote = { source: event.source ?? "2bp", venue: event.venue, tradeId: event.tradeId, text: `第 ${nth} 次再试：${round.reason}` };
       round.reason = before; return { changed: false };
     }
     return { changed: true, decision };
@@ -1153,7 +1171,12 @@ export class BinanceLeadStrategy implements StrategyPlugin {
             signal.receivedAtUnix, signal.receivedAtMonoMs].every(finite)
           || (signal.signals300 !== undefined && !finite(signal.signals300))
           || (signal.vol300Bp !== undefined && !finite(signal.vol300Bp))
-          || (signal.venue !== undefined && !LEAD_SIGNAL_VENUES.includes(signal.venue))
+          // A flow signal (2026-12-07) can be completed by a Binance spot trade;
+          // a 2 bp signal is always one of the three perps.
+          || (signal.source !== undefined && signal.source !== "2bp" && signal.source !== "flow")
+          || (signal.venue !== undefined && !(LEAD_SIGNAL_VENUES.includes(signal.venue)
+            || (signal.source === "flow" && signal.venue === "binance-spot")))
+          || (signal.netBtc !== undefined && !finite(signal.netBtc))
           || (signal.line !== undefined && signal.line !== "direct" && signal.line !== "tokyo")) throw new Error("invalid persisted binance-lead stage");
         // A signal saved before venues existed was Bybit's, direct.
         signal.venue ??= "bybit"; signal.line ??= "direct";

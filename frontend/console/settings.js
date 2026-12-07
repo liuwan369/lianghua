@@ -39,7 +39,13 @@
     ["flowCustomWindowMs", "自定义一组：窗口（毫秒）", "在多长时间内把四路吃单量按方向加总；不超过 2000", "10", "number"],
     ["flowCustomNetBtc", "自定义一组：净量（BTC）", "窗口内净买（或净卖）超过这么多算一个信号；不低于 15（更低时 40 天回测由正转负）", "1", "number"],
   ];
-  const FIELDS = [...SIGNAL, ...WHEN, ...HOW, ...RISK, ...FLOW];
+  // Signal source (2026-12-07): which signals place orders. With flow the
+  // taker-flow set below places and 2 bp is recorded only; read once at start.
+  const FLOW_LIVE = [
+    ["flowLiveWindowMs", "成交流下单：窗口（毫秒）", "成交流当信号源时用；不超过 2000", "10", "number"],
+    ["flowLiveNetBtc", "成交流下单：净量（BTC）", "成交流当信号源时用；不低于 15", "1", "number"],
+  ];
+  const FIELDS = [...SIGNAL, ...WHEN, ...HOW, ...RISK, ...FLOW, ...FLOW_LIVE];
   const ADVANCED = [
     ["maxQuoteAgeSeconds", "盘口最大年龄（秒）", "盘口比这个旧就不下单", "0.1", "number"],
     ["maxQuoteSkewSeconds", "两边盘口时间差（秒）", "UP/DOWN 两边盘口时间相差超过这个就不下单", "0.1", "number"],
@@ -52,7 +58,7 @@
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
-    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc", "flowLive", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
+    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"];
 
   // inputs: {<field>: string, openLine, tokyoRelay: bool, leadVenues/directVenues: string[]} -> {config, errors}
@@ -94,6 +100,8 @@
     check("retryMax", (v) => Number.isInteger(v) && v >= 0 && v <= 3, "0–3 的整数");
     check("flowCustomWindowMs", (v) => v > 0 && v <= 2000, "大于 0、不超过 2000 毫秒");
     check("flowCustomNetBtc", (v) => v >= 15, "不低于 15 BTC");
+    check("flowLiveWindowMs", (v) => v > 0 && v <= 2000, "大于 0、不超过 2000 毫秒");
+    check("flowLiveNetBtc", (v) => v >= 15, "不低于 15 BTC");
     const venues = ALL_VENUES.filter((venue) => (inputs.leadVenues || []).includes(venue));
     if (!venues.length) errors.leadVenues = "至少选一家交易所";
     config.leadVenues = venues;
@@ -103,8 +111,7 @@
     config.regimePause = inputs.regimePause === true;
     config.retrySameDirNoBand = inputs.retrySameDirNoBand === true;
     config.flowShadow = inputs.flowShadow === true;
-    // Orders on flow signals are not open yet: always sent off.
-    config.flowLive = false;
+    config.signalSource = inputs.signalSource === "flow" ? "flow" : "2bp";
     const ordered = Object.fromEntries(CONFIG_KEYS.map((key) => [key, config[key]]));
     return { config: ordered, errors };
   };
@@ -128,6 +135,10 @@
     inputs.flowShadow = config?.flowShadow !== false;
     if (inputs.flowCustomWindowMs === "") inputs.flowCustomWindowMs = "300";
     if (inputs.flowCustomNetBtc === "") inputs.flowCustomNetBtc = "25";
+    // An older config has no signal source: 2 bp, the live flow set 0.5 s / 40 BTC.
+    inputs.signalSource = config?.signalSource === "flow" ? "flow" : "2bp";
+    if (inputs.flowLiveWindowMs === "") inputs.flowLiveWindowMs = "500";
+    if (inputs.flowLiveNetBtc === "") inputs.flowLiveNetBtc = "40";
     // An older config has no retryMax: retries off.
     if (inputs.retryMax === "") inputs.retryMax = "0";
     return inputs;
@@ -244,6 +255,9 @@
       <div class="panel-head"><h2>策略参数</h2><span class="panel-meta" data-revision></span></div>
       <div class="group"><h3>开关<small>打勾 = 真的这样交易；不打勾也照样记录，统计页「行情太乱就暂停（模拟）」能看结果</small></h3>
         <div class="switches">${SWITCHES.map(toggle)}</div></div>
+      ${group("信号源", html`
+        <label class="field"><span>用哪个信号下单</span><select data-field="signalSource"><option value="2bp">2bp（涨跌 2 个基点）</option><option value="flow">成交流（四路吃单量）</option></select><small data-source-note></small></label>
+        ${FLOW_LIVE.map(field)}`, "下次启动生效；另一个信号源照样判、照样记，只是不下单")}
       ${group("信号", html`
         <div class="field"><span>信号交易所</span><div class="checks">${ALL_VENUES.map((venue) => html`<label><input type="checkbox" data-venue="${venue}"> ${VENUES[venue]}</label>`)}</div><small data-note="leadVenues">哪几家的合约成交算信号；至少一家</small></div>
         <div class="field"><span>东京转发</span><div class="checks"><label><input type="checkbox" data-field="tokyoRelay"> 开启</label></div><small>同时接东京转发的成交，谁先到用谁</small></div>
@@ -255,12 +269,11 @@
       ${group("风控", RISK.map(field))}
       ${group("成交流信号（四路吃单量）", html`
         <label class="switch"><input type="checkbox" data-field="flowShadow"><span><b>模拟记录</b><small>只记录、不下单：固定 9 组（0.1 秒 10/15/40、0.2 秒 10/15/20/30、0.5 秒 30/40 BTC）加下面这一组，信号源对比页看结果</small></span></label>
-        ${FLOW.map(field)}
-        <div class="field"><span>实盘下单</span><div class="checks"><label><input type="checkbox" disabled> 开启</label></div><small>还没开放：先看对比页的数据，再决定怎么下单。想只收数据不下单，到实盘页点「启动（只记录）」</small></div>`,
+        ${FLOW.map(field)}`,
         "四路 = Bybit、币安合约、OKX、币安现货；单位都是 BTC")}
       <details><summary>高级</summary><div class="form" style="margin-top:10px">${ADVANCED.map(field)}</div></details>
       <div class="form-foot"><button class="btn primary" type="button" data-save>保存并发布</button><button class="btn" type="button" data-reset>恢复已发布的值</button><span class="feedback" data-save-feedback role="status"></span></div>
-      <p class="note">保存后从下一场生效；信号交易所和东京转发下次启动才生效。</p>
+      <p class="note">保存后从下一场生效；信号源、信号交易所和东京转发下次启动才生效。</p>
     </section>
     <section class="panel"><div class="panel-head"><h2>账户（只读）</h2></div><div data-account></div></section>
     <section class="panel"><div class="panel-head"><h2>系统</h2></div><div data-health></div></section>
@@ -279,6 +292,7 @@
     const inputs = {};
     for (const [key] of [...FIELDS, ...ADVANCED]) inputs[key] = $(`[data-field="${key}"]`).value;
     inputs.openLine = $('[data-field="openLine"]').value;
+    inputs.signalSource = $('[data-field="signalSource"]').value;
     inputs.tokyoRelay = $('[data-field="tokyoRelay"]').checked;
     inputs.regimePause = $('[data-field="regimePause"]').checked;
     inputs.retrySameDirNoBand = $('[data-field="retrySameDirNoBand"]').checked;
@@ -291,6 +305,8 @@
     const inputs = inputsFrom(config);
     for (const [key] of [...FIELDS, ...ADVANCED]) $(`[data-field="${key}"]`).value = inputs[key];
     $('[data-field="openLine"]').value = inputs.openLine;
+    $('[data-field="signalSource"]').value = inputs.signalSource;
+    sourceNote();
     $('[data-field="tokyoRelay"]').checked = inputs.tokyoRelay;
     $('[data-field="regimePause"]').checked = inputs.regimePause;
     $('[data-field="retrySameDirNoBand"]').checked = inputs.retrySameDirNoBand;
@@ -300,6 +316,14 @@
     state.dirty = false;
     showErrors({});
   };
+  // The source note: red while flow is chosen (it trades real money).
+  const sourceNote = () => {
+    const flow = $('[data-field="signalSource"]').value === "flow";
+    const node = $("[data-source-note]");
+    node.textContent = flow ? "成交流会用真钱下单，下次启动生效；要东京转发开着" : "2bp 下单；成交流只在对比页记录";
+    node.classList.toggle("bad", flow);
+  };
+  $('[data-field="signalSource"]').addEventListener("change", sourceNote);
   const NOTES = Object.fromEntries([...FIELDS, ...ADVANCED].map(([key, , note]) => [key, note]));
   NOTES.leadVenues = "哪几家的合约成交算信号；至少一家";
   const showErrors = (errors) => {

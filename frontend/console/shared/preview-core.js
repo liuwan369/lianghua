@@ -127,7 +127,8 @@
     tone(value) { const v = num(value); return v === null || Math.abs(v) < 0.005 ? "" : v > 0 ? "up" : "down"; },
   };
 
-  const VENUES = { bybit: "Bybit", binance: "币安合约", okx: "OKX" };
+  // binance-spot: only the taker-flow signal (2026-12-07) can sit on a spot trade.
+  const VENUES = { bybit: "Bybit", binance: "币安合约", okx: "OKX", "binance-spot": "币安现货" };
   const LINES = { direct: "爱尔兰直连", tokyo: "东京转发" };
   const DIRECTIONS = { UP: "涨 UP", DOWN: "跌 DOWN" };
   const ORDER_STATUS = { CREATED: "已创建", SUBMITTING: "提交中", OPEN: "挂单中", PARTIAL: "部分买到", FILLED: "全部买到",

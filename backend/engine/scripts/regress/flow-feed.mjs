@@ -80,6 +80,41 @@ try {
     assert.equal(r.control.stats().venues.okx.tokyo.delivered, 2, "and keeps delivering");
     r.sender.close(); r.control.stop();
   }
+  // 5 signalSource flow (2026-12-07): the live flow detector on the real feed
+  //   emits source "flow" lead events (binance-spot can complete one), with the
+  //   open and regime measures from the venue's 2 bp detector; 2 bp events are
+  //   stamped "2bp". Without the relay a flow source is refused at start.
+  {
+    const relay = { port: 0, host: "127.0.0.1", key, allowedIp: "127.0.0.1" };
+    const liveCfg = { ...config, signalSource: "flow", flowLiveWindowMs: 500, flowLiveNetBtc: 20 };
+    const lead = leadFeedFor(liveCfg, params, "btc", relay);
+    assert.deepEqual(lead.flowOnly, ["binance-spot"], "flow source: spot is taken even without the recorder");
+    assert.equal(lead.flowLive, true);
+    const events = [];
+    const control = lead.feed(e => events.push(e));
+    await control.ready;
+    const sender = createRelaySender({ host: "127.0.0.1", port: control.stats().relay.port, key });
+    assert.ok(await until(() => sender.stats().tcpConnected));
+    const now = Date.now();
+    sender.send({ venue: "binance", id: 5001, price: 80000, tradeTimeMs: now - 30, size: 12, side: "B" }, now - 10);
+    sender.send({ venue: "binance-spot", id: 6001, price: 80001, tradeTimeMs: now - 29, size: 9, side: "B" }, now - 9);
+    assert.ok(await until(() => events.some(e => e.source === "flow")), `a flow event: ${JSON.stringify(events)}`);
+    const f = events.find(e => e.source === "flow");
+    assert.equal(f.kind, "lead");
+    assert.equal(f.venue, "binance-spot", "the trade that completed it");
+    assert.equal(f.direction, "UP");
+    assert.equal(f.netBtc, 21);
+    assert.equal(f.moveBp, 0, "a flow signal has no 2 bp move");
+    assert.equal(f.refPrice, f.price);
+    assert.ok(events.filter(e => e.kind === "lead" && e.source !== "flow").every(e => e.source === "2bp"), "2 bp events are stamped");
+    sender.close(); control.stop();
+    // 2 bp source: no flow detector, no flow events.
+    const plain = leadFeedFor({ ...config, signalSource: "2bp" }, params, "btc", relay);
+    assert.equal(plain.flowLive, false);
+    // Flow source without the relay: refused, never a run that silently cannot trade.
+    assert.throws(() => leadFeedFor(liveCfg, params, "btc", undefined), /Tokyo relay/);
+    assert.throws(() => leadFeedFor({ ...liveCfg, tokyoRelay: false }, params, "btc", relay), /Tokyo relay/);
+  }
   // 4 the journal line of one round.
   {
     const fields = leadFlowRoundFields({ marketId: "0xm", roundId: "1800000000", startsAt: 1_800_000_000, endsAt: 1_800_000_300,

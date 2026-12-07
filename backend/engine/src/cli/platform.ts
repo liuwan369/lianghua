@@ -7,6 +7,7 @@ import { LeadSignalDetector, type AggTrade, type LeadSignal, type LeadSignalPara
 import { leadPerpProducts } from "../live/feeds/btc.js";
 import { leadSignalFeed, readRelayKey, type RelayListenerOptions } from "../live/feeds/lead-trades.js";
 import { FlowResultQueue, FlowShadowRecorder, flowSets, type FlowShadowRound } from "../live/feeds/flow-shadow.js";
+import { FlowSignalDetector } from "../live/feeds/flow-signal.js";
 import { gammaMarketRow } from "../platform/live-settlement.js";
 import type { AssetId, CoreState, HardLimits, LeadVenue, MarketBookSnapshot, MarketInfo, OrderRecord, SettlementResult,
   StrategyAction, TradeFill, TradingEvent, TradingMode } from "../platform/contracts.js";
@@ -124,6 +125,8 @@ export function statusRuntime(input: {
   leadFlow?: unknown;
   /** --record-only: carried on every status line as run_mode. */
   recordOnly?: boolean;
+  /** The signal source the run places on (2026-12-07), read once at start. */
+  signalSource?: "2bp" | "flow" | null;
 }) {
   const { state, strategyStatus, now } = input;
   const currentMarket = currentMarketAt(input.markets, now);
@@ -141,7 +144,7 @@ export function statusRuntime(input: {
       price: stage.signal.price, refPrice: stage.signal.refPrice, moveBp: stage.signal.moveBp,
       openPrice: stage.signal.openPrice, openMean60: stage.signal.openMean60, tradeId: stage.signal.tradeId,
       tradeTimeMs: stage.signal.tradeTimeMs, receivedAtUnix: stage.signal.receivedAtUnix,
-      relayRecvMs: stage.signal.relayRecvMs } });
+      relayRecvMs: stage.signal.relayRecvMs, source: stage.signal.source ?? "2bp", netBtc: stage.signal.netBtc } });
   const enrich = (round: StatusRound) => {
     // The retry shadow goes to the journal, not to the 2 s status line.
     const { isRunning: _running, stages, retryShadow: _shadow, ...rest } = round;
@@ -155,7 +158,7 @@ export function statusRuntime(input: {
     depthSourceAt: side.depthSourceAt, depthExpiresAt: side.depthExpiresAt };
   return { schemaVersion: 1, engine: "platform", execution: strategyStatus ? "strategy" : "observation",
     strategy_id: input.strategyId, status: input.status, mode: input.mode, started_at: input.startedAt,
-    run_mode: input.recordOnly ? "record_only" : "live",
+    run_mode: input.recordOnly ? "record_only" : "live", signal_source: input.signalSource ?? null,
     cash_usd: state?.cashUsd ?? null, positions_count: state?.positions.length ?? null,
     positions: (state?.positions ?? []).map(({ tokenId, shares, costUsd }) => ({ tokenId, shares, costUsd })),
     orders_count: state?.orders.length ?? null,
@@ -686,7 +689,8 @@ export function relayListenerFromEnv(env: NodeJS.ProcessEnv = process.env): Rela
  * venue, each venue on its direct lines and, when given, the relay line.
  * `direct` = the venues given a direct line: directVenues, but only while the
  * relay line runs (without it every venue keeps its direct line). */
-export function leadFeedFor(config: Pick<BinanceLeadConfig, "leadVenues" | "tokyoRelay"> & Partial<Pick<BinanceLeadConfig, "directVenues">>,
+export function leadFeedFor(config: Pick<BinanceLeadConfig, "leadVenues" | "tokyoRelay">
+  & Partial<Pick<BinanceLeadConfig, "directVenues" | "signalSource" | "flowLiveWindowMs" | "flowLiveNetBtc">>,
   params: LeadSignalParams, assetId: AssetId, relay: RelayListenerOptions | undefined,
   /** Sees every delivered trade (the flow recorder). With it, Binance spot is
    * taken from the relay too: a fourth feed for the flow sum only, never a
@@ -698,10 +702,16 @@ export function leadFeedFor(config: Pick<BinanceLeadConfig, "leadVenues" | "toky
   const relayLine = config.tokyoRelay ? relay : undefined;
   const chosen = config.directVenues;
   const direct = relayLine && chosen ? config.leadVenues.filter(venue => chosen.includes(venue)) : [...config.leadVenues];
-  const flowOnly: LeadVenue[] = tap && relayLine ? ["binance-spot"] : [];
-  return { detectors, products, relay: relayLine !== undefined, direct, flowOnly,
+  // signalSource "flow" (2026-12-07): the live flow detector over the four
+  // feeds. Binance spot and two of the perps arrive only by the Tokyo relay, so
+  // a flow run without it is refused at start rather than left trading on Bybit alone.
+  const flowLive = config.signalSource === "flow";
+  if (flowLive && !relayLine) throw new CliInputError("signalSource flow needs the Tokyo relay (tokyoRelay and PM_RELAY_KEY_FILE)");
+  const flow = flowLive ? new FlowSignalDetector({ windowMs: config.flowLiveWindowMs ?? 500, minNetBtc: config.flowLiveNetBtc ?? 40 }) : undefined;
+  const flowOnly: LeadVenue[] = (tap || flowLive) && relayLine ? ["binance-spot"] : [];
+  return { detectors, products, relay: relayLine !== undefined, direct, flowOnly, flowLive,
     ...leadSignalFeed(detectors, { venues: config.leadVenues, directVenues: direct, products, flowOnlyVenues: flowOnly,
-      ...(relayLine ? { relay: relayLine } : {}) }, tap) };
+      ...(relayLine ? { relay: relayLine } : {}) }, tap, flow) };
 }
 
 export const leadSignalParams = (config: Pick<BinanceLeadConfig, "windowMs" | "thresholdBp" | "fromSec" | "toSec">): LeadSignalParams =>
@@ -718,7 +728,10 @@ export function leadJournalFields(event: Extract<TradingEvent, { kind: "lead" }>
   stopping: boolean, note?: string,
   /** Record-only: the order this signal would have placed (shadowBuy). */
   shadow?: Readonly<LeadShadowBuy>, recordOnly = false): Record<string, unknown> {
-  const placed = round?.stages.find(stage => stage.signal.tradeId === event.tradeId && stage.signal.venue === event.venue);
+  // (source, venue, tradeId) is a signal: one trade can complete a 2 bp and a flow signal.
+  const source = event.source ?? "2bp";
+  const placed = round?.stages.find(stage => stage.signal.tradeId === event.tradeId && stage.signal.venue === event.venue
+    && (stage.signal.source ?? "2bp") === source);
   const would = !stopping && !placed && round ? shadow : undefined;
   return { asset_id: event.assetId, direction: event.direction, price: event.price, ref_price: event.refPrice,
     move_bp: event.moveBp, open_price: event.openPrice ?? null, open_mean60: event.openMean60 ?? null,
@@ -733,7 +746,8 @@ export function leadJournalFields(event: Extract<TradingEvent, { kind: "lead" }>
     limit_price: placed?.price ?? would?.price ?? null, ask_at_signal: placed?.askAtSignal ?? would?.askAtSignal ?? null,
     shares: placed?.shares ?? would?.shares ?? null,
     run_mode: recordOnly ? "record_only" : "live", would_order_nth: would?.nth ?? null,
-    fair: would?.fair ?? null, edge: would?.edge ?? null };
+    fair: would?.fair ?? null, edge: would?.edge ?? null,
+    signal_source: source, net_btc: event.netBtc ?? null, flow_trades: event.flowTrades ?? null };
 }
 
 /** The CLI's own record-only guard (user 2026-12-05), between the strategy and
@@ -808,6 +822,7 @@ export function leadOrderFields(round: Readonly<LeadRound> | undefined, stage: R
     status: stage?.status === "ABANDONED" ? "ABANDONED" : order?.status ?? stage?.status ?? null,
     venue_status: order?.venueStatus ?? null, error: safeErrorMessage(order?.error ?? stage?.error) ?? null,
     venue: signal?.venue ?? null, line: signal?.line ?? null, relay_recv_ms: signal?.relayRecvMs ?? null,
+    signal_source: signal ? signal.source ?? "2bp" : null, net_btc: signal?.netBtc ?? null,
     trade_id: signal && signal.tradeTimeMs > 0 ? signal.tradeId : null, trade_time_ms: tradeTimeMs, signal_recv_ms: signalRecvMs,
     move_bp: signal && signal.tradeTimeMs > 0 ? signal.moveBp : null, signal_price: signal && signal.price > 0 ? signal.price : null,
     open_line: config?.openLine ?? null, open_value: open ?? null, band_bp: bandBp,
@@ -1187,6 +1202,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       leadVenues: leadFeed ? Object.keys(leadFeed.detectors) : null,
       leadRelay: leadFeed ? leadFeed.relay : null, leadDirect: leadFeed ? leadFeed.direct : null,
       leadLines: leadFeed?.stats() ?? null,
+      signalSource: leadFeed ? (leadFeed.flowLive ? "flow" : "2bp") : null,
       leadFlow: flowRecorder ? { ...flowRecorder.stats(), flowOnly: leadFeed?.flowOnly ?? [],
         awaitingResult: flowResultQueue?.size ?? 0, linesSkipped: flowLinesSkipped } : null,
       recordOnly: options.recordOnly });
@@ -1297,7 +1313,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         if (!journal) return;
         const fields = { ...leadJournalFields(event, lead.roundAt(event.receivedAtUnix), stopping, lead.signalNote(event),
           lead.shadowBuy(event), options.recordOnly), engine_ts: Date.now() / 1000 };
-        setImmediate(() => journal?.write("lead_signal", fields, `lead:${JSON.stringify([event.assetId, event.venue, event.tradeId])}`));
+        setImmediate(() => journal?.write("lead_signal", fields, `lead:${JSON.stringify((event.source ?? "2bp") === "2bp" ? [event.assetId, event.venue, event.tradeId]
+          : [event.assetId, event.source, event.venue, event.tradeId])}`));
       };
       const orderLog = leadOrders = createLeadOrderLog(clientOrderId => lead.stageFor(clientOrderId),
         (fields, eventId) => journal?.write("lead_order", { ...fields, engine_ts: Date.now() / 1000 }, eventId));

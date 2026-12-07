@@ -733,6 +733,8 @@ def _modern_runtime(status: dict) -> dict:
             "recordOnly": _record_only(runtime, status, process_running),
             "recordOnlyMismatch": (runtime.get("run_mode") in ("record_only", "live") and process_running is True
                                    and (runtime.get("run_mode") == "record_only") != (status.get("record_only") is True)),
+            # The signal source the run places on (2026-12-07), fixed at start.
+            "signalSource": runtime.get("signal_source") if runtime.get("signal_source") in ("2bp", "flow") else None,
             "leadFeedHealthy": runtime.get("lead_feed_healthy") if isinstance(runtime.get("lead_feed_healthy"), bool) else None,
             # The running feed's venues and lines, fixed when the engine started.
             "leadVenues": runtime.get("lead_venues"),

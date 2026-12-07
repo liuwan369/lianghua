@@ -97,6 +97,15 @@ const sources = text(parts.sources);
 assert.ok(sources.includes("Bybit 东京转发 30 22 73.3% 15 71.4% +$9.10"), sources);
 assert.ok(sources.includes("币安合约 爱尔兰直连 30 19 63.3% 10 52.6% -$0.75"), sources);
 assert.ok(sources.includes("Bybit：东京先到 61.0%，平均早 7 ms"), sources);
+// Signal source (2026-12-07): a flow row is tagged and may sit on Binance spot;
+// a 2 bp row (and every older one) is not.
+{
+  const mixed = text(S.renderAll({ ...fixture, by_source: { rows: [
+    { signal_source: "flow", venue: "binance-spot", line: "tokyo", orders: 4, filled: 2, fill_rate: 0.5, won: 1, win_rate: 0.5, pnl_usd: 0.4 },
+    { signal_source: "2bp", venue: "okx", line: "tokyo", orders: 3, filled: 1, fill_rate: 1 / 3, won: 1, win_rate: 1, pnl_usd: 1 }], lines: [] } }).sources);
+  assert.ok(mixed.includes("成交流 币安现货 东京转发 4 2 50.0%"), mixed);
+  assert.ok(mixed.includes("2bp OKX 东京转发 3 1"), mixed);
+}
 
 // --- skips ---
 const skips = text(parts.skips);

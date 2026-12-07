@@ -117,6 +117,17 @@ for (const [reason, words] of [["daily loss limit", "今天已止损"], ["daily 
   assert.ok(text(page.node("[data-run-meta]").textContent).includes("明天"), "it says when trading comes back");
   Object.assign(REPLIES, saved);
 }
+// The running signal source (2026-12-07) is in the header; an older engine's
+// status line has none and the header says nothing about it.
+for (const [source, words] of [["flow", "信号源 成交流"], ["2bp", "信号源 2bp"], [undefined, null]]) {
+  const saved = JSON.parse(JSON.stringify(REPLIES));
+  REPLIES["/api/runtime/status"].signalSource = source;
+  const page = boot("live.js");
+  await wait(50);
+  const head = text(page.node("[data-header-side]").innerHTML);
+  assert.ok(words ? head.includes(words) : !head.includes("信号源"), `${source}: ${head}`);
+  Object.assign(REPLIES, saved);
+}
 // Another halt (an order to reconcile): stopped buying too, with its own label.
 {
   const saved = JSON.parse(JSON.stringify(REPLIES));

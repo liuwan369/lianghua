@@ -433,7 +433,15 @@ export type TradingEvent =
       venue: LeadVenue; line: LeadLine;
       /** Tokyo relay receive time (ms) when line is "tokyo". */
       relayRecvMs?: number;
-      tradeId: number; tradeTimeMs: number; receivedAtUnix: number; receivedAtMonoMs: number }
+      tradeId: number; tradeTimeMs: number; receivedAtUnix: number; receivedAtMonoMs: number;
+      /** Which detector fired (2026-12-07): "2bp" the per-venue 2 bp rule,
+       * "flow" the live taker-flow detector over all four feeds (venue is the
+       * feed of the trade that completed it, binance-spot possible; it has no
+       * 2 bp move: moveBp 0, refPrice = price). Absent = "2bp". (source, venue,
+       * tradeId) identifies a signal: one trade can complete both. */
+      source?: "2bp" | "flow";
+      /** Flow only: the window's net taker BTC (signed) and its trade count. */
+      netBtc?: number; flowTrades?: number }
   | { kind: "fill"; fill: TradeFill; marketId?: string; roundId?: string; assetId?: AssetId }
   | { kind: "order"; order: OrderRecord; marketId?: string; roundId?: string; assetId?: AssetId }
   | { kind: "account"; snapshot: AccountSnapshot }

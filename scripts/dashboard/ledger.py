@@ -146,7 +146,8 @@ CREATE TABLE IF NOT EXISTS lead_retry_shadows (
 CREATE INDEX IF NOT EXISTS settlement_market_id ON settlement_details(market_id);
 CREATE TABLE IF NOT EXISTS lead_signals (
  run_id TEXT NOT NULL REFERENCES runs(run_id), byte_offset INTEGER NOT NULL, received_at REAL NOT NULL,
- outcome TEXT, bucket TEXT, PRIMARY KEY(run_id,byte_offset)
+ outcome TEXT, bucket TEXT, signal_source TEXT,
+ PRIMARY KEY(run_id,byte_offset)
 );
 CREATE INDEX IF NOT EXISTS lead_signal_time ON lead_signals(run_id,received_at);
 CREATE TABLE IF NOT EXISTS data_version (id INTEGER PRIMARY KEY CHECK (id=1), version INTEGER NOT NULL);
@@ -504,12 +505,13 @@ def _strategy_projection(value):
         if not isinstance(source, dict):
             return None
         result = {key: _number(source.get(key)) for key in (
-            "price", "refPrice", "moveBp", "openPrice", "openMean60", "tradeTimeMs", "receivedAtUnix", "relayRecvMs")}
+            "price", "refPrice", "moveBp", "openPrice", "openMean60", "tradeTimeMs", "receivedAtUnix", "relayRecvMs", "netBtc")}
         trade_id = source.get("tradeId")
         result["tradeId"] = _text(trade_id) if isinstance(trade_id, str) else _number(trade_id)
         result["direction"] = source.get("direction") if source.get("direction") in ("UP", "DOWN") else None
-        result["venue"] = source.get("venue") if source.get("venue") in LEAD_VENUES else None
+        result["venue"] = source.get("venue") if source.get("venue") in LEAD_VENUES + FLOW_ONLY_VENUES else None
         result["line"] = source.get("line") if source.get("line") in LEAD_LINES else None
+        result["source"] = "flow" if source.get("source") == "flow" else "2bp"
         return result
     def round_view(source):
         if not isinstance(source, dict):
@@ -768,7 +770,10 @@ def _projection(record):
         result["direction"] = result["side"]
         trade_id = record.get("trade_id")
         result["trade_id"] = _text(trade_id) if isinstance(trade_id, str) else _number(trade_id)
-        result["venue"] = record.get("venue") if record.get("venue") in LEAD_VENUES else None
+        result["venue"] = record.get("venue") if record.get("venue") in LEAD_VENUES + FLOW_ONLY_VENUES else None
+        # 2026-12-07: "2bp" or "flow" (the detector the signal came from); older lines are 2 bp.
+        result["signal_source"] = "flow" if record.get("signal_source") == "flow" else "2bp"
+        result["net_btc"] = _number(record.get("net_btc"))
         result["line"] = record.get("line") if record.get("line") in LEAD_LINES else None
         result["outcome"] = record.get("outcome") if record.get("outcome") in LEAD_OUTCOMES else None
         result["reason"] = _text(record.get("reason"))
@@ -830,7 +835,10 @@ def _projection(record):
         result["direction"] = record.get("direction") if record.get("direction") in ("UP", "DOWN") else None
         result["side"] = result["direction"]
         result["status"] = record.get("status") if record.get("status") in LEAD_ORDER_STATUSES else None
-        result["venue"] = record.get("venue") if record.get("venue") in LEAD_VENUES else None
+        result["venue"] = record.get("venue") if record.get("venue") in LEAD_VENUES + FLOW_ONLY_VENUES else None
+        # 2026-12-07: "2bp" or "flow" (the detector the signal came from); older lines are 2 bp.
+        result["signal_source"] = "flow" if record.get("signal_source") == "flow" else "2bp"
+        result["net_btc"] = _number(record.get("net_btc"))
         result["line"] = record.get("line") if record.get("line") in LEAD_LINES else None
         # The round's first buy ("gtc"), or a retry after a miss ("retry",
         # retry_n its place). Before 2026-11-30 also the FAK, its rest order and
@@ -1046,6 +1054,7 @@ def _round_attempt(selected):
             "error": stage.get("error"), "createdAt": stage.get("createdAt"),
             "moveBp": signal.get("moveBp"), "signalPrice": signal.get("price"), "refPrice": signal.get("refPrice"),
             "venue": signal.get("venue"), "line": signal.get("line"),
+            "signalSource": signal.get("source"), "netBtc": signal.get("netBtc"),
             "signalAt": signal.get("receivedAtUnix")}
 
 
@@ -1092,6 +1101,9 @@ class Ledger:
                     db.execute("ALTER TABLE runs ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'live'")
                 # 2026-12-05: the delay a flow row's ask_after was sampled at
                 # (900 ms from then; NULL = the 600 ms of the rows before).
+                # 2026-12-07: which detector a lead signal came from (NULL = 2 bp, older lines).
+                if "signal_source" not in {row[1] for row in db.execute("PRAGMA table_info(lead_signals)")}:
+                    db.execute("ALTER TABLE lead_signals ADD COLUMN signal_source TEXT")
                 flow_columns = {row[1] for row in db.execute("PRAGMA table_info(flow_signals)")}
                 if "ask_after_ms" not in flow_columns:
                     db.execute("ALTER TABLE flow_signals ADD COLUMN ask_after_ms REAL")
@@ -1247,9 +1259,9 @@ class Ledger:
                         db.execute("UPDATE runs SET event_count=MAX(0,event_count-?) WHERE run_id=?", (row["n"], row["run_id"]))
                     db.execute("DELETE FROM events WHERE kind='platform_status'")
                     db.execute("DELETE FROM kind_counts WHERE kind='platform_status'")
-                    db.executemany("INSERT OR IGNORE INTO lead_signals VALUES(?,?,?,?,?)", (
+                    db.executemany("INSERT OR IGNORE INTO lead_signals VALUES(?,?,?,?,?,?)", (
                         (row["run_id"], row["byte_offset"], _signal_time(signal), signal.get("outcome"),
-                         _signal_bucket(signal))
+                         _signal_bucket(signal), signal.get("signal_source"))
                         for row in db.execute("SELECT run_id,byte_offset,payload FROM events "
                                               "WHERE kind='lead_signal'").fetchall()
                         for signal in (json.loads(row["payload"]),)))
@@ -1970,9 +1982,9 @@ class Ledger:
                     self._accumulate(db, run_id, projected)
                     self._bump_version(db)
                     if kind == "lead_signal":
-                        db.execute("INSERT OR IGNORE INTO lead_signals VALUES(?,?,?,?,?)",
+                        db.execute("INSERT OR IGNORE INTO lead_signals VALUES(?,?,?,?,?,?)",
                                    (run_id, record_offset, _signal_time(projected), projected.get("outcome"),
-                                    _signal_bucket(projected)))
+                                    _signal_bucket(projected), projected.get("signal_source")))
                 new_offset = offset + cursor
                 for metric in latency_metrics:
                     db.execute("""DELETE FROM latency_samples WHERE run_id=? AND byte_offset IN
@@ -2524,7 +2536,8 @@ class Ledger:
             runtime["lead_signals"] = [
                 {key: signal.get(key) for key in ("trade_id", "venue", "line", "direction", "move_bp", "received_at",
                                                   "round_id", "market_id", "outcome", "reason", "limit_price",
-                                                  "ask_at_signal", "order_shares", "would_order_nth", "edge", "run_mode")}
+                                                  "ask_at_signal", "order_shares", "would_order_nth", "edge", "run_mode",
+                                                  "signal_source", "net_btc")}
                 for signal in self.events(run_id, limit=LEAD_SIGNALS_KEPT, kinds=["lead_signal"])["events"]]
         events = self.events(run_id, limit=20)["events"]
         for event in events:
@@ -3183,8 +3196,16 @@ class Ledger:
         # call with 9k signals (2026-11-14).
         signals = in_window = 0
         skips = {bucket: 0 for bucket in SKIP_BUCKETS}
-        for row in db.execute(f"SELECT outcome,bucket,COUNT(*) AS n FROM lead_signals "
-                              f"WHERE run_id IN ({marks}){period} GROUP BY outcome,bucket", args):
+        # The signals of the source each run traded on (2026-12-07): a flow run
+        # also records every 2 bp signal as a would-be buy, which would swell the
+        # funnel. Flow signals exist only in a run trading on flow (a 2 bp run
+        # has no flow detector), so any flow signal makes the run's source flow.
+        traded = {row[0]: "flow" for row in db.execute(
+            f"SELECT DISTINCT run_id FROM lead_signals WHERE run_id IN ({marks}) AND signal_source='flow'", list(run_ids))}
+        for row in db.execute(f"SELECT run_id,outcome,bucket,COALESCE(signal_source,'2bp') AS source,COUNT(*) AS n "
+                              f"FROM lead_signals WHERE run_id IN ({marks}){period} GROUP BY run_id,outcome,bucket,source", args):
+            if row["source"] != traded.get(row["run_id"], "2bp"):
+                continue
             signals += row["n"]
             if row["outcome"] != "no_round":
                 in_window += row["n"]
@@ -3342,15 +3363,16 @@ class Ledger:
             values = sorted(o[field] for o in orders if o.get(field) is not None)
             latency[field] = {"n": len(values), "p50": _quantile(values, 0.5), "p90": _quantile(values, 0.9)}
 
+        # By signal source (2026-12-07: 2bp or flow), venue and line.
         groups = {}
         for order in orders:
-            groups.setdefault((order.get("venue"), order.get("line")), []).append(order)
+            groups.setdefault((order.get("signal_source") or "2bp", order.get("venue"), order.get("line")), []).append(order)
         rows = []
-        for (venue, line), items in sorted(groups.items(), key=lambda item: (str(item[0][0]), str(item[0][1]))):
+        for (source, venue, line), items in sorted(groups.items(), key=lambda item: tuple(str(k) for k in item[0])):
             got = [o for o in items if (o.get("filled_shares") or 0) > EPS_SHARES]
             done = [o for o in got if o["outcome"] in ("won", "lost")]
             wins = sum(1 for o in done if o["outcome"] == "won")
-            rows.append({"venue": venue, "line": line, "orders": len(items), "filled": len(got),
+            rows.append({"signal_source": source, "venue": venue, "line": line, "orders": len(items), "filled": len(got),
                          "fill_rate": _ratio(len(got), len(items)), "settled": len(done), "won": wins,
                          "win_rate": _ratio(wins, len(done)), "pnl_usd": _sum(pnl_of(o)[0] for o in done)})
         lines = []

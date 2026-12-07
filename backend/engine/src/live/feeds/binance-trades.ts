@@ -57,6 +57,11 @@ export interface LeadSignal {
   tradeTimeMs: number;
   receivedAtUnix: number;
   receivedAtMonoMs: number;
+  /** "2bp" this detector; "flow" the live taker-flow detector (lead-trades.ts
+   * leadSignalFeed, 2026-12-07), with its net taker BTC and trade count. */
+  source?: "2bp" | "flow";
+  netBtc?: number;
+  flowTrades?: number;
 }
 export interface LeadSignalParams {
   windowMs: number;
@@ -179,9 +184,13 @@ export class LeadSignalDetector {
    * this detector would carry them, without counting a signal. The flow
    * recorder stamps its signals with them, so both sources are judged on the
    * same open line and the same market measures. */
-  measures(t: number): { openMean60?: number; signals300?: number; vol300Bp?: number } {
+  measures(t: number): { openPrice?: number; openMean60?: number; signals300?: number; vol300Bp?: number } {
     const openMean60 = leadOpenMean60(g => this.secondPrice(g), Math.floor(t / 300_000) * 300);
-    return { ...(openMean60 !== undefined ? { openMean60 } : {}), ...this.regime(t, false) };
+    // The round's opening trade price (2026-12-07, for a flow signal judged on
+    // openLine "tick"): only for the round this detector is in.
+    const openPrice = this.openRoundMs === Math.floor(t / 300_000) * 300_000 ? this.openPrice : undefined;
+    return { ...(openPrice !== undefined ? { openPrice } : {}), ...(openMean60 !== undefined ? { openMean60 } : {}),
+      ...this.regime(t, false) };
   }
 
   /** Signals in the 300 s before t (this one not yet counted) and the std of

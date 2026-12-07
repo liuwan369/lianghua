@@ -30,7 +30,9 @@
   const detail = (o) => {
     const items = [
       ["订单号", o.order_id || "--"], ["客户端编号", o.client_order_id || "--"], ["状态", `${ORDER_STATUS[o.status] || o.status || "--"}${o.venue_status ? ` · 交易所 ${o.venue_status}` : ""}`],
-      ["成交均价", fmt.price(o.avg_fill_price)], ["手续费", fmt.usd(o.fee_usd)], ["信号涨跌", fmt.bp(o.move_bp)],
+      ["成交均价", fmt.price(o.avg_fill_price)], ["手续费", fmt.usd(o.fee_usd)],
+      // A flow signal (2026-12-07) has a net taker size where 2 bp has a move.
+      ...(o.signal_source === "flow" ? [["信号源", "成交流"], ["净吃单", `${fmt.shares(o.net_btc)} BTC`]] : [["信号源", "2bp"], ["信号涨跌", fmt.bp(o.move_bp)]]),
       ["信号价", fmt.btc(o.signal_price)], ["开盘线", `${o.open_line === "mean60" ? "开盘前 60 秒均价" : o.open_line === "tick" ? "开盘那一笔" : "--"} ${fmt.btc(o.open_value)}`],
       ["离开盘线", fmt.bp(o.band_bp)], ["开盘后", num(o.sec_since_open) === null ? "--" : `${o.sec_since_open.toFixed(1)} 秒`],
       ["交易所成交", stamp(o.trade_time_ms)], ["东京转发收到", stamp(o.relay_recv_ms)], ["爱尔兰收到", stamp(o.signal_recv_ms)],
@@ -105,7 +107,7 @@
       const tag = main.stage === "retry" ? html`<span class="tag">${retryName(main)}</span> ` : main.stage === "gtc" ? html`<span class="tag">限价单</span> `
         : r.rest ? html`<span class="tag">吃单 + 挂单补单</span> ` : "";
       return html`<tr class="row-click" data-key="${r.key}"><td class="num">${fmt.dateTime(main.recv_ts)}</td><td class="num">${fmt.hm(main.round_start)}</td>
-        <td class="l">${tag}${VENUES[main.venue] || main.venue || "--"} · ${LINES[main.line] || main.line || "--"}</td>
+        <td class="l">${main.signal_source === "flow" ? html`<span class="tag">成交流</span> ` : ""}${tag}${VENUES[main.venue] || main.venue || "--"} · ${LINES[main.line] || main.line || "--"}</td>
         <td class="l ${main.direction === "UP" ? "up" : "down"}">${DIRECTIONS[main.direction] || main.direction || "--"}</td>
         <td class="num">${fmt.price(main.ask_at_signal)}</td><td class="num">${fmt.price(main.limit_price)}</td>
         <td class="num">${fmt.shares(got)} / ${fmt.shares(main.shares)}${other.length ? html`<br><small class="warn">${other.some((o) => o.direction !== main.direction) ? "两边都有" : "另一单也买到"}：${other.map((o) => `${DIRECTIONS[o.direction]?.split(" ")[0] || ""} ${fmt.shares(o.filled_shares)} 股`).join("，")}</small>` : ""}</td>

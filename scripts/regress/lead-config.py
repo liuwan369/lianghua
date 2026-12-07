@@ -147,7 +147,8 @@ for just in JUST_RETIRED:
 ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
          "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
          "retryMax", "retrySameDirNoBand", "minAsk",
-         "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc", "flowLive")
+         "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc",
+         "signalSource", "flowLiveWindowMs", "flowLiveNetBtc")
 for missing in defaults:
     if missing in ADDED:
         continue                     # added after a revision was published: backfilled, below
@@ -167,19 +168,28 @@ for field in ("retrySameDirNoBand",):
     assert rejected({**defaults, field: "on"}), field
     assert rejected({**defaults, field: 1}), field
 # Taker-flow signal (2026-12-04): recorded only; the same bounds as the engine.
-assert defaults["flowShadow"] is True and defaults["flowLive"] is False
+assert defaults["flowShadow"] is True and "flowLive" not in defaults
+# The signal source (2026-12-07): 2 bp by default; flow places with its own detector.
+assert (defaults["signalSource"], defaults["flowLiveWindowMs"], defaults["flowLiveNetBtc"]) == ("2bp", 500, 40)
+assert validate_config({**defaults, "signalSource": "flow"})["signalSource"] == "flow"
+assert rejected({**defaults, "signalSource": "bybit"})
+assert rejected({**defaults, "flowLiveNetBtc": 14.9}), "under 15 BTC"
+assert rejected({**defaults, "flowLiveWindowMs": 2001}), "over 2 s"
+# flowLive is just retired: a draft from a page opened before the deploy publishes, without it.
+assert "flowLive" not in validate_config({**defaults, "flowLive": False}), "a sent flowLive is dropped"
 assert validate_config({**defaults, "flowCustomNetBtc": 15})["flowCustomNetBtc"] == 15, "15 is the floor"
 assert rejected({**defaults, "flowCustomNetBtc": 14.9}), "under 15 BTC"
 assert rejected({**defaults, "flowCustomWindowMs": 0}), "a 0 ms window"
 assert rejected({**defaults, "flowCustomWindowMs": 2001}), "over 2 s"
 assert validate_config({**defaults, "flowCustomWindowMs": 2000})["flowCustomWindowMs"] == 2000
-assert rejected({**defaults, "flowLive": True}), "live is not open yet"
 assert rejected({**defaults, "flowShadow": "on"})
 assert validate_config({**defaults, "flowShadow": False})["flowShadow"] is False
 # The console and the engine agree on every flow value (accept and reject alike).
 flow_cases = ([("flowCustomNetBtc", v) for v in (14.99, 15, 25, 1000)]
               + [("flowCustomWindowMs", v) for v in (0, 0.5, 300, 2000, 2001)]
-              + [("flowLive", v) for v in (False, True)] + [("flowShadow", v) for v in (True, False)])
+              + [("flowLiveNetBtc", v) for v in (14.99, 15, 40, 1000)]
+              + [("flowLiveWindowMs", v) for v in (0, 0.5, 500, 2000, 2001)]
+              + [("signalSource", v) for v in ("2bp", "flow", "bybit", None)] + [("flowShadow", v) for v in (True, False)])
 engine_says = engine(
     "const { normalizeBinanceLeadConfig } = await load('strategies/binance-lead.js');\n"
     "console.log(JSON.stringify(payload.map(([k, v]) => { try { normalizeBinanceLeadConfig({ [k]: v }); return true; }"

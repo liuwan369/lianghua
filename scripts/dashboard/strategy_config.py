@@ -29,7 +29,8 @@ def default_config() -> dict:
             "fromSec": 15, "toSec": 265, "maxAsk": 0.8, "leadVenues": list(LEAD_VENUES), "tokyoRelay": True,
             "directVenues": list(LEAD_VENUES), "openBandBp": 0, "openLine": "tick", "restAfterMissSec": 5, "regimePause": False,
             "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False,
-            "flowShadow": True, "flowCustomWindowMs": 300, "flowCustomNetBtc": 25, "flowLive": False,
+            "flowShadow": True, "flowCustomWindowMs": 300, "flowCustomNetBtc": 25,
+            "signalSource": "2bp", "flowLiveWindowMs": 500, "flowLiveNetBtc": 40,
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
             "ratchetStepUsd": None, "ratchetLiftUsd": None,
@@ -45,7 +46,8 @@ RETRY_MAX = 3
 ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
                 "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
                 "retryMax", "retrySameDirNoBand", "minAsk",
-                "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc", "flowLive")
+                "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc",
+                "signalSource", "flowLiveWindowMs", "flowLiveNetBtc")
 # binance-lead.ts / flow-signal.ts: the flow detector's bounds.
 FLOW_MIN_NET_BTC = 15
 FLOW_MAX_WINDOW_MS = 2000
@@ -62,10 +64,12 @@ RETIRED_FIELDS = ("makerHoldSec", "leadSource", "midEdge", "midShares", "highEdg
                   # 2026-12-04: size by edge (live 1423 filled orders made +240
                   # against +308 at the configured size, worse on all three
                   # accounts). The flow signal replaces the idea with traded size.
-                  "edgeSizing")
+                  "edgeSizing",
+                  # 2026-12-07: the always-off flow switch, replaced by signalSource.
+                  "flowLive")
 # Removed in the build being deployed: dropped from a submitted draft instead of
 # refused, so a browser page from before the deploy can still publish.
-JUST_RETIRED = ("edgeSizing",)
+JUST_RETIRED = ("edgeSizing", "flowLive")
 
 
 def _stored(config):
@@ -162,8 +166,12 @@ def validate_config(config: dict) -> dict:
     within("flowCustomWindowMs", "成交流自定义窗口", 0, FLOW_MAX_WINDOW_MS, low_open=True)
     if number("flowCustomNetBtc", "成交流自定义净量") < FLOW_MIN_NET_BTC:
         raise ConfigValidationError(f"成交流自定义净量不能低于 {FLOW_MIN_NET_BTC} BTC（更低时 40 天回测由正转负）")
-    if result["flowLive"] is not False:
-        raise ConfigValidationError("成交流实盘下单还没有开放，先模拟")
+    # The signal that places orders (2026-12-07): 2bp, or the taker flow.
+    if result["signalSource"] not in ("2bp", "flow"):
+        raise ConfigValidationError("信号源只能是 2bp 或成交流")
+    within("flowLiveWindowMs", "成交流下单窗口", 0, FLOW_MAX_WINDOW_MS, low_open=True)
+    if number("flowLiveNetBtc", "成交流下单净量") < FLOW_MIN_NET_BTC:
+        raise ConfigValidationError(f"成交流下单净量不能低于 {FLOW_MIN_NET_BTC} BTC（更低时 40 天回测由正转负）")
     for key, label in (("maxQuoteAgeSeconds", "盘口最大年龄"), ("maxQuoteSkewSeconds", "盘口两边时间差")):
         if number(key, label) <= 0:
             raise ConfigValidationError(f"{label}必须是正数")

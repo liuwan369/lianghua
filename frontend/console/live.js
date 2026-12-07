@@ -52,12 +52,20 @@
     ? { action: "start", requestId: uuid(), revision, recordOnly: true }
     : { action, requestId: uuid(), revision });
   // Several accounts share the console: the dialog names the one being started or stopped.
+  // The signal source a start runs on (2026-12-07); an older config is 2 bp.
+  const sourceText = (config) => config?.signalSource === "flow"
+    ? `成交流（${Number(config.flowLiveWindowMs) / 1000} 秒内净吃单 ${config.flowLiveNetBtc} BTC）`
+    : "2bp";
   const confirmText = (action, revision, config, account = P.accountLabel()) => {
     const who = account ? ` ${account} ` : "";
     return action === "start"
-      ? `确认启动${who}实盘交易？\n\n这是真钱。引擎会按已发布的参数 r${revision} 自动下单：每场最多一笔，每笔 ${config?.shares ?? "?"} 股。中途启动会等下一场开始。`
+      ? `确认启动${who}实盘交易？\n\n这是真钱。引擎会按已发布的参数 r${revision} 自动下单：每场最多一笔，每笔 ${config?.shares ?? "?"} 股。中途启动会等下一场开始。
+
+信号源：${sourceText(config)}。`
       : action === "start-record"
-        ? `确认启动${who}只记录运行？\n\n不会下任何单，一分钱都不花。引擎只接行情，按已发布的参数 r${revision} 把每个信号「本来会不会买、买哪边、限价多少」记下来，「信号对比」页照常出数。\n\n这次运行不结算：上一次没领的奖金要等下次正式启动才会领。统计页的下单、胜率、盈亏不算这次。`
+        ? `确认启动${who}只记录运行？\n\n不会下任何单，一分钱都不花。引擎只接行情，按已发布的参数 r${revision} 把每个信号「本来会不会买、买哪边、限价多少」记下来，「信号对比」页照常出数。\n\n这次运行不结算：上一次没领的奖金要等下次正式启动才会领。统计页的下单、胜率、盈亏不算这次。
+
+信号源：${sourceText(config)}。`
       : action === "stop" ? `确认停止${who}实盘交易？\n\n这是真钱账户。停止后不再下新单；已经买到的持仓不会卖出，等市场结算。` : null;
   };
   // Sends one command. start, start-record and stop need the operator's
@@ -129,7 +137,7 @@
     const mine = (Array.isArray(signals) ? signals : []).filter((s) => roundId && String(s.round_id) === String(roundId))
       .sort((a, b) => (b.received_at || 0) - (a.received_at || 0));
     if (!mine.length) return html`<p class="empty">本场还没有信号</p>`;
-    return html`<div class="table-wrap"><table class="t"><thead><tr><th>时间</th><th class="l">交易所</th><th class="l">线路</th><th class="l">方向</th><th>涨跌</th><th class="l">结果</th></tr></thead><tbody>${mine.map((s) => html`<tr><td class="num">${fmt.time(s.received_at)}</td><td class="l">${VENUES[s.venue] || s.venue || "--"}</td><td class="l">${LINES[s.line] || s.line || "--"}</td><td class="l ${s.direction === "UP" ? "up" : "down"}">${DIRECTIONS[s.direction] || s.direction || "--"}</td><td class="num">${fmt.bp(s.move_bp)}</td><td class="wrap">${signalResult(s)}</td></tr>`)}</tbody></table></div>`;
+    return html`<div class="table-wrap"><table class="t"><thead><tr><th>时间</th><th class="l">交易所</th><th class="l">线路</th><th class="l">方向</th><th>涨跌 / 净吃单</th><th class="l">结果</th></tr></thead><tbody>${mine.map((s) => html`<tr><td class="num">${fmt.time(s.received_at)}</td><td class="l">${VENUES[s.venue] || s.venue || "--"}</td><td class="l">${LINES[s.line] || s.line || "--"}</td><td class="l ${s.direction === "UP" ? "up" : "down"}">${DIRECTIONS[s.direction] || s.direction || "--"}</td><td class="num">${s.signal_source === "flow" ? `成交流 ${fmt.shares(s.net_btc)} BTC` : fmt.bp(s.move_bp)}</td><td class="wrap">${signalResult(s)}</td></tr>`)}</tbody></table></div>`;
   };
   const sideTop = (name, side) => html`<div class="book-side"><h3 class="${name === "UP" ? "up" : "down"}">${DIRECTIONS[name]}</h3>
     <div class="quote"><span>买价</span><b class="num">${fmt.price(side?.bid)}</b><small class="muted">${fmt.shares(side?.bidSize)} 股</small></div>
@@ -174,7 +182,7 @@
     const pnl = position.outcomePnl || {};
     return html`<dl class="kv">
       <dt>下单</dt><dd><b class="${attempt.direction === "UP" ? "up" : "down"}">${DIRECTIONS[attempt.direction] || attempt.direction}</b> ${fmt.shares(attempt.shares)} 股 · 限价 ${fmt.price(attempt.price)} · 信号时卖价 ${fmt.price(attempt.askAtSignal)}</dd>
-      <dt>信号</dt><dd>${VENUES[attempt.venue] || attempt.venue || "--"} · ${LINES[attempt.line] || attempt.line || "--"} · ${fmt.bp(attempt.moveBp)} · ${fmt.time(attempt.signalAt)}</dd>
+      <dt>信号</dt><dd>${VENUES[attempt.venue] || attempt.venue || "--"} · ${LINES[attempt.line] || attempt.line || "--"} · ${attempt.signalSource === "flow" ? `成交流 ${fmt.shares(attempt.netBtc)} BTC` : fmt.bp(attempt.moveBp)} · ${fmt.time(attempt.signalAt)}</dd>
       <dt>结果</dt><dd>${ORDER_STATUS[attempt.status] || attempt.status || "--"} · 买到 ${fmt.shares(attempt.filledShares)} / ${fmt.shares(attempt.shares)} 股${attempt.error ? ` · ${attempt.error}` : ""}</dd>
       <dt>持仓</dt><dd>UP ${fmt.shares(position.yesShares)} 股 · DOWN ${fmt.shares(position.noShares)} 股 · 均价 ${fmt.price(position.averagePrice)} · 成本 ${fmt.usd(position.occupiedUsd)}</dd>
       <dt>结算后</dt><dd>如果涨 <span class="${fmt.tone(pnl.yes)}">${fmt.money(pnl.yes)}</span> · 如果跌 <span class="${fmt.tone(pnl.no)}">${fmt.money(pnl.no)}</span></dd>
@@ -325,7 +333,8 @@
     const running = s?.configRevision;
     P.put($("[data-header-side]"), html`<span class="pill big"><span class="dot ${view.tone}"></span>${view.text}</span>
       <span class="panel-meta">${s?.processRunning ? `本次第 ${number ?? "--"} 场 / ${max > 0 ? `共 ${max} 场` : "不限场数"}` : (max > 0 ? `每次运行 ${max} 场` : "每次运行不限场数")}</span>
-      <span class="panel-meta">参数版本 ${s?.processRunning && running ? `运行 r${running}` : ""}${published ? ` 已发布 r${published}` : " 未发布"}${s?.processRunning && running && published && running !== published ? "（下一场生效）" : ""}</span>`);
+      <span class="panel-meta">参数版本 ${s?.processRunning && running ? `运行 r${running}` : ""}${published ? ` 已发布 r${published}` : " 未发布"}${s?.processRunning && running && published && running !== published ? "（下一场生效）" : ""}</span>
+      ${s?.processRunning && s?.signalSource ? html`<span class="panel-meta">信号源 ${s.signalSource === "flow" ? "成交流" : "2bp"}</span>` : ""}`);
     const can = allowed(key);
     for (const button of root.querySelectorAll("[data-cmd]")) button.disabled = state.busy || !can[button.dataset.cmd];
     const recordOnly = key === "record_only" || key === "record_only_paused";

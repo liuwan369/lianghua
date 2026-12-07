@@ -22,6 +22,7 @@ import net from "node:net";
 import WebSocket from "ws";
 import { LEAD_VENUES, type LeadLine, type LeadVenue } from "../../platform/contracts.js";
 import type { AggTrade, LeadSignal, LeadSignalDetector } from "./binance-trades.js";
+import type { FlowSignalDetector } from "./flow-signal.js";
 import type { LeadPerpProducts } from "./btc.js";
 import type { FeedEvent } from "./index.js";
 
@@ -689,12 +690,32 @@ export function runLeadTrades(options: LeadTradesOptions, onTrade: (trade: AggTr
 export function leadSignalFeed(detectors: Partial<Record<LeadVenue, LeadSignalDetector>>, options: LeadTradesOptions,
   /** Sees every delivered trade of every feed after its detector (the flow
    * recorder); its errors never reach the feed. */
-  tap?: (trade: AggTrade, signal: LeadSignal | undefined) => void) {
+  tap?: (trade: AggTrade, signal: LeadSignal | undefined) => void,
+  /** The live taker-flow detector (signalSource "flow", 2026-12-07): fed every
+   * delivered trade of all four feeds; its signals go out as lead events with
+   * source "flow", the open and the regime measures taken from the venue's 2 bp
+   * detector (Binance spot from the Binance perp's) so every rule judges them as
+   * it judges a 2 bp signal. A flow signal has no 2 bp move: moveBp 0, refPrice
+   * = its price. */
+  flow?: FlowSignalDetector) {
   let control: LeadTradesControl | undefined;
   return {
     feed: (sink: (event: FeedEvent) => void): LeadTradesControl => (control = runLeadTrades(options, trade => {
       const signal = detectors[trade.venue]?.push(trade, trade.receivedAtUnix);
-      if (signal) sink({ kind: "lead", ...signal });
+      if (signal) sink({ kind: "lead", ...signal, source: "2bp" });
+      const fired = flow?.push(trade);
+      if (fired) {
+        const measures = detectors[fired.venue === "binance-spot" ? "binance" : fired.venue]?.measures(fired.tradeTimeMs);
+        sink({ kind: "lead", direction: fired.direction, price: fired.price,
+          refPrice: fired.price, moveBp: 0, venue: fired.venue, line: trade.line, tradeId: trade.id,
+          tradeTimeMs: fired.tradeTimeMs, receivedAtUnix: trade.receivedAtUnix, receivedAtMonoMs: trade.receivedAtMonoMs,
+          ...(trade.relayRecvMs !== undefined ? { relayRecvMs: trade.relayRecvMs } : {}),
+          ...(measures?.openPrice !== undefined ? { openPrice: measures.openPrice } : {}),
+          ...(measures?.openMean60 !== undefined ? { openMean60: measures.openMean60 } : {}),
+          ...(measures?.signals300 !== undefined ? { signals300: measures.signals300 } : {}),
+          ...(measures?.vol300Bp !== undefined ? { vol300Bp: measures.vol300Bp } : {}),
+          source: "flow", netBtc: fired.netBtc, flowTrades: fired.trades });
+      }
       if (tap) {
         try { tap(trade, signal); } catch { /* Recording never stops the feed. */ }
       }

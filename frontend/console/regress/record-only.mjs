@@ -86,6 +86,14 @@ assert.match(text(signals), /本会下单/);
 assert.match(text(signals), /0\.60/);
 assert.match(text(signals), /5 股/);
 
+// A flow signal (2026-12-07) shows its net taker BTC, not a 0 bp move.
+const flowRows = text(L.renderSignals([
+  { trade_id: 2, venue: "binance-spot", line: "tokyo", direction: "UP", move_bp: 0, net_btc: 41.5, signal_source: "flow",
+    received_at: 1_800_000_030, round_id: "1", market_id: "0xm", outcome: "skipped", reason: "x" }], "1"));
+assert.match(flowRows, /成交流 41\.5 BTC/);
+assert.match(flowRows, /币安现货/);
+assert.doesNotMatch(flowRows, /0\.0 bp/);
+
 // --- the overview card ---
 const card = text(O.card({ account_meta: { id: "2", label: "账户 2", color: "#fff", box: "pm-b" },
   status: { processRunning: true, status: "running", recordOnly: true } }));

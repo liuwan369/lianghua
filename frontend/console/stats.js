@@ -103,8 +103,8 @@
   const renderBySource = (bySource) => {
     const rows = bySource?.rows || [];
     const lines = bySource?.lines || [];
-    const table = rows.length ? html`<div class="table-wrap"><table class="t"><thead><tr><th>交易所</th><th class="l">线路</th><th>下单</th><th>买到</th><th>买到率</th><th>赢</th><th>胜率</th><th>盈亏</th></tr></thead><tbody>
-      ${rows.map((r) => html`<tr><td>${VENUES[r.venue] || r.venue || "--"}</td><td class="l">${LINES[r.line] || r.line || "--"}</td><td class="num">${fmt.int(r.orders)}</td><td class="num">${fmt.int(r.filled)}</td><td class="num">${fmt.pct(r.fill_rate)}</td><td class="num">${fmt.int(r.won)}</td><td class="num">${fmt.pct(r.win_rate)}</td><td class="num ${fmt.tone(r.pnl_usd)}">${fmt.money(r.pnl_usd)}</td></tr>`)}
+    const table = rows.length ? html`<div class="table-wrap"><table class="t"><thead><tr><th class="l">信号源</th><th>交易所</th><th class="l">线路</th><th>下单</th><th>买到</th><th>买到率</th><th>赢</th><th>胜率</th><th>盈亏</th></tr></thead><tbody>
+      ${rows.map((r) => html`<tr><td class="l">${r.signal_source === "flow" ? "成交流" : "2bp"}</td><td>${VENUES[r.venue] || r.venue || "--"}</td><td class="l">${LINES[r.line] || r.line || "--"}</td><td class="num">${fmt.int(r.orders)}</td><td class="num">${fmt.int(r.filled)}</td><td class="num">${fmt.pct(r.fill_rate)}</td><td class="num">${fmt.int(r.won)}</td><td class="num">${fmt.pct(r.win_rate)}</td><td class="num ${fmt.tone(r.pnl_usd)}">${fmt.money(r.pnl_usd)}</td></tr>`)}
       </tbody></table></div>` : html`<p class="empty">还没有下单</p>`;
     const lead = lines.length ? html`<p class="note">${lines.map((l, i) => html`${i ? " · " : ""}${VENUES[l.venue] || l.venue}：东京先到 ${fmt.pct(l.tokyo_first_share)}，平均早 ${fmt.ms(l.tokyo_lead_mean_ms)}`)}（取当前运行最新的线路计数）</p>` : "";
     return html`${table}${lead}`;

@@ -210,6 +210,15 @@ class ConsoleApi(unittest.TestCase):
         self.assertIs(self.runtime("record_only", False)["recordOnlyMismatch"], True)
         self.assertIsNone(self.runtime("live", False, running=False)["recordOnly"], "not running: no mode")
 
+    def test_signal_source_status(self):
+        # 2026-12-07: the engine's own status line says which signal it places on.
+        status = lambda source: self.console._modern_runtime({"running": True, "stats": {
+            "runtime": {"status": "running", "run_mode": "live", **({"signal_source": source} if source else {})}, "projection": {}}})
+        self.assertEqual(status("flow")["signalSource"], "flow")
+        self.assertEqual(status("2bp")["signalSource"], "2bp")
+        self.assertIsNone(status(None)["signalSource"], "an older engine: unknown")
+        self.assertIsNone(status("x")["signalSource"])
+
     def test_command_translation(self):
         # The POST handler is a closure inside the server's main; its
         # translation of the browser's camelCase is checked in the source.
@@ -280,6 +289,53 @@ class LedgerRuns(unittest.TestCase):
         this_run = self.led.lead_stats("rec1", range="run")
         self.assertEqual(this_run["funnel"]["signals"], 2, "this run: its own signals")
         self.assertEqual(this_run["funnel"]["orders"], 0)
+
+    def test_signal_source(self):
+        # 2026-12-07: an account trading on the taker flow. Its orders carry
+        # signal_source flow and may sit on venue binance-spot (the trade that
+        # completed the flow signal); the funnel counts only the signals of
+        # the source that trades (the other source's would-be buys are not orders).
+        now = time.time()
+        order = {"event": "lead_order", "event_id": "lead_order:binance-lead:0xm:1", "recv_ts": now - 40,
+                 "client_order_id": "binance-lead:0xm:1", "market_id": "0xm", "round_id": "1", "round_start": now - 200,
+                 "direction": "UP", "token_id": "tok", "status": "FILLED", "venue": "binance-spot", "line": "tokyo",
+                 "signal_source": "flow", "net_btc": 41.5, "limit_price": 0.6, "shares": 5, "filled_shares": 5,
+                 "avg_fill_price": 0.6, "stage": "gtc", "trade_time_ms": (now - 60) * 1000, "signal_recv_ms": (now - 60) * 1000 + 100}
+        self.run_journal("flow1", [self.status(now - 300),
+                                   self.signal(now - 70, "would_order", 11, signal_source="2bp"),
+                                   self.signal(now - 69, "would_order", 12, signal_source="2bp"),
+                                   self.signal(now - 60, "order_submitted", 13, signal_source="flow", venue="binance-spot",
+                                               net_btc=41.5),
+                                   self.signal(now - 50, "skipped", 14, signal_source="flow"),
+                                   order])
+        with self.led._connect() as db:
+            rows = [tuple(r) for r in db.execute("SELECT signal_source, outcome FROM lead_signals WHERE run_id='flow1' ORDER BY received_at")]
+        self.assertEqual(rows, [("2bp", "would_order"), ("2bp", "would_order"), ("flow", "order_submitted"), ("flow", "skipped")])
+        events = {e["trade_id"]: e for e in self.led.events("flow1", limit=10, kinds=["lead_signal"])["events"]}
+        self.assertEqual((events[13]["venue"], events[13]["signal_source"], events[13]["net_btc"]), ("binance-spot", "flow", 41.5))
+        stats = self.led.lead_stats("flow1", range="run")
+        self.assertEqual(stats["funnel"]["signals"], 2, "only the flow signals: the 2 bp would-be buys are not counted")
+        self.assertEqual(stats["funnel"]["orders"], 1)
+        self.assertEqual([(r["signal_source"], r["venue"], r["orders"]) for r in stats["by_source"]["rows"]],
+                         [("flow", "binance-spot", 1)], "the by-source table names the signal source")
+        orders = self.led.lead_orders_page("flow1", range="run")["items"]
+        self.assertEqual((orders[0]["venue"], orders[0]["signal_source"]), ("binance-spot", "flow"), "a spot-completed flow order keeps its venue")
+        # The live page's recent signals carry the source and the net.
+        runtime = self.led.runtime_stats("flow1")
+        if runtime and runtime.get("lead_signals") is not None:
+            recent = {item["trade_id"]: item for item in runtime["lead_signals"]}
+            self.assertEqual((recent[13]["signal_source"], recent[13]["net_btc"]), ("flow", 41.5))
+        # The round card: a flow stage on a Binance spot trade keeps its venue and source.
+        from dashboard.ledger import _strategy_projection
+        stage = {"direction": "UP", "tokenId": "tok", "clientOrderId": "c", "status": "FILLED", "price": 0.6, "shares": 5,
+                 "filledShares": 5, "signal": {"venue": "binance-spot", "line": "tokyo", "direction": "UP", "price": 92000,
+                                               "refPrice": 92000, "moveBp": 0, "tradeId": 13, "source": "flow", "netBtc": 41.5}}
+        view = _strategy_projection({"strategyId": "binance-lead", "rounds": [{"marketId": "0xm", "roundId": "1", "stages": [stage]}]})
+        signal = view["rounds"][0]["stages"][0]["signal"]
+        self.assertEqual((signal["venue"], signal["source"], signal["netBtc"]), ("binance-spot", "flow", 41.5))
+        # A 2 bp run (no signal_source anywhere, the older lines) counts every signal, as before.
+        self.run_journal("old1", [self.status(now - 300), self.signal(now - 60, "skipped", 21), self.signal(now - 50, "skipped", 22)])
+        self.assertEqual(self.led.lead_stats("old1", range="run")["funnel"]["signals"], 2)
 
     def test_old_ledger_migrates(self):
         path = self.root / "old.sqlite3"

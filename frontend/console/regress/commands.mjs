@@ -53,6 +53,12 @@ assert.deepEqual({ ...L.allowed("stopping") }, { start: false, "start-record": f
 assert.match(L.confirmText("start", 7, { shares: 5 }, "账户 2"), /账户 2/, "start says which account");
 assert.match(L.confirmText("stop", 7, { shares: 5 }, "账户 2"), /账户 2/, "stop says which account");
 assert.doesNotMatch(L.confirmText("start", 7, { shares: 5 }), /undefined/);
+// Signal source (2026-12-07): the start says which signal places the orders.
+assert.match(L.confirmText("start", 7, { shares: 5 }), /信号源：2bp/, "an older config is 2 bp");
+assert.match(L.confirmText("start", 7, { shares: 5, signalSource: "flow", flowLiveWindowMs: 500, flowLiveNetBtc: 40 }),
+  /信号源：成交流（0\.5 秒内净吃单 40 BTC）/);
+assert.match(L.confirmText("start-record", 7, { shares: 5, signalSource: "flow", flowLiveWindowMs: 100, flowLiveNetBtc: 15 }),
+  /信号源：成交流（0\.1 秒内净吃单 15 BTC）/);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const config = { shares: 5 };

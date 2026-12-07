@@ -173,6 +173,10 @@ const round = s => s.exportState().rounds[0];
   assert.equal(statusRuntime({ ...base, recordOnly: true }).run_mode, "record_only");
   assert.equal(statusRuntime({ ...base, recordOnly: false }).run_mode, "live");
   assert.equal(statusRuntime(base).run_mode, "live", "absent = live");
+  // The run's signal source (2026-12-07), fixed at start; null without a lead feed.
+  assert.equal(statusRuntime({ ...base, signalSource: "flow" }).signal_source, "flow");
+  assert.equal(statusRuntime({ ...base, signalSource: "2bp" }).signal_source, "2bp");
+  assert.equal(statusRuntime(base).signal_source, null);
 }
 
 // 7 the CLI guard.

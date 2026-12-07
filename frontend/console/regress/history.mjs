@@ -203,5 +203,19 @@ assert.ok(!text(H.detail({ ...buy, edge: -0.05, edge_shares: null, edge_sizing: 
   assert.ok(same.includes("另一单也买到"), `the other fill is still named: ${same}`);
 }
 
+// Signal source (2026-12-07): a flow order says so in its row, with the Binance
+// spot trade that completed it; the detail shows the net taker BTC. A 2 bp
+// order (and every older one) has no source tag.
+{
+  const flow = order({ client_order_id: "f1", market_id: "0xf", stage: "gtc", round_start: T0 - 90, recv_ts: T0 - 60, venue: "binance-spot",
+    line: "tokyo", signal_source: "flow", net_btc: 41.5, move_bp: 0, shares: 5, filled_shares: 5, avg_fill_price: 0.6, outcome: "won", pnl: 2 });
+  const shown = text(H.renderRows(H.groupRounds([flow])));
+  assert.ok(shown.includes("成交流 限价单 币安现货 · 东京转发"), `flow row: ${shown}`);
+  const info = text(H.detail(flow));
+  assert.ok(info.includes("成交流") && info.includes("41.5 BTC"), `flow detail: ${info}`);
+  assert.ok(!info.includes("信号涨跌"), "a flow signal has no 2 bp move");
+  assert.ok(!one.includes("成交流"), "a 2 bp row has no source tag");
+  assert.ok(text(H.detail(buy)).includes("信号源2bp") || text(H.detail(buy)).includes("2bp"), "the detail names 2 bp");
+}
 console.log("history OK");
 process.exit(0);

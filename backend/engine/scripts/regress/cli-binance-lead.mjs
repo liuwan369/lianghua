@@ -134,7 +134,15 @@ try {
     token_id: UP, limit_price: 0.6, ask_at_signal: 0.57, shares: 5,
     // 2026-12-05 (record-only runs): every line says which kind of run wrote it;
     // the would-be-order fields stay empty in a live run.
-    run_mode: "live", would_order_nth: null, fair: null, edge: null });
+    run_mode: "live", would_order_nth: null, fair: null, edge: null,
+    // 2026-12-07: which detector the signal came from, and a flow signal's net.
+    signal_source: "2bp", net_btc: null, flow_trades: null });
+  // A flow signal on the very trade that placed the 2 bp order is not that order's signal.
+  const flowTwin = { ...second, source: "flow", moveBp: 0, refPrice: second.price, netBtc: 41, flowTrades: 30 };
+  const twinLine = leadJournalFields(flowTwin, s.roundAt(flowTwin.receivedAtUnix), false);
+  assert.equal(twinLine.signal_source, "flow");
+  assert.equal(twinLine.net_btc, 41);
+  assert.equal(twinLine.client_order_id, null, "the order belongs to the 2 bp signal, not the flow one on the same trade");
   // Another venue's signal with the same trade id is not the one that placed.
   const twin = lead(START + 23.5, 42, "bybit");
   s.onEvent(twin, ctx(START + 23.5));
