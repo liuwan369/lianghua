@@ -78,29 +78,29 @@ const boot = (replies) => {
   assert.equal(F.NAMES.w200n15, "成交流 0.2 秒 / 15 BTC");
   assert.equal(F.name("custom", CONFIG.config), "成交流 自定义 0.3 秒 / 25 BTC", "the custom set is named by its settings");
 
+  // 2026-12-07 (user: "净化统计页", estimates are not data): the main table
+  // shows only the signal itself and a verdict; no estimated fills.
   const main = String(F.renderMain(ANSWER(0), CONFIG.config));
   const plain = text(main);
   assert.ok(plain.indexOf("2bp") < plain.indexOf("0.2 秒 / 20 BTC"), "2 bp row first");
-  assert.ok(plain.includes("60.0%") && plain.includes("+10.0 点"), `w200n20 60% vs 2 bp 50%: ${plain}`);
+  for (const head of ["判过的场", "方向对", "打平线", "每股", "前半 / 后半", "能不能用"]) assert.ok(plain.includes(head), `column ${head}`);
+  for (const gone of ["买到率", "只算买到", "买到的合计", "卖价中位", "比 2bp", "估"]) assert.ok(!plain.includes(gone), `no ${gone}: ${plain}`);
   assert.match(main, /class="small-sample">12</, "12 rounds are flagged as a small sample");
-  assert.ok(plain.includes("不一致"), "halves of opposite sign are marked");
-  // 2026-12-05: the fill estimate is calibrated on live orders (900 ms, a 3 point
-  // penalty on the filled ones) and the note says it is optimistic and why.
-  assert.ok(plain.includes("官方结果") && plain.includes("横着比来源看这一列"), "the note says what to compare sources on");
-  assert.ok(plain.includes("900 毫秒") && plain.includes("2930 单") && plain.includes("偏乐观"), `the calibration is stated: ${plain}`);
-  assert.ok(plain.includes("低 3 个点"), "the penalty is stated");
-  assert.ok(plain.includes("80.0%"), "the estimated fill rate is shown");
-  // 2026-12-06: the break-even win rate beside the direction, and the date the
-  // estimated columns start from (they cover fewer rounds than the rest).
-  const be = text(F.renderMain({ ...ANSWER(0), fill_since: 1_800_000_000,
-    sources: [entry("lead2bp", 100, 44, { breakeven: 0.474 })] }, CONFIG.config));
-  assert.ok(be.includes("打平线") && be.includes("47.4%") && be.includes("-3.4 点"), `break-even shown: ${be}`);
-  assert.ok(be.includes("不是和 50% 比"), "the note says what to compare the direction with");
-  assert.ok(/以后的场/.test(be) && be.includes("起）"), "the estimated columns say when they start");
-  // Only old (600 ms) rows: no estimate, and they are counted apart.
-  const old = text(F.renderMain({ ...ANSWER(0), fill_delay_ms: 900, fill_win_penalty: 0.03,
-    sources: [entry("lead2bp", 10, 5, { fill_rate: null, fill_known: 0, fill_old: 10, per_share_filled: null })] }, CONFIG.config));
-  assert.ok(old.includes("10 场旧口径不算"), `old rows counted apart: ${old}`);
+  // The verdict: 能用 = >= 100 rounds, per share > 0, both halves > 0, t >= 2;
+  // 不能用 = >= 100 rounds, per share < 0, both halves < 0, t <= -2; otherwise 还看不出.
+  const v = (extra) => F.verdict({ rounds: 150, per_share: 0.03, first_half: 0.02, second_half: 0.04, t: 2.5, ...extra }).text;
+  assert.equal(v({}), "能用");
+  assert.equal(v({ rounds: 99 }), "还看不出", "under 100 rounds");
+  assert.equal(v({ t: 1.5 }), "还看不出", "positive but could be luck");
+  assert.equal(v({ second_half: -0.01 }), "还看不出", "halves disagree");
+  assert.equal(v({ per_share: -0.03, first_half: -0.02, second_half: -0.04, t: -2.5 }), "不能用");
+  assert.equal(v({ per_share: -0.03, first_half: -0.02, second_half: 0.01, t: -1 }), "还看不出", "negative but halves disagree");
+  assert.equal(v({ per_share: -0.006, first_half: -0.003, second_half: -0.008, t: -0.2 }), "还看不出", "a hair under, could be luck: not condemned");
+  assert.ok(plain.includes("还看不出"), "the fixture's rows are too few to call");
+  assert.ok(plain.includes("官方结果") && plain.includes("打平线"), "the note says how a round is judged and what break-even is");
+  assert.ok(plain.includes("能用」") && plain.includes("100 场"), "the note states the verdict rule");
+  const be = text(F.renderMain({ ...ANSWER(0), sources: [entry("lead2bp", 100, 44, { breakeven: 0.474 })] }, CONFIG.config));
+  assert.ok(be.includes("47.4%") && be.includes("-3.4 点"), `break-even shown: ${be}`);
   assert.ok(text(F.renderMain({ available: false, sources: [], rounds_unknown: 3 }, null)).includes("3 场在等结果"), "empty with rounds waiting");
   assert.ok(text(F.renderMain(null, null)).includes("读不到"));
 
@@ -122,29 +122,24 @@ const boot = (replies) => {
     sources: [entry("lead2bp", 20, 9, { by_relay_delay: [{ from: 250, to: null, rounds: 20, won: 9, win_rate: 0.45, per_share: -0.07 }] })] }, CONFIG.config));
   assert.ok(rd.includes("交易所推送 250 毫秒以上") && rd.includes("交易所推送 0~20 毫秒"), `bands: ${rd}`);
   assert.ok(rd.includes("-0.070") && rd.includes("开盘前 5 分钟") && rd.includes("现在 7 场没分档"), "values and the note");
-  const net = text(F.renderNet(ANSWER(0), CONFIG.config));
-  assert.ok(net.includes("净量 60 以上 BTC") && net.includes("75.0%") && net.includes("+0.200"), `net bands: ${net}`);
-
-  const accounts = text(F.renderAccounts([ANSWER(0), null], ACCOUNTS.accounts, "2"));
-  assert.ok(accounts.includes("120") && accounts.includes("读不到"), `accounts: ${accounts}`);
-  assert.ok(accounts.includes("55/110"), "each account's 2 bp row");
+  assert.equal(F.renderNet, undefined, "the net-size table is gone");
+  assert.equal(F.renderAccounts, undefined, "the accounts table is gone");
 }
 
 // --- the page: one query for every account, the current one shown ---
 {
   const { requests, node } = boot({ "/acct/2/api/accounts": ACCOUNTS, "/acct/2/api/strategy/config": CONFIG,
     "/acct/1/api/stats/flow": ANSWER(1), "/acct/2/api/stats/flow": ANSWER(2) });
-  for (let i = 0; i < 20 && !node("[data-accounts]").innerHTML; i += 1) await new Promise((r) => setTimeout(r, 5));
+  for (let i = 0; i < 20 && !node("[data-main]").innerHTML; i += 1) await new Promise((r) => setTimeout(r, 5));
+  // 2026-12-07: the accounts table is gone, so only the shown account is asked.
   const flows = requests.filter((r) => r.includes("/api/stats/flow"));
-  assert.equal(flows.length, 2, `both accounts asked: ${requests.join(" ")}`);
-  assert.equal(new Set(flows.map((r) => r.split("?")[1])).size, 1, "with the same gates");
+  assert.deepEqual(flows.map((r) => r.split("/api/")[0]), ["/acct/2"], "only the shown account is asked: " + requests.join(" "));
   const q = new URLSearchParams(flows[0].split("?")[1]);
   assert.equal(q.get("minAsk"), "0.1", "from the live settings");
   assert.equal(q.get("openBandBp"), null, "an empty gate is not sent");
   assert.equal(q.get("regimePause"), null);
   assert.equal(q.get("days"), "7");
-  assert.ok(text(node("[data-accounts]").innerHTML).includes("122"), "account 2's judged rounds");
-  assert.match(node("[data-accounts]").innerHTML, /class="differs"[^>]*>[\s\S]*?账户 2/, "the shown account is marked");
   assert.ok(text(node("[data-main]").innerHTML).includes("自定义 0.3 秒"), "the main table is drawn");
+  assert.equal(node("[data-accounts]").innerHTML, "", "no accounts table");
 }
 console.log("flow page ok");

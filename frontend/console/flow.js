@@ -1,9 +1,9 @@
 "use strict";
-// 信号源对比 (2026-12-04): the taker-flow sets and the 2 bp rule, all
-// accounts on one page. Each account's console answers /api/stats/flow from its
-// own ledger. The boxes watch the same market with the same detectors, so their
-// rows are near-copies: one account is shown at a time (never summed, which
-// would count a round three times), and the accounts table shows they agree.
+// 信号源对比 (2026-12-04): the taker-flow sets and the 2 bp rule. Each account's
+// console answers /api/stats/flow from its own ledger; the boxes watch the same
+// market with the same detectors, so one account is shown at a time (never
+// summed, which would count a round three times). 2026-12-07 (user: "净化统计页"):
+// only the signal itself and a verdict, no estimated fills.
 // Every source is judged on the same rounds, the same gates and the round's
 // official result, so the only difference left is the source.
 // Recorded only: nothing here placed an order.
@@ -53,39 +53,44 @@
     return html`<span class="${agree ? (a > 0 ? "up" : "down") : "muted"}">${signed(a)} / ${signed(b)}</span>${agree ? "" : html` <small class="muted">不一致</small>`}`;
   };
   const sample = (n) => (num(n) !== null && n < SMALL ? "small-sample" : "");
-  // The calibrated fill estimate (900 ms rows only, 2026-12-05); older 600 ms rows are counted apart.
-  const fillCell = (t) => (num(t.fill_rate) === null
-    ? html`<span class="muted">--</span>${num(t.fill_old) ? html` <small class="muted">${fmt.int(t.fill_old)} 场旧口径不算</small>` : ""}`
-    : html`${fmt.pct(t.fill_rate)} <small class="muted">${fmt.int(t.fill_known)} 场${num(t.fill_old) ? `，${fmt.int(t.fill_old)} 场旧口径不算` : ""}</small>`);
+  // Whether a source can be used (user 2026-12-07: "净化统计页", the page must
+  // say it plainly). Usable: enough rounds, a share earns, both halves earn, and
+  // not likely luck (t >= 2). Not usable: enough rounds and it loses in both
+  // halves. Anything else: too early to tell.
+  const VERDICT_ROUNDS = 100;
+  // The same bar both ways: "can't use" also needs it to be unlikely luck
+  // (t <= -2), or a source a hair under break-even in both halves would be
+  // condemned on noise (12-07: three sets at -0.006..-0.031, t -0.2..-0.8).
+  const verdict = (t) => {
+    const n = num(t.rounds) ?? 0, per = num(t.per_share), a = num(t.first_half), b = num(t.second_half), tt = num(t.t);
+    if (n >= VERDICT_ROUNDS && per !== null && a !== null && b !== null && tt !== null) {
+      if (per > 0 && a > 0 && b > 0 && tt >= 2) return { text: "能用", tone: "up" };
+      if (per < 0 && a < 0 && b < 0 && tt <= -2) return { text: "不能用", tone: "down" };
+    }
+    return { text: "还看不出", tone: "muted" };
+  };
 
   const renderMain = (answer, config) => {
     if (!answer) return html`<p class="empty">读不到这个账户</p>`;
     const rows = sorted(answer);
-    if (!rows.length) return html`<p class="empty">还没有判过的场。引擎开着「成交流模拟记录」跑起来以后，每场结束、官方结果出来（约 1~2 分钟）这里就有数。${num(answer.rounds_unknown) ? ` 现在有 ${answer.rounds_unknown} 场在等结果。` : ""}</p>`;
-    const lead = rows.find((r) => r.source === "lead2bp");
-    // The estimated columns cover only the rounds with a 900 ms sample (2026-12-05 on).
-    const since = num(answer.fill_since) === null ? "" : `（${fmt.dateTime(answer.fill_since).slice(0, 11)} 起）`;
+    if (!rows.length) return html`<p class="empty">还没有判过的场。引擎跑起来以后，每场结束、官方结果出来（约 1~2 分钟）这里就有数。${num(answer.rounds_unknown) ? ` 现在有 ${answer.rounds_unknown} 场在等结果。` : ""}</p>`;
     return html`<div class="table-wrap"><table class="t compare">
-      <thead><tr><th class="l">信号源</th><th>判过的场</th><th>方向对</th><th>打平线</th><th>比 2bp</th><th>卖价中位</th><th>每股（全算买到）</th><th>前半 / 后半</th><th class="muted">买到率（估）${since}</th><th class="muted">只算买到的每股（估）${since}</th><th class="muted">买到的合计（每场 5 股，估）${since}</th></tr></thead>
-      <tbody>${rows.map((t) => html`<tr${t.source === "lead2bp" ? html` class="differs"` : ""}>
+      <thead><tr><th class="l">信号源</th><th>判过的场</th><th>方向对</th><th>打平线</th><th>每股</th><th>前半 / 后半</th><th>能不能用</th></tr></thead>
+      <tbody>${rows.map((t) => {
+        const v = verdict(t);
+        return html`<tr${t.source === "lead2bp" ? html` class="differs"` : ""}>
         <td class="l">${name(t.source, config)}</td>
         <td><span class="${sample(t.rounds)}">${fmt.int(t.rounds)}</span></td>
-        <td>${fmt.pct(t.win_rate)} <small class="muted">±${num(t.win_ci) === null ? "--" : (t.win_ci * 100).toFixed(1)}</small></td>
+        <td>${fmt.pct(t.win_rate)}</td>
         <td>${num(t.breakeven) === null ? "--" : html`${fmt.pct(t.breakeven)} <small class="${fmt.tone(t.win_rate - t.breakeven)}">${signed((t.win_rate - t.breakeven) * 100, 1)} 点</small>`}</td>
-        <td>${t.source === "lead2bp" || num(lead?.win_rate) === null || num(t.win_rate) === null ? ""
-          : html`<span class="${fmt.tone(t.win_rate - lead.win_rate)}">${signed((t.win_rate - lead.win_rate) * 100, 1)} 点</span>`}</td>
-        <td>${fmt.price(t.ask_median)}</td>
         <td><span class="${fmt.tone(t.per_share)}">${signed(t.per_share)}</span></td>
         <td>${halves(t)}</td>
-        <td>${fillCell(t)}</td>
-        <td>${num(t.per_share_filled) === null ? "--" : html`<span class="${fmt.tone(t.per_share_filled)}">${signed(t.per_share_filled)}</span>`}</td>
-        <td>${num(t.per_share_filled) === null ? "--" : html`<span class="${fmt.tone(t.pnl_filled_5)}">${fmt.money(t.pnl_filled_5)}</span>`}</td></tr>`)}</tbody></table></div>
-      <p class="note">每个信号源一场只取<b>第一个</b>过了上面条件的信号（和实盘一样一场一笔），按这一场的<b>官方结果</b>判对错；还没出结果的场不算。
-      「方向对」和买不买得到无关，但<b>要和「打平线」比，不是和 50% 比</b>：每股按限价（卖价 + 加价）买、再付吃单费，赢了拿回 1，所以方向对要高过「限价 + 吃单费」的平均才赚钱；打平线后面的数是方向对比它高几个点。实盘 2526 张买到的第一单，成交价平均比信号时卖价高 0.043，几乎都是按限价买到的，所以这样算成本是贴实际的。
-      「每股（全算买到）」假设每个信号都按限价买到了，扣吃单费、拿到结算，<b>横着比来源看这一列</b>；前后两半同号才算数，判过不到 ${SMALL} 场的标黄。</p>
-      <p class="note">灰色三列是估的，而且<b>只含${num(answer.fill_since) === null ? "有 900 毫秒卖价" : `${fmt.dateTime(answer.fill_since).slice(0, 11)} 以后`}的场</b>，和左边几列不是同一段时间，别直接比；也<b>偏乐观，别当成真能赚的钱</b>。按 11-20~11-30 实盘 2930 单在伦敦录制盘口上逐单重放校准（12-05）：信号后 ${answer.fill_delay_ms ?? 900} 毫秒卖价还在限价以内就算买到，这样估出的买到率 50%，实盘 53%；但<b>具体哪一单买得到，盘口里基本看不出来</b>（逐单只对 54%）。
-      实盘里买到的单胜率 46.9%、没买到的 59.2%：好单常被别人先抢走。这条规则只还原了一半，所以「只算买到的」再按胜率低 ${Math.round((answer.fill_win_penalty ?? 0.03) * 100)} 个点修正。
-      这是用 2bp 的实盘单校准的，成交流没下过实盘单，它的「好单买不到」可能更重也可能更轻，只有真下单才知道。12-05 之前记的信号只有 600 毫秒的卖价（那时估成 70%，太高），不参与买到率。</p>`;
+        <td><b class="${v.tone}">${v.text}</b></td></tr>`;
+      })}</tbody></table></div>
+      <p class="note">每个信号源一场只取<b>第一个</b>过了上面条件的信号（和实盘一样一场一笔），按这一场的<b>官方结果</b>判对错。
+      每股按限价（卖价 + 加价）买、付吃单费、拿到结算，所以方向对要高过<b>打平线</b>（限价 + 吃单费的平均）才赚钱，打平线后面是高出几个点。
+      这是信号本身的成绩，不是真下单的盈亏：真下单好单常被别人先抢走，实盘会比这个差。
+      「能用」：判过 ${VERDICT_ROUNDS} 场以上、每股赚、前后两半都赚、而且不太可能是运气；「不能用」：${VERDICT_ROUNDS} 场以上、每股亏、前后两半都亏、也不太可能是运气；其余「还看不出」（多数时候是样本还不够）。判过不到 ${SMALL} 场的标黄。</p>`;
   };
 
   const renderVs = (answer, config) => {
@@ -107,20 +112,6 @@
       })}</tbody></table></div>
       <p class="note">同一场里两边都出了信号：按交易所成交时间比谁先、谁的方向对。「只有它出的场」是 2bp 这一场没出过条件的信号、它出了的，也就是它多挑出来的场。
       研究里同一笔行情成交流只比 2bp 早几毫秒（实盘 207 单中位 8 毫秒），要看的主要是它挑的场准不准。</p>`;
-  };
-
-  const BANDS = [[10, 15], [15, 25], [25, 40], [40, 60], [60, null]];
-  const renderNet = (answer, config) => {
-    const flows = sorted(answer).filter((r) => r.source !== "lead2bp");
-    if (!flows.length) return html`<p class="empty">还没有成交流信号</p>`;
-    const cell = (t, low) => {
-      const b = (t.by_net || []).find((x) => x.from === low);
-      return b ? html`<td>${fmt.pct(b.win_rate)} <small class="${sample(b.rounds) || "muted"}">${fmt.int(b.rounds)} 场</small><br><small class="${fmt.tone(b.per_share)}">每股 ${signed(b.per_share)}</small></td>` : html`<td class="muted">--</td>`;
-    };
-    return html`<div class="table-wrap"><table class="t compare">
-      <thead><tr><th class="l">信号源</th>${BANDS.map(([low, high]) => html`<th>净量 ${low}${high ? `~${high}` : " 以上"} BTC</th>`)}</tr></thead>
-      <tbody>${flows.map((t) => html`<tr><td class="l">${name(t.source, config)}</td>${BANDS.map(([low]) => cell(t, low))}</tr>`)}</tbody></table></div>
-      <p class="note">按信号那一刻窗口里的净吃单量（买量减卖量）分档。如果<b>净量越大每股越赚</b>，样本够、前后两半也一样，以后可以按净量定股数。</p>`;
   };
 
   // By how wild the hour before the round was (2026-12-05): every source, 2 bp
@@ -159,23 +150,7 @@
       它量的是交易所忙不忙，不完全等于行情难做，交易所自己出状况也会变慢。和上面两种波动分档一起看，等平静和剧烈的数据都攒够，看哪一种最能挑出亏钱的场。12-07 之前记的信号没有这个时间，不分档${num(answer.relay_delay_unbanded) ? `（现在 ${answer.relay_delay_unbanded} 场没分档）` : ""}。</p>`;
   };
 
-  // Each account's 2 bp and 0.2 s / 20 BTC rows side by side: the boxes record
-  // the same market, so these should be close; a box far off has a problem.
-  const renderAccounts = (answers, accounts, current) => html`<div class="table-wrap"><table class="t compare">
-    <thead><tr><th class="l">账户</th><th>判过的场</th><th>在等结果的场</th><th>2bp 方向对</th><th>成交流 0.2 秒 / 20 BTC 方向对</th><th>状态</th></tr></thead>
-    <tbody>${accounts.map((a, k) => {
-      const answer = answers[k];
-      const of = (source) => (answer?.sources || []).find((s) => s.source === source);
-      const rate = (s) => (s ? html`${fmt.pct(s.win_rate)} <small class="muted">${fmt.int(s.won)}/${fmt.int(s.rounds)}</small>` : "--");
-      return html`<tr${a.id === current ? html` class="differs"` : ""}><td class="l"><i class="dot" style="background:${P.color(a.color)}"></i> ${a.label} · ${a.box || "--"}</td>
-        <td>${answer ? fmt.int(answer.rounds_judged) : "--"}</td>
-        <td>${answer ? fmt.int(answer.rounds_unknown) : "--"}</td>
-        <td>${rate(of("lead2bp"))}</td><td>${rate(of("w200n20"))}</td>
-        <td>${answer === null ? html`<span class="down">读不到</span>` : answer.available === false ? html`<span class="muted">还没有记录</span>` : "正常"}</td></tr>`;
-    })}</tbody></table></div>
-    <p class="note">黄色那行是上面正在看的账户，点上面的账户名切换。三台引擎机看的是同一个市场、同一套规则，记录应该差不多；某台差很多说明它那段时间行情断过或没开。每个账户都按上面同一组条件算。</p>`;
-
-  window.PolyFlow = Object.freeze({ NAMES, GATES, gatesFrom, name, sorted, renderMain, renderVs, renderNet, renderHourVol, renderRelayDelay, renderAccounts });
+  window.PolyFlow = Object.freeze({ NAMES, GATES, gatesFrom, name, sorted, verdict, renderMain, renderVs, renderHourVol, renderRelayDelay });
 
   const root = P.mount("flow", "信号源对比", "成交流（四路吃单量）和 2bp 规则放一起比。只记录，不下单。", html`
     <section class="panel"><div class="panel-head"><h2>条件</h2><span class="actions seg" data-pick></span><span class="panel-meta" data-asof></span></div>
@@ -185,10 +160,8 @@
       <p class="note">打开时填的是这个账户现在实盘的设置。改了立刻重算，用的是同一批记录，不用重新跑。 <button type="button" class="btn small" data-reset>恢复成实盘设置</button></p></section>
     <section class="panel"><div class="panel-head"><h2>每个信号源</h2></div><div data-main></div></section>
     <section class="panel"><div class="panel-head"><h2>和 2bp 比</h2></div><div data-vs></div></section>
-    <section class="panel"><div class="panel-head"><h2>按净量分档</h2></div><div data-net></div></section>
     <section class="panel"><div class="panel-head"><h2>按前一小时的行情分档</h2></div><div data-hourvol></div></section>
-    <section class="panel"><div class="panel-head"><h2>按交易所忙不忙分档</h2></div><div data-relaydelay></div></section>
-    <section class="panel"><div class="panel-head"><h2>各账户</h2></div><div data-accounts></div></section>`);
+    <section class="panel"><div class="panel-head"><h2>按交易所忙不忙分档</h2></div><div data-relaydelay></div></section>`);
   if (!root) return;
   const $ = (selector) => root.querySelector(selector);
   const fetchJson = async (id, path) => {
@@ -226,16 +199,14 @@
       if (current) fill(gatesFrom(await configOf(current)));
     }
     const q = query();
-    const answers = await Promise.all(accounts.map((a) => fetchJson(a.id, `/api/stats/flow?${q}`)));
-    const answer = answers[accounts.findIndex((a) => a.id === current)] ?? null;
+    // Only the account shown (the accounts table is gone, 2026-12-07).
+    const answer = current ? await fetchJson(current, `/api/stats/flow?${q}`) : null;
     const config = current ? await configOf(current) : null;
     P.put($("[data-pick]"), accounts.length > 1 ? accounts.map((a) => html`<button type="button" data-account="${a.id}" class="${a.id === current ? "active" : ""}">${a.label}</button>`) : "");
     P.put($("[data-main]"), renderMain(answer, config));
     P.put($("[data-vs]"), renderVs(answer, config));
-    P.put($("[data-net]"), renderNet(answer, config));
     P.put($("[data-hourvol]"), renderHourVol(answer, config));
     P.put($("[data-relaydelay]"), renderRelayDelay(answer, config));
-    P.put($("[data-accounts]"), renderAccounts(answers, accounts, current));
     $("[data-asof]").textContent = `更新于 ${fmt.time(Date.now() / 1000)}`;
   };
   // A round lands every 5 minutes; once a minute is plenty (the console caches the answer).
