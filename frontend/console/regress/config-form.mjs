@@ -33,12 +33,12 @@ const S = window.PolySettings;
 
 // strategy_config.py default_config() keys.
 const SERVER_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues", "tokyoRelay",
-  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
+  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
   "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"].sort();
 const published = { assetId: "btc", shares: 5, thresholdBp: 2, windowMs: 250, limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8,
   leadVenues: ["bybit", "binance", "okx"], tokyoRelay: true, directVenues: ["bybit", "binance", "okx"], openBandBp: 5, openLine: "mean60", restAfterMissSec: 5, regimePause: false,
   minEdge: null, minAsk: null, retryMax: 0, retrySameDirNoBand: false,
-  regimePauseVolBp: 1.3, signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, maxQuoteAgeSeconds: 2,
+  regimePauseVolBp: 1.3, signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, fairMode: "off", v1MinEdge: 0.05, v1Shrink: 0.45, maxQuoteAgeSeconds: 2,
   maxQuoteSkewSeconds: 1.5, roundBudgetUsd: null, totalBudgetUsd: 200, dailyLossUsd: 50, ratchetStepUsd: null, ratchetLiftUsd: null,
   durationMinutes: 0, maxRounds: 12, mode: "live" };
 
@@ -110,6 +110,20 @@ assert.equal(S.inputsFrom(published).regimePause, false);
   for (const key of ["signalSource", "flowLiveWindowMs", "flowLiveNetBtc"]) delete legacy[key];
   const back = S.inputsFrom(legacy);
   assert.deepEqual([back.signalSource, back.flowLiveWindowMs, back.flowLiveNetBtc], ["2bp", "500", "40"]);
+}
+// Fair mode (2026-12-09): off or v1; v1MinEdge [0, 1], v1Shrink (0, 1]; an older config: off, 0.05, 0.45.
+{
+  const v1 = S.buildConfig({ ...inputs, fairMode: "v1", v1MinEdge: "0", v1Shrink: "1" }, published);
+  assert.deepEqual({ ...v1.errors }, {});
+  assert.deepEqual([v1.config.fairMode, v1.config.v1MinEdge, v1.config.v1Shrink], ["v1", 0, 1]);
+  assert.equal(S.buildConfig({ ...inputs, fairMode: "x" }, published).config.fairMode, "off", "anything else is off");
+  for (const bad of ["-0.01", "1.01", ""]) assert.ok("v1MinEdge" in S.buildConfig({ ...inputs, v1MinEdge: bad }, published).errors, `min edge ${bad}`);
+  for (const bad of ["0", "1.2", ""]) assert.ok("v1Shrink" in S.buildConfig({ ...inputs, v1Shrink: bad }, published).errors, `shrink ${bad}`);
+  const legacy = { ...published };
+  for (const key of ["fairMode", "v1MinEdge", "v1Shrink"]) delete legacy[key];
+  const back = S.inputsFrom(legacy);
+  assert.deepEqual([back.fairMode, back.v1MinEdge, back.v1Shrink], ["off", "0.05", "0.45"]);
+  assert.equal(S.inputsFrom({ ...published, fairMode: "v1" }).fairMode, "v1");
 }
 assert.equal(S.buildConfig({ ...inputs, regimePause: true }, published).config.regimePause, true);
 // The pause's volatility line (2026-12-09): a number in (0, 10]; an older config shows 1.3.

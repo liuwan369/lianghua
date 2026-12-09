@@ -12,8 +12,9 @@ import type { AssetId, CoreState, HardLimits, LeadVenue, MarketBookSnapshot, Mar
 import { PlatformJournal } from "../platform/journal.js";
 import { connectPolymarketPlatform, discoverMarket } from "../platform/polymarket.js";
 import { PlatformStore } from "../platform/store.js";
-import { createStrategy, normalizeBinanceLeadConfig, presignPrices, regimePause, retryNumber, type BinanceLeadConfig, type BinanceLeadState,
-  type BinanceLeadStrategy, type LeadRound, type LeadShadowBuy, type LeadStage } from "../strategies/binance-lead.js";
+import { createStrategy, normalizeBinanceLeadConfig, presignPrices, regimePause, retryNumber, V1_TARGET_BY_SEC, type BinanceLeadConfig, type BinanceLeadState,
+  type BinanceLeadStrategy, type LeadRound, type LeadShadowBuy, type LeadStage, type LeadV1Eval } from "../strategies/binance-lead.js";
+import { PUBLIC_USER_AGENT } from "../live/account-data.js";
 
 /** The only built-in strategy; also its key in CoreState.strategyStates. */
 export const STRATEGY_ID = "binance-lead";
@@ -717,11 +718,21 @@ export const leadSignalParams = (config: Pick<BinanceLeadConfig, "windowMs" | "t
  * `round` is read after the strategy handled the signal; `note` is the
  * strategy's reason for a declined retry signal (signalNote), which the round's
  * reason does not carry. */
+/** fairMode v1's numbers on a lead_signal / lead_order line. A line v1 did
+ * not price (every line of a fairMode off run) carries none of these keys, so
+ * an off run writes exactly what it wrote before v1. */
+export const v1Fields = (v1: Readonly<LeadV1Eval> | undefined) => ({ v1_p: v1?.p ?? null, v1_f: v1?.f ?? null,
+  v1_edge: v1?.edge ?? null, v1_edge_up: v1?.edgeUp ?? null, v1_edge_down: v1?.edgeDown ?? null, v1_side: v1?.side ?? null,
+  v1_b: v1?.b ?? null, v1_target: v1?.target ?? null, v1_mid: v1?.mid ?? null, v1_d_now: v1?.dNow ?? null,
+  v1_same: v1 ? v1.same : null });
+
 export function leadJournalFields(event: Extract<TradingEvent, { kind: "lead" }>,
   round: Pick<LeadRound, "marketId" | "roundId" | "status" | "reason" | "stages"> | undefined,
   stopping: boolean, note?: string,
   /** Record-only: the order this signal would have placed (shadowBuy). */
-  shadow?: Readonly<LeadShadowBuy>, recordOnly = false): Record<string, unknown> {
+  shadow?: Readonly<LeadShadowBuy>, recordOnly = false,
+  /** fairMode v1: this signal's v1 numbers (BinanceLeadStrategy.v1Eval). */
+  v1?: Readonly<LeadV1Eval>): Record<string, unknown> {
   // (source, venue, tradeId) is a signal: one trade can complete a 2 bp and a flow signal.
   const source = event.source ?? "2bp";
   const placed = round?.stages.find(stage => stage.signal.tradeId === event.tradeId && stage.signal.venue === event.venue
@@ -741,7 +752,8 @@ export function leadJournalFields(event: Extract<TradingEvent, { kind: "lead" }>
     shares: placed?.shares ?? would?.shares ?? null,
     run_mode: recordOnly ? "record_only" : "live", would_order_nth: would?.nth ?? null,
     fair: would?.fair ?? null, edge: would?.edge ?? null,
-    signal_source: source, net_btc: event.netBtc ?? null, flow_trades: event.flowTrades ?? null, spot_price: event.spotPrice ?? null };
+    signal_source: source, net_btc: event.netBtc ?? null, flow_trades: event.flowTrades ?? null, spot_price: event.spotPrice ?? null,
+    ...((placed?.v1 ?? v1) ? v1Fields(placed?.v1 ?? v1) : {}) };
 }
 
 /** The CLI's own record-only guard (user 2026-12-05), between the strategy and
@@ -831,7 +843,9 @@ export function leadOrderFields(round: Readonly<LeadRound> | undefined, stage: R
     t_signal_ms: diffMs(signalRecvMs, tradeTimeMs), t_decide_ms: diffMs(decisionMs, signalRecvMs),
     t_post_ms: diffMs(postSentMs, decisionMs), t_ack_ms: diffMs(ackMs, postSentMs), t_total_ms: diffMs(ackMs, tradeTimeMs),
     ask_gone_after_trade_ms: diffMs(askGoneMs, tradeTimeMs),
-    late_by_ms: shares !== null && orderFilled !== null && orderFilled < shares - 1e-8 ? diffMs(ackMs, askGoneMs) : null };
+    late_by_ms: shares !== null && orderFilled !== null && orderFilled < shares - 1e-8 ? diffMs(ackMs, askGoneMs) : null,
+    // fairMode v1 rounds only (an off round's line is unchanged).
+    ...(config?.fairMode === "v1" ? { fair_mode: "v1", ...v1Fields(stage?.v1) } : {}) };
 }
 
 /** One `lead_retry_shadow` line per round whose retries were off or used up
@@ -920,6 +934,89 @@ write: (fields: Record<string, unknown>, eventId: string) => void) {
   };
 }
 
+/** fairMode v1: the round's official target from the page's own endpoint
+ * (lead-signal docs/V1-LIVE-PLAN.md §3; it appears ~5 s after the open and
+ * equals gamma's priceToBeat). From second TARGET_FIRST_SEC, one request at a
+ * time, every TARGET_RETRY_MS, until it arrives or V1_TARGET_BY_SEC passes.
+ * Only for a round frozen with v1, so an account that does not run v1 sends
+ * nothing; a round the strategy has not registered yet is asked again. Never
+ * blocks: the reply becomes a `target` event the strategy validates itself. */
+export const TARGET_FIRST_SEC = 3, TARGET_RETRY_MS = 1000, TARGET_TIMEOUT_MS = 1500;
+export interface LeadTargetDeps {
+  now: () => number;
+  fetch: (url: URL, init: RequestInit) => Promise<Response>;
+  abort: AbortSignal;
+  /** Per market: the pending timer; and the markets finished (got it, gave up, not v1). */
+  timers: Map<string, ReturnType<typeof setTimeout>>;
+  done: Set<string>;
+  /** The round's frozen fairMode, undefined while the strategy has no round for it. */
+  fairMode: (marketId: string) => string | undefined;
+  stopped: () => boolean;
+  /** false: the event could not be ingested (the run is stopping). */
+  ingest: (event: Extract<TradingEvent, { kind: "target" }>) => boolean;
+  journal: (fields: Record<string, unknown>) => void;
+  failed: (error: unknown) => void;
+}
+export function leadTargetUrl(assetId: string, market: Pick<MarketInfo, "startsAt" | "endsAt">): URL {
+  const iso = (s: number) => new Date(s * 1000).toISOString().replace(".000Z", "Z");
+  const url = new URL("https://polymarket.com/api/crypto/crypto-price");
+  url.search = new URLSearchParams({ symbol: assetId.toUpperCase(), eventStartTime: iso(market.startsAt),
+    variant: "fiveminute", endDate: iso(market.endsAt), twapEnabled: "true", twapLookbackSeconds: "60" }).toString();
+  return url;
+}
+export function fetchLeadTarget(market: Pick<MarketInfo, "id" | "roundId" | "startsAt" | "endsAt">, assetId: AssetId,
+  deps: LeadTargetDeps): void {
+  if (deps.done.has(market.id) || deps.timers.has(market.id) || deps.now() / 1000 > market.startsAt + V1_TARGET_BY_SEC) return;
+  const url = leadTargetUrl(assetId, market);
+  let tries = 0, lastError: string | null = null;
+  const finish = (outcome: "ok" | "gave_up", price: number | null) => {
+    deps.timers.delete(market.id); deps.done.add(market.id);
+    deps.journal({ market_id: market.id, round_id: market.roundId, round_start: market.startsAt,
+      outcome, target: price, tries, last_error: lastError, at_ms: deps.now() });
+  };
+  const attempt = async (): Promise<void> => {
+    deps.timers.delete(market.id);
+    if (deps.stopped()) return;
+    // The round's frozen config decides; a round not run with v1 is never fetched.
+    const mode = deps.fairMode(market.id);
+    if (mode !== undefined && mode !== "v1") { deps.done.add(market.id); return; }
+    const startedMs = deps.now();
+    if (startedMs / 1000 > market.startsAt + V1_TARGET_BY_SEC) {
+      if (mode === "v1") finish("gave_up", null); else deps.done.add(market.id);
+      return;
+    }
+    if (mode === undefined) { later(TARGET_RETRY_MS); return; }
+    tries += 1;
+    // Only the request and its body are caught here; an ingest or journal
+    // failure after a price is not a reason to ask again.
+    let price: unknown;
+    try {
+      const response = await deps.fetch(url, { headers: { "User-Agent": PUBLIC_USER_AGENT, Accept: "application/json" },
+        signal: AbortSignal.any([deps.abort, AbortSignal.timeout(TARGET_TIMEOUT_MS)]) });
+      if (response.ok) {
+        const body = await response.json() as { openPrice?: unknown } | null;
+        price = body?.openPrice;
+        if (!(typeof price === "number" && Number.isFinite(price) && price > 0)) lastError = "open_price_null";
+      } else lastError = `http_${response.status}`;
+    } catch (error) {
+      lastError = error instanceof Error && error.name === "TimeoutError" ? "timeout" : "fetch_failed";
+    }
+    if (deps.stopped()) return;
+    if (typeof price === "number" && Number.isFinite(price) && price > 0) {
+      deps.done.add(market.id);
+      if (!deps.ingest({ kind: "target", assetId, marketId: market.id, roundId: market.roundId, price,
+        receivedAtUnix: deps.now() / 1000 })) return;
+      finish("ok", price); return;
+    }
+    later(Math.max(0, startedMs + TARGET_RETRY_MS - deps.now()));
+  };
+  // A failure here (the journal write) is reported, never an unhandled rejection.
+  const later = (ms: number) => deps.timers.set(market.id, setTimeout(() => {
+    attempt().catch(error => { deps.timers.delete(market.id); deps.done.add(market.id); deps.failed(error); });
+  }, ms));
+  later(Math.max(0, (market.startsAt + TARGET_FIRST_SEC) * 1000 - deps.now()));
+}
+
 export async function runPlatformCli(argv: string[]): Promise<void> {
   const options = parsePlatformOptions(argv);
   if (!options) return;
@@ -930,6 +1027,11 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
   let leadOrders: ReturnType<typeof createLeadOrderLog> | undefined;
   let syncDetector: ((config: Readonly<BinanceLeadConfig>) => void) | undefined;
   let strategyConfig = options.strategyConfigFile ? readStrategyConfig(options.strategyConfigFile) : undefined;
+  // fairMode v1 needs each round's official target, fetched only while markets
+  // are discovered continuously; with a fixed market list it would never buy.
+  if (explicitMarkets && strategyConfig?.config.fairMode === "v1") {
+    throw new CliInputError("fairMode v1 needs continuous market discovery; it cannot run with a fixed market list");
+  }
   if (strategyConfig) {
     if (strategyConfig.config.assetId !== options.assetId) {
       throw new CliInputError(`strategy configuration asset ${strategyConfig.config.assetId} does not match selected asset ${options.assetId}`);
@@ -946,6 +1048,9 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
   let marketTimer: ReturnType<typeof setTimeout> | undefined;
   const marketEndTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const marketEndsProcessed = new Set<string>();
+  /** fairMode v1: each market's pending target fetch, and the markets done (got, gave up, or not v1). */
+  const targetTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const targetsDone = new Set<string>();
   let discoveryTimer: ReturnType<typeof setInterval> | undefined;
   let discoveryPrewarmStartTimer: ReturnType<typeof setTimeout> | undefined;
   let discoveryBoundaryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1023,6 +1128,26 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       }
     };
     trigger();
+  };
+  const scheduleTargetFetch = (market: MarketInfo) => {
+    if (!strategy || !continuousMarkets || targetsDone.has(market.id) || targetTimers.has(market.id)) return;
+    const lead = strategy;
+    fetchLeadTarget(market, options.assetId, {
+      now: () => Date.now(), fetch: (url, init) => fetch(url, init), abort: discoveryAbort.signal,
+      timers: targetTimers, done: targetsDone,
+      fairMode: marketId => lead.roundConfigOf(marketId)?.fairMode,
+      stopped: () => Boolean(signalReason || primaryFailure),
+      ingest: event => {
+        try { connection?.platform.ingest(event); return true; }
+        catch (error) { primaryFailure ??= error; requestStop("target_event_failed"); return false; }
+      },
+      // kept: whether the round took it (a reply after second 20, or for a round
+      // joined mid-way, is refused by the strategy).
+      journal: fields => journal?.write("lead_target", { ...fields,
+        kept: fields.outcome === "ok" ? lead.roundTargetOf(market.id) === fields.target : null }, `lead_target:${market.id}`),
+      failed: error => reportError("target", "target_fetch_failed", { market_id: market.id,
+        message: safeEventMessage(error instanceof Error ? error.message : String(error)) }),
+    });
   };
   const interrupt = () => requestStop("SIGINT");
   const terminate = () => requestStop("SIGTERM");
@@ -1223,7 +1348,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       const journalLead = (event: Extract<TradingEvent, { kind: "lead" }>, stopping: boolean) => {
         if (!journal) return;
         const fields = { ...leadJournalFields(event, lead.roundAt(event.receivedAtUnix), stopping, lead.signalNote(event),
-          lead.shadowBuy(event), options.recordOnly), engine_ts: Date.now() / 1000 };
+          lead.shadowBuy(event), options.recordOnly, lead.v1Eval(event)), engine_ts: Date.now() / 1000 };
         setImmediate(() => journal?.write("lead_signal", fields, `lead:${JSON.stringify((event.source ?? "2bp") === "2bp" ? [event.assetId, event.venue, event.tradeId]
           : [event.assetId, event.source, event.venue, event.tradeId])}`));
       };
@@ -1360,7 +1485,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
     if (connection && !signalReason) {
       phase = "running";
       if (continuousMarkets) {
-        for (const market of selectedMarkets) scheduleMarketEnd(market);
+        for (const market of selectedMarkets) { scheduleMarketEnd(market); scheduleTargetFetch(market); }
         const discover = (target?: number, directOnly = false): Promise<void> => {
           if (discoveryJob || signalReason) return discoveryJob ?? Promise.resolve();
           discoveryJob = (async () => {
@@ -1380,7 +1505,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
               if (fresh.length) {
                 if (signalReason || primaryFailure) return;
                 await connection!.addMarkets(validateMarkets(fresh, options.assetId), discoveryAbort.signal);
-                for (const market of fresh) scheduleMarketEnd(market);
+                for (const market of fresh) { scheduleMarketEnd(market); scheduleTargetFetch(market); }
                 selectedMarkets = connection!.platform.market.list();
               }
             }
@@ -1613,6 +1738,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
     clearInterval(discoveryPrewarmTimer); clearTimeout(discoveryPrewarmStopTimer);
     clearTimeout(durationTimer); clearTimeout(marketTimer);
     for (const marketEndTimer of marketEndTimers.values()) clearTimeout(marketEndTimer);
+    for (const targetTimer of targetTimers.values()) clearTimeout(targetTimer);
+    targetTimers.clear();
     marketEndTimers.clear();
     // Finish any settlement pass that was already in flight before closing the
     // gateway. Pause new strategy decisions and cancel active orders first so

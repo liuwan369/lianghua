@@ -30,6 +30,7 @@ def default_config() -> dict:
             "directVenues": list(LEAD_VENUES), "openBandBp": 0, "openLine": "tick", "restAfterMissSec": 5, "regimePause": False,
             "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False, "regimePauseVolBp": 1.3,
             "signalSource": "2bp", "flowLiveWindowMs": 500, "flowLiveNetBtc": 40,
+            "fairMode": "off", "v1MinEdge": 0.05, "v1Shrink": 0.45,
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
             "ratchetStepUsd": None, "ratchetLiftUsd": None,
@@ -45,7 +46,8 @@ RETRY_MAX = 3
 ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
                 "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
                 "retryMax", "retrySameDirNoBand", "minAsk", "regimePauseVolBp",
-                "signalSource", "flowLiveWindowMs", "flowLiveNetBtc")
+                "signalSource", "flowLiveWindowMs", "flowLiveNetBtc",
+                "fairMode", "v1MinEdge", "v1Shrink")
 # binance-lead.ts / flow-signal.ts: the flow detector's bounds.
 FLOW_MIN_NET_BTC = 15
 FLOW_MAX_WINDOW_MS = 2000
@@ -167,6 +169,11 @@ def validate_config(config: dict) -> dict:
     within("flowLiveWindowMs", "成交流下单窗口", 0, FLOW_MAX_WINDOW_MS, low_open=True)
     if number("flowLiveNetBtc", "成交流下单净量") < FLOW_MIN_NET_BTC:
         raise ConfigValidationError(f"成交流下单净量不能低于 {FLOW_MIN_NET_BTC} BTC（更低时 40 天回测由正转负）")
+    # Fair value mode (2026-12-09): off, or v1 (the official target and the shrunk fair value decide).
+    if result["fairMode"] not in ("off", "v1"):
+        raise ConfigValidationError("定价方式只能是 off 或 v1")
+    within("v1MinEdge", "v1 优势下限", 0, 1, low_open=False)
+    within("v1Shrink", "v1 收缩系数", 0, 1, low_open=True)
     for key, label in (("maxQuoteAgeSeconds", "盘口最大年龄"), ("maxQuoteSkewSeconds", "盘口两边时间差")):
         if number(key, label) <= 0:
             raise ConfigValidationError(f"{label}必须是正数")

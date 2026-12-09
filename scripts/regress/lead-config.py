@@ -147,7 +147,8 @@ for just in JUST_RETIRED:
 ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
          "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
          "retryMax", "retrySameDirNoBand", "minAsk",
-         "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc")
+         "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc",
+         "fairMode", "v1MinEdge", "v1Shrink")
 for missing in defaults:
     if missing in ADDED:
         continue                     # added after a revision was published: backfilled, below
@@ -175,6 +176,13 @@ for field in ("retrySameDirNoBand",):
 for gone in ("flowLive", "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc"):
     assert gone not in defaults, gone
     assert gone not in validate_config({**defaults, gone: 15}), f"a sent {gone} is dropped"
+# Fair mode (2026-12-09): off by default; v1 with v1MinEdge [0, 1] and v1Shrink (0, 1]; an older file is off.
+assert (defaults["fairMode"], defaults["v1MinEdge"], defaults["v1Shrink"]) == ("off", 0.05, 0.45)
+assert (old["fairMode"], old["v1MinEdge"], old["v1Shrink"]) == ("off", 0.05, 0.45)
+assert validate_config({**defaults, "fairMode": "v1", "v1MinEdge": 0, "v1Shrink": 1})["fairMode"] == "v1"
+for key, bad in (("fairMode", "on"), ("fairMode", None), ("v1MinEdge", -0.01), ("v1MinEdge", 1.01), ("v1MinEdge", "0.05"),
+                 ("v1MinEdge", None), ("v1Shrink", 0), ("v1Shrink", 1.2), ("v1Shrink", True)):
+    assert rejected({**defaults, key: bad}), f"{key}={bad!r}"
 # The signal source (2026-12-07): 2 bp by default; flow places with its own detector.
 assert (defaults["signalSource"], defaults["flowLiveWindowMs"], defaults["flowLiveNetBtc"]) == ("2bp", 500, 40)
 assert validate_config({**defaults, "signalSource": "flow"})["signalSource"] == "flow"
@@ -188,7 +196,10 @@ assert validate_config({**defaults, "flowLiveNetBtc": 15})["flowLiveNetBtc"] == 
 flow_cases = ([("regimePauseVolBp", v) for v in (0, 0.01, 0.89, 1.3, 10, 10.01)]
               + [("flowLiveNetBtc", v) for v in (14.99, 15, 40, 1000)]
               + [("flowLiveWindowMs", v) for v in (0, 0.5, 500, 2000, 2001)]
-              + [("signalSource", v) for v in ("2bp", "flow", "bybit", None)])
+              + [("signalSource", v) for v in ("2bp", "flow", "bybit", None)]
+              + [("fairMode", v) for v in ("off", "v1", "on", None)]
+              + [("v1MinEdge", v) for v in (-0.01, 0, 0.05, 1, 1.01)]
+              + [("v1Shrink", v) for v in (0, 0.01, 0.45, 1, 1.01)])
 engine_says = engine(
     "const { normalizeBinanceLeadConfig } = await load('strategies/binance-lead.js');\n"
     "console.log(JSON.stringify(payload.map(([k, v]) => { try { normalizeBinanceLeadConfig({ [k]: v }); return true; }"

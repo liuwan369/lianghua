@@ -187,6 +187,17 @@ LEAD_ORDER_NUMBERS = ("round_start", "relay_recv_ms", "trade_time_ms", "signal_r
                       "taker_shares", "maker_shares", "signals300", "vol300_bp",
                       # Size by edge (cli/platform.ts leadOrderFields) and the exit sell (leadExitOrderFields).
                       "fair", "edge", "edge_shares", "bid_at_signal", "proceeds_usd")
+# fairMode v1 (2026-12-09, cli/platform.ts v1Fields): on lead_signal and lead_order.
+LEAD_V1_NUMBERS = ("v1_p", "v1_f", "v1_edge", "v1_edge_up", "v1_edge_down", "v1_b", "v1_target", "v1_mid", "v1_d_now")
+
+
+def _v1_fields(record):
+    result = {field: _number(record.get(field)) for field in LEAD_V1_NUMBERS}
+    result["v1_side"] = record.get("v1_side") if record.get("v1_side") in ("UP", "DOWN") else None
+    result["v1_same"] = record.get("v1_same") if isinstance(record.get("v1_same"), bool) else None
+    return result
+
+
 LATENCY_METRICS = frozenset({
     "durable_commit", "order_sign", "trigger_to_http_post", "decision_to_http_post",
     "order_submit_roundtrip", "order_http_ack", "reaction", "authenticated_trade_report", "cancel_http_ack",
@@ -755,6 +766,7 @@ def _projection(record):
         for field in ("move_bp", "ref_price", "open_price", "open_mean60", "received_at", "trade_time_ms",
                       "relay_recv_ms", "limit_price", "ask_at_signal", "would_order_nth", "fair", "edge"):
             result[field] = _number(record.get(field))
+        result.update(_v1_fields(record))
         # 2026-12-05: a record-only run's line (outcome would_order: the order it
         # would have sent, never sent). Absent = live.
         result["run_mode"] = "record_only" if record.get("run_mode") == "record_only" else "live"
@@ -803,6 +815,8 @@ def _projection(record):
             result[field] = _text(record.get(field))
         for field in LEAD_ORDER_NUMBERS:
             result[field] = _number(record.get(field))
+        result.update(_v1_fields(record))
+        result["fair_mode"] = "v1" if record.get("fair_mode") == "v1" else "off"
         trade_id = record.get("trade_id")
         result["trade_id"] = _text(trade_id) if isinstance(trade_id, str) else _number(trade_id)
         result["direction"] = record.get("direction") if record.get("direction") in ("UP", "DOWN") else None

@@ -19,6 +19,11 @@
     // The pause's volatility line (2026-12-09); only used with 行情太乱就暂停 on.
     ["regimePauseVolBp", "行情太乱：波动门槛（bp/秒）", "开着「行情太乱就暂停」时，信号前 5 分钟每秒波动超过这个数就不买；建议 1.3", "0.01", "number"],
   ];
+  // Fair value mode v1 (2026-12-09): its two numbers, used only with 定价方式 = v1.
+  const V1 = [
+    ["v1MinEdge", "v1：优势下限", "定价方式 v1 时用：收缩后的公允价 − 卖价 − 吃单费不到这个数就不买；回测 0.05；0–1", "0.01", "number"],
+    ["v1Shrink", "v1：收缩系数", "定价方式 v1 时用：公允价往平台中间价收多少；回测拟合 0.45；大于 0、不超过 1", "0.01", "number"],
+  ];
   const HOW = [
     ["shares", "每场股数", "每单买多少股", "1", "number"],
     ["limitPremium", "限价加价", "限价 = 信号时卖价 + 这个数", "0.01", "number"],
@@ -41,7 +46,7 @@
     ["flowLiveWindowMs", "成交流下单：窗口（毫秒）", "成交流当信号源时用；不超过 2000", "10", "number"],
     ["flowLiveNetBtc", "成交流下单：净量（BTC）", "成交流当信号源时用；不低于 15", "1", "number"],
   ];
-  const FIELDS = [...SIGNAL, ...WHEN, ...HOW, ...RISK, ...FLOW_LIVE];
+  const FIELDS = [...SIGNAL, ...WHEN, ...HOW, ...RISK, ...FLOW_LIVE, ...V1];
   const ADVANCED = [
     ["maxQuoteAgeSeconds", "盘口最大年龄（秒）", "盘口比这个旧就不下单", "0.1", "number"],
     ["maxQuoteSkewSeconds", "两边盘口时间差（秒）", "UP/DOWN 两边盘口时间相差超过这个就不下单", "0.1", "number"],
@@ -54,7 +59,7 @@
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
-    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
+    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"];
 
   // inputs: {<field>: string, openLine, tokyoRelay: bool, leadVenues/directVenues: string[]} -> {config, errors}
@@ -97,6 +102,8 @@
     check("regimePauseVolBp", (v) => v > 0 && v <= 10, "大于 0、不超过 10");
     check("flowLiveWindowMs", (v) => v > 0 && v <= 2000, "大于 0、不超过 2000 毫秒");
     check("flowLiveNetBtc", (v) => v >= 15, "不低于 15 BTC");
+    check("v1MinEdge", (v) => v >= 0 && v <= 1, "0–1 之间");
+    check("v1Shrink", (v) => v > 0 && v <= 1, "大于 0、不超过 1");
     const venues = ALL_VENUES.filter((venue) => (inputs.leadVenues || []).includes(venue));
     if (!venues.length) errors.leadVenues = "至少选一家交易所";
     config.leadVenues = venues;
@@ -106,6 +113,7 @@
     config.regimePause = inputs.regimePause === true;
     config.retrySameDirNoBand = inputs.retrySameDirNoBand === true;
     config.signalSource = inputs.signalSource === "flow" ? "flow" : "2bp";
+    config.fairMode = inputs.fairMode === "v1" ? "v1" : "off";
     const ordered = Object.fromEntries(CONFIG_KEYS.map((key) => [key, config[key]]));
     return { config: ordered, errors };
   };
@@ -134,6 +142,10 @@
     if (inputs.retryMax === "") inputs.retryMax = "0";
     // An older config has no pause line: the engine's default 1.3.
     if (inputs.regimePauseVolBp === "") inputs.regimePauseVolBp = "1.3";
+    // An older config has no fair mode: off, the backtest's v1 numbers.
+    inputs.fairMode = config?.fairMode === "v1" ? "v1" : "off";
+    if (inputs.v1MinEdge === "") inputs.v1MinEdge = "0.05";
+    if (inputs.v1Shrink === "") inputs.v1Shrink = "0.45";
     return inputs;
   };
 
@@ -251,6 +263,9 @@
       ${group("信号源", html`
         <label class="field"><span>用哪个信号下单</span><select data-field="signalSource"><option value="2bp">2bp（涨跌 2 个基点）</option><option value="flow">成交流（四路吃单量）</option></select><small data-source-note></small></label>
         ${FLOW_LIVE.map(field)}`, "下次启动生效；另一个信号源照样判、照样记，只是不下单")}
+      ${group("定价方式", html`
+        <label class="field"><span>怎么决定买不买、买哪边</span><select data-field="fairMode"><option value="off">现规则（开盘线、卖价范围、优势下限）</option><option value="v1">v1（官方目标价 + 收缩公允价）</option></select><small data-fair-note></small></label>
+        ${V1.map(field)}`, "从下一场生效；v1 下开盘线范围、行情太乱就暂停、优势下限不起作用，改用 v1 自己的优势下限")}
       ${group("信号", html`
         <div class="field"><span>信号交易所</span><div class="checks">${ALL_VENUES.map((venue) => html`<label><input type="checkbox" data-venue="${venue}"> ${VENUES[venue]}</label>`)}</div><small data-note="leadVenues">哪几家的合约成交算信号；至少一家</small></div>
         <div class="field"><span>东京转发</span><div class="checks"><label><input type="checkbox" data-field="tokyoRelay"> 开启</label></div><small>同时接东京转发的成交，谁先到用谁</small></div>
@@ -282,6 +297,7 @@
     for (const [key] of [...FIELDS, ...ADVANCED]) inputs[key] = $(`[data-field="${key}"]`).value;
     inputs.openLine = $('[data-field="openLine"]').value;
     inputs.signalSource = $('[data-field="signalSource"]').value;
+    inputs.fairMode = $('[data-field="fairMode"]').value;
     inputs.tokyoRelay = $('[data-field="tokyoRelay"]').checked;
     inputs.regimePause = $('[data-field="regimePause"]').checked;
     inputs.retrySameDirNoBand = $('[data-field="retrySameDirNoBand"]').checked;
@@ -294,7 +310,8 @@
     for (const [key] of [...FIELDS, ...ADVANCED]) $(`[data-field="${key}"]`).value = inputs[key];
     $('[data-field="openLine"]').value = inputs.openLine;
     $('[data-field="signalSource"]').value = inputs.signalSource;
-    sourceNote();
+    $('[data-field="fairMode"]').value = inputs.fairMode;
+    sourceNote(); fairNote();
     $('[data-field="tokyoRelay"]').checked = inputs.tokyoRelay;
     $('[data-field="regimePause"]').checked = inputs.regimePause;
     $('[data-field="retrySameDirNoBand"]').checked = inputs.retrySameDirNoBand;
@@ -320,6 +337,14 @@
     }
   };
   $('[data-field="signalSource"]').addEventListener("change", sourceNote);
+  // The fair mode note: red while v1 is chosen (it decides real orders).
+  const fairNote = () => {
+    const v1 = $('[data-field="fairMode"]').value === "v1";
+    const node = $("[data-fair-note]");
+    node.textContent = v1 ? "v1 会用真钱下单：开盘后约 5 秒拿到官方目标价，拿不到这一场不买；最后 60 秒不买" : "现规则";
+    node.classList.toggle("bad", v1);
+  };
+  $('[data-field="fairMode"]').addEventListener("change", fairNote);
   const NOTES = Object.fromEntries([...FIELDS, ...ADVANCED].map(([key, , note]) => [key, note]));
   NOTES.leadVenues = "哪几家的合约成交算信号；至少一家";
   const showErrors = (errors) => {

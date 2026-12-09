@@ -107,6 +107,17 @@ export interface BinanceLeadConfig {
    * taker BTC (>= 15) over the four feeds. Read when the engine starts. */
   flowLiveWindowMs: number;
   flowLiveNetBtc: number;
+  /** Fair value mode (user 2026-12-09, account 3; lead-signal docs/V1-LIVE-PLAN.md):
+   * "off" today's rules; "v1" the official target, the venue's basis to it,
+   * the shrunk fair value and its edge decide which side is bought and
+   * whether (openBand, regimePause and minEdge do not apply). Frozen per round
+   * like every field. Backtest: lead-signal baselines/v1-entry-2026-12-09. */
+  fairMode: FairMode;
+  /** v1: the least edge (F - ask - taker fee) bought, [0, 1]. */
+  v1MinEdge: number;
+  /** v1: shrink k in F = logit^-1(logit mid + k (logit P - logit mid)), (0, 1];
+   * 0.45 was fitted on London 11-19..11-25 and frozen. */
+  v1Shrink: number;
   maxQuoteAgeSeconds: number;
   maxQuoteSkewSeconds: number;
   roundBudgetUsd?: number;
@@ -127,6 +138,16 @@ export const RETIRED_CONFIG_KEYS = ["entryOrder", "restShadow", "exitOnReverse",
   "flowShadow", "flowCustomWindowMs", "flowCustomNetBtc"] as const;
 /** The signal that places orders (BinanceLeadConfig.signalSource). */
 export type SignalSource = "2bp" | "flow";
+/** How a signal is priced (BinanceLeadConfig.fairMode). */
+export type FairMode = "off" | "v1";
+type TargetEvent = Extract<TradingEvent, { kind: "target" }>;
+/** v1: the round's official target (TargetEvent), kept from its first valid copy. */
+export interface LeadTarget { price: number; receivedAtUnix: number }
+/** v1's numbers for one signal: bp, seconds, probabilities. */
+export interface LeadV1Eval {
+  target: number; b: number; dNow: number; vol: number; left: number; mid: number;
+  p: number; f: number; edgeUp: number; edgeDown: number; edge: number; side: LeadDirection; same: boolean;
+}
 /** Most retries a round can be configured for. */
 export const RETRY_MAX = 3;
 type LeadEvent = Extract<TradingEvent, { kind: "lead" }>;
@@ -170,6 +191,8 @@ export interface LeadStage {
   fair?: number;
   edge?: number;
   edgeShares?: number;
+  /** fairMode v1's numbers at the decision (absent unless the round ran v1). */
+  v1?: LeadV1Eval;
 }
 /** Retry after a miss: the first signal after a 0-share buy that a retry
  * would have been sent on, recorded when none was (the switch off, or the
@@ -213,6 +236,8 @@ export interface LeadRound {
   stages: LeadStage[];
   retryShadow?: LeadRetryShadow;
   latest?: LeadQuote;
+  /** fairMode v1: the official target, once a valid copy arrived. */
+  target?: LeadTarget;
 }
 export interface BinanceLeadState {
   schemaVersion: 1;
@@ -243,7 +268,7 @@ export interface LeadShadowBuy {
   direction: LeadDirection; tokenId: string; price: number; shares: number; askAtSignal: number;
   /** This round's passing signals so far, this one included: 1 is the one a live run buys. */
   nth: number;
-  fair?: number; edge?: number;
+  fair?: number; edge?: number; v1?: LeadV1Eval;
 }
 
 export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze({
@@ -251,7 +276,7 @@ export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze(
   limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_SIGNAL_VENUES], tokyoRelay: true,
   directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, minEdge: null, minAsk: null,
   retryMax: 0, retrySameDirNoBand: false, regimePauseVolBp: REGIME_PAUSE_VOL_BP,
-  signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40,
+  signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, fairMode: "off", v1MinEdge: 0.05, v1Shrink: 0.45,
   maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
 /** Every config field; anything else in a saved config (retired settings) is dropped. */
@@ -301,6 +326,30 @@ export function leadFairValue(signal: Pick<LeadSignalRecord, "price" | "openMean
   const sd = sigma * Math.sqrt(Math.max(1, secondsLeft - TWAP_DISCOUNT_SEC));
   const up = normalCdf(Math.log(signal.price / signal.openMean60) / sd);
   return signal.direction === "UP" ? up : 1 - up;
+}
+/** v1 (lead-signal scripts/entry_v2.py fair()): the settle is the 60 s TWAP. */
+export const V1_TWAP_SEC = 60;
+/** The error between "venue price less its basis" and Chainlink, bp (measured
+ * on London 11-19..11-26). */
+export const V1_BASIS_SD_BP = 1.44;
+/** A target counts only if it arrived within this many seconds of the open;
+ * the CLI stops fetching then. */
+export const V1_TARGET_BY_SEC = 20;
+/** A basis this far off means a wrong target, not a market (a guard; the
+ * backtest's basis stayed within a few bp). */
+const V1_MAX_BASIS_BP = 50;
+/** P(Up) before the TWAP window (left > 60 s): mu = d_now, var = vol^2 (left -
+ * 40) plus the basis error; undefined inside the window, where v1 does not buy. */
+export function v1FairUp(dNowBp: number, secondsLeft: number, volBp: number): number | undefined {
+  if (!finite(dNowBp) || !finite(volBp) || !finite(secondsLeft) || !(secondsLeft > V1_TWAP_SEC)) return undefined;
+  const v = Math.max(volBp, 0.01);                       // backtest: max(var, 1e-4)
+  const variance = v * v * (secondsLeft - (2 * V1_TWAP_SEC) / 3);
+  return normalCdf(dNowBp / Math.sqrt(Math.max(variance, 1e-6) + V1_BASIS_SD_BP ** 2));
+}
+const logitClipped = (p: number) => { const q = Math.min(1 - 1e-4, Math.max(1e-4, p)); return Math.log(q / (1 - q)); };
+/** F = logit^-1(logit mid + k (logit P - logit mid)), logits clipped at 1e-4. */
+export function v1Shrink(p: number, mid: number, k: number): number {
+  return 1 / (1 + Math.exp(-(logitClipped(mid) + k * (logitClipped(p) - logitClipped(mid)))));
 }
 /** The round's buy that holds its position: the one that got shares (a retry
  * is only sent after the buys before it got none), else the first buy. */
@@ -431,6 +480,9 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
   if (!positive(config.regimePauseVolBp) || config.regimePauseVolBp > 10) throw new Error("regimePauseVolBp must be in (0, 10]");
   if (config.signalSource !== "2bp" && config.signalSource !== "flow") throw new Error("signalSource must be 2bp or flow");
   normalizeFlowParams({ windowMs: config.flowLiveWindowMs, minNetBtc: config.flowLiveNetBtc });
+  if (config.fairMode !== "off" && config.fairMode !== "v1") throw new Error("fairMode must be off or v1");
+  if (!finite(config.v1MinEdge) || config.v1MinEdge < 0 || config.v1MinEdge > 1) throw new Error("v1MinEdge must be in [0, 1]");
+  if (!finite(config.v1Shrink) || !(config.v1Shrink > 0) || config.v1Shrink > 1) throw new Error("v1Shrink must be in (0, 1]");
   for (const key of ["roundBudgetUsd", "totalBudgetUsd"] as const) {
     if (config[key] !== undefined && !positive(config[key])) throw new Error(`${key} must be positive when supplied`);
   }
@@ -465,6 +517,8 @@ export class BinanceLeadStrategy implements StrategyPlugin {
    * lead_signal line only, and each round's count of them. Not persisted. */
   private shadowNote?: { source: string; venue: string; tradeId: number; buy: LeadShadowBuy };
   private readonly shadowCounts = new Map<string, number>();
+  /** fairMode v1: the latest signal's v1 numbers, for its lead_signal line only. Not persisted. */
+  private v1Note?: { source: string; venue: string; tradeId: number; v1: LeadV1Eval };
   /** Strategy clock of the latest event; updateConfig has no context of its own. */
   private lastNow = 0;
   private pendingSave = false;
@@ -528,9 +582,24 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     return note && note.source === (event.source ?? "2bp") && note.venue === event.venue && note.tradeId === event.tradeId
       ? note.buy : undefined;
   }
+  /** fairMode v1: this signal's v1 numbers, when it was the latest one judged. */
+  v1Eval(event: Pick<LeadEvent, "venue" | "tradeId" | "source">): Readonly<LeadV1Eval> | undefined {
+    const note = this.v1Note;
+    return note && note.source === (event.source ?? "2bp") && note.venue === event.venue && note.tradeId === event.tradeId
+      ? note.v1 : undefined;
+  }
   /** The running round's config without cloning the state. Callers must not mutate it. */
   activeRoundConfig(now: number): Readonly<BinanceLeadConfig> | undefined {
     return this.roundAt(now)?.config;
+  }
+  /** The frozen config of the round of this market (any status), for the CLI's
+   * target fetch: whether the round runs v1. Callers must not mutate it. */
+  roundConfigOf(marketId: string): Readonly<BinanceLeadConfig> | undefined {
+    return this.roundsByMarket.get(marketId)?.config;
+  }
+  /** fairMode v1: the official target the round kept (recordTarget), if any. */
+  roundTargetOf(marketId: string): number | undefined {
+    return this.roundsByMarket.get(marketId)?.target?.price;
   }
   snapshot(): BinanceLeadState { return this.exportState(); }
   getStatus() {
@@ -571,7 +640,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   onEvent(event: TradingEvent, context: StrategyContext): readonly StrategyAction[] {
     if (!Number.isFinite(context.now)) return [];
     this.latestNow = context.now;
-    if (event.kind === "lead" && event.assetId !== this.state.config.assetId) return [];
+    if ((event.kind === "lead" || event.kind === "target") && event.assetId !== this.state.config.assetId) return [];
     this.lastNow = context.now;
     let changed = this.discover(context) || this.pendingSave;
     this.pendingSave = false;
@@ -670,6 +739,8 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       }
       // The book in force is tracked while paused or blocked too.
       if (event.kind === "book") changed = this.updateLatest(round, event, context.now) || changed;
+      // fairMode v1's target is a fact of the round: kept while paused or blocked too.
+      if (event.kind === "target") changed = this.recordTarget(round, event) || changed;
       const marketBlocked = context.account.risk.blockedMarketIds?.includes(round.marketId) === true;
       const blocked = this.state.paused ? "已暂停新增交易"
         : marketBlocked ? "本场订单等待交易所确认"
@@ -711,7 +782,8 @@ export class BinanceLeadStrategy implements StrategyPlugin {
         const { stage } = decision;
         this.shadowNote = { source: event.source ?? "2bp", venue: event.venue, tradeId: event.tradeId, buy: { direction: stage.direction, tokenId: stage.tokenId,
           price: stage.price, shares: stage.shares, askAtSignal: stage.askAtSignal, nth,
-          ...(stage.fair !== undefined ? { fair: stage.fair } : {}), ...(stage.edge !== undefined ? { edge: stage.edge } : {}) } };
+          ...(stage.fair !== undefined ? { fair: stage.fair } : {}), ...(stage.edge !== undefined ? { edge: stage.edge } : {}),
+          ...(stage.v1 ? { v1: stage.v1 } : {}) } };
         round.reason = `只记录：本会买${stage.direction === "UP" ? "涨" : "跌"}，限价 ${stage.price}，${stage.shares} 股（不下单）`;
         changed = true;
         continue;
@@ -732,6 +804,9 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   private decide(round: LeadRound, event: LeadEvent, context: StrategyContext, knownClients: ReadonlySet<string>,
     retry = 0): { stage: LeadStage; order: Omit<OrderRequest, "strategyId"> } | undefined {
     const config = round.config;
+    // fairMode v1 replaces the open band, the regime pause and minEdge with its
+    // own fair value and edge; every other rule still applies.
+    const v1Mode = config.fairMode === "v1";
     const sinceOpen = event.receivedAtUnix - round.startsAt;
     if (!(sinceOpen >= config.fromSec && sinceOpen < config.toSec)) {
       round.reason = `信号在开盘后 ${sinceOpen.toFixed(1)} 秒，不在本场 [${config.fromSec}, ${config.toSec}) 秒内`;
@@ -739,7 +814,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     }
     // retrySameDirNoBand: a retry in the first buy's direction skips the band.
     const bandFree = retry > 0 && config.retrySameDirNoBand && event.direction === round.stages[0]?.direction;
-    if (config.openBandBp > 0 && !bandFree) {
+    if (config.openBandBp > 0 && !bandFree && !v1Mode) {
       // The open must be this round's: the detector keys it by trade time.
       const mean = config.openLine === "mean60";
       const open = mean ? event.openMean60 : event.openPrice;
@@ -761,6 +836,23 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (!latest.freshOnArrival) {
       round.reason = `当前盘口到达时不新鲜（${latest.staleReason ?? "未知"}），等下一个信号`; return undefined;
     }
+    // fairMode v1 (lead-signal scripts/entry_v2.py trade()): buy the side F
+    // favours; the first version buys only a signal in that same direction.
+    // Judged after the book checks and before maxAsk, so every signal v1 could
+    // price has its numbers on its lead_signal line.
+    let v1: LeadV1Eval | undefined;
+    if (v1Mode) {
+      const judged = this.judgeV1(round, event, latest);
+      if (typeof judged === "string") { round.reason = judged; return undefined; }
+      v1 = judged;
+      this.v1Note = { source: event.source ?? "2bp", venue: event.venue, tradeId: event.tradeId, v1 };
+      if (!(v1.edge >= config.v1MinEdge)) {
+        round.reason = `v1 优势 ${v1.edge.toFixed(3)} 低于 ${config.v1MinEdge}，等下一个信号`; return undefined;
+      }
+      if (!v1.same) {
+        round.reason = `v1 看好${v1.side === "UP" ? "涨" : "跌"}，和信号方向相反，第一版不买，等下一个信号`; return undefined;
+      }
+    }
     const direction = event.direction;
     const tokenId = direction === "UP" ? round.upTokenId : round.downTokenId;
     const ask = (direction === "UP" ? latest.upAsk : latest.downAsk)!;
@@ -772,7 +864,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     if (config.minAsk !== null && ask < config.minAsk - EPS) {
       round.reason = `卖价 ${priceText(ask)} 低于下限 ${priceText(config.minAsk)}，等下一个信号`; return undefined;
     }
-    if (config.regimePause) {
+    if (config.regimePause && !v1Mode) {
       // Without both measures (under 300 s of history: the first 5 min after a
       // restart) the market cannot be judged calm; the pause is on, so skip
       // (user 2026-11-28: 11-27 22:45, account 3 4 min after a restart bought
@@ -799,12 +891,12 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     const left = round.endsAt - event.receivedAtUnix;
     const fair = leadFairValue(event, left);
     const edge = fair === undefined ? undefined : fair - price - TAKER_FEE_RATE * price * (1 - price);
-    if (config.minEdge !== null && edge === undefined) {
+    if (config.minEdge !== null && edge === undefined && !v1Mode) {
       // No fair value (no 60 s open mean or no volatility yet, e.g. after a
       // restart): the edge cannot be checked against the minimum; skip.
       round.reason = "算不出优势（行情数据不全，刚启动），开着优势下限，等下一个信号"; return undefined;
     }
-    if (config.minEdge !== null && edge !== undefined && edge < config.minEdge) {
+    if (config.minEdge !== null && edge !== undefined && edge < config.minEdge && !v1Mode) {
       round.reason = `优势 ${edge.toFixed(2)} 低于 ${config.minEdge}，等下一个信号`; return undefined;
     }
     const shares = leadShares(config.shares, price);
@@ -818,9 +910,57 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       direction, tokenId, clientOrderId: `${this.state.instanceId}:${round.marketId}:${retry ? `retry${retry}` : "1"}`,
       price, shares, createdAt: context.now, status: "CREATED", filledShares: 0,
       signal: { ...signal }, askAtSignal: ask,
-      ...(fair !== undefined && edge !== undefined ? { fair, edge } : {}) };
+      ...(fair !== undefined && edge !== undefined ? { fair, edge } : {}), ...(v1 ? { v1 } : {}) };
     const funded = this.fund(round, stage, context, knownClients);
     return funded;
+  }
+
+  /** fairMode v1: keep the round's official target from its first valid copy:
+   * this round's market and id, a positive price, arrived within
+   * V1_TARGET_BY_SEC of the open. Anything else is ignored. */
+  private recordTarget(round: LeadRound, event: TargetEvent): boolean {
+    if (round.config.fairMode !== "v1" || round.target || event.marketId !== round.marketId || event.roundId !== round.roundId
+      || !positive(event.price) || !finite(event.receivedAtUnix)
+      || !(event.receivedAtUnix >= round.startsAt && event.receivedAtUnix <= round.startsAt + V1_TARGET_BY_SEC)) return false;
+    round.target = { price: event.price, receivedAtUnix: event.receivedAtUnix };
+    return true;
+  }
+
+  /** v1's numbers for this signal (lead-signal scripts/entry_v2.py), or why
+   * they cannot be had (the round's reason). b is the venue's own 60 s
+   * pre-open mean against the official target; d_now the signal's price less
+   * b, against the target; the fair value is shrunk toward the book's Up mid. */
+  private judgeV1(round: LeadRound, event: LeadEvent, latest: LeadQuote): LeadV1Eval | string {
+    const target = round.target?.price;
+    if (!positive(target)) return `v1：本场官方目标价还没拿到（开盘后 ${V1_TARGET_BY_SEC} 秒内拿不到本场不交易），等下一个信号`;
+    const left = round.endsAt - event.receivedAtUnix;
+    if (!(left > V1_TWAP_SEC)) return `v1：已进结算均价窗口（剩 ${left.toFixed(1)} 秒），第一版不买`;
+    // The mean must be this round's: the detector keys it by trade time.
+    if (!positive(event.openMean60) || Math.floor(event.tradeTimeMs / 300_000) * 300 !== round.startsAt) {
+      return "v1：本场开盘前 60 秒均价未知，算不出基差，等下一个信号";
+    }
+    if (!finite(event.vol300Bp)) return "v1：行情数据不满 5 分钟，算不出波动，等下一个信号";
+    const { upBid, upAsk, downAsk } = latest;
+    if (!unitPrice(upBid) || !unitPrice(upAsk) || !unitPrice(downAsk)) return "v1：涨的一边没有买价，算不出中间价，等下一个信号";
+    const b = Math.log(event.openMean60 / target) * 1e4;
+    if (!(Math.abs(b) <= V1_MAX_BASIS_BP)) return `v1：基差 ${b.toFixed(1)} bp 异常（目标价可能不对），等下一个信号`;
+    const dNow = Math.log(event.price / target) * 1e4 - b;
+    const p = v1FairUp(dNow, left, event.vol300Bp);
+    if (p === undefined) return "v1：算不出公允价，等下一个信号";
+    const mid = (upBid + upAsk) / 2;
+    const f = v1Shrink(p, mid, round.config.v1Shrink);
+    const fee = (a: number) => TAKER_FEE_RATE * a * (1 - a);
+    const edgeUp = f - upAsk - fee(upAsk), edgeDown = (1 - f) - downAsk - fee(downAsk);
+    const side: LeadDirection = edgeUp >= edgeDown ? "UP" : "DOWN";   // backtest: eU >= eD
+    return { target, b, dNow, vol: event.vol300Bp, left, mid, p, f, edgeUp, edgeDown,
+      edge: Math.max(edgeUp, edgeDown), side, same: side === event.direction };
+  }
+
+  private static isV1Eval(value: unknown): value is LeadV1Eval {
+    const r = value as Partial<LeadV1Eval> | null;
+    return !!r && typeof r === "object"
+      && [r.target, r.b, r.dNow, r.vol, r.left, r.mid, r.p, r.f, r.edgeUp, r.edgeDown, r.edge].every(finite)
+      && validDirection(r.side) && typeof r.same === "boolean";
   }
 
   /** Retry after a miss (retryMax). Judged only once the round's latest buy
@@ -1119,6 +1259,8 @@ export class BinanceLeadStrategy implements StrategyPlugin {
           && !BinanceLeadStrategy.isOldRetryShadow(round.retryShadow))) throw new Error("invalid persisted binance-lead round");
       // The book seen by a previous process is not the book in force now.
       delete round.latest;
+      // A malformed v1 target is dropped: the round then waits as if none came.
+      if (round.target !== undefined && !(positive(round.target?.price) && finite(round.target?.receivedAtUnix))) delete round.target;
       // Records an older engine kept: the 3rd-reverse-signal shadow exit
       // (removed 2026-11-17), the exit on a reverse signal and its sell, and the
       // reverse-only retry's shadow (removed 2026-11-30).
@@ -1155,6 +1297,7 @@ export class BinanceLeadStrategy implements StrategyPlugin {
           || (stage.fair !== undefined && !(finite(stage.fair) && stage.fair >= 0 && stage.fair <= 1))
           || (stage.edge !== undefined && !finite(stage.edge))
           || (stage.edgeShares !== undefined && !positive(stage.edgeShares))
+          || (stage.v1 !== undefined && !BinanceLeadStrategy.isV1Eval(stage.v1))
           || (stage.firstFillAt !== undefined && !finite(stage.firstFillAt))
           || !unitPrice(stage.askAtSignal) || stage.price > stage.askAtSignal + round.config.limitPremium + EPS
           // A BUY below its limit gets more than `shares` for the same budget

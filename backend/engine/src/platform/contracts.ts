@@ -442,6 +442,10 @@ export type TradingEvent =
       source?: "2bp" | "flow";
       /** Flow only: the window's net taker BTC (signed) and its trade count. */
       netBtc?: number; flowTrades?: number; spotPrice?: number }
+  /** fairMode v1: the round's official price to beat (Polymarket crypto-price
+   * openPrice, the 60 s Chainlink TWAP before the open), fetched by the CLI;
+   * receivedAtUnix is our wall clock when the reply arrived. */
+  | { kind: "target"; assetId: AssetId; marketId: string; roundId: string; price: number; receivedAtUnix: number }
   | { kind: "fill"; fill: TradeFill; marketId?: string; roundId?: string; assetId?: AssetId }
   | { kind: "order"; order: OrderRecord; marketId?: string; roundId?: string; assetId?: AssetId }
   | { kind: "account"; snapshot: AccountSnapshot }
