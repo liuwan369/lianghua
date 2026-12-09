@@ -147,7 +147,7 @@ for just in JUST_RETIRED:
 ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
          "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
          "retryMax", "retrySameDirNoBand", "minAsk",
-         "signalSource", "flowLiveWindowMs", "flowLiveNetBtc")
+         "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc")
 for missing in defaults:
     if missing in ADDED:
         continue                     # added after a revision was published: backfilled, below
@@ -158,6 +158,11 @@ assert old["restAfterMissSec"] == 5, "an older config without the hold gets the 
 assert rejected({**defaults, "restAfterMissSec": 0}), "0 s would rest a GTC to the close"
 assert old["regimePause"] is False, "an older config keeps trading in a wild market"
 assert validate_config({**defaults, "regimePause": True})["regimePause"] is True
+# The pause's volatility line (2026-12-09): 1.3 by default, (0, 10]; an older file gets 1.3.
+assert defaults["regimePauseVolBp"] == 1.3 and old["regimePauseVolBp"] == 1.3
+assert validate_config({**defaults, "regimePauseVolBp": 0.89})["regimePauseVolBp"] == 0.89
+for bad in (0, -1, 10.01, "1.3", True, None):
+    assert rejected({**defaults, "regimePauseVolBp": bad}), f"regimePauseVolBp={bad!r}"
 assert rejected({**defaults, "regimePause": "on"})
 # Size by edge was removed 2026-12-04: a stored edgeSizing is dropped, not an error.
 assert "edgeSizing" not in old, "the retired field is not published any more"
@@ -180,7 +185,8 @@ assert rejected({**defaults, "flowLiveWindowMs": 2001}), "over 2 s"
 assert "flowLive" not in validate_config({**defaults, "flowLive": False}), "a sent flowLive is dropped"
 assert validate_config({**defaults, "flowLiveNetBtc": 15})["flowLiveNetBtc"] == 15, "15 is the floor"
 # The console and the engine agree on every flow value (accept and reject alike).
-flow_cases = ([("flowLiveNetBtc", v) for v in (14.99, 15, 40, 1000)]
+flow_cases = ([("regimePauseVolBp", v) for v in (0, 0.01, 0.89, 1.3, 10, 10.01)]
+              + [("flowLiveNetBtc", v) for v in (14.99, 15, 40, 1000)]
               + [("flowLiveWindowMs", v) for v in (0, 0.5, 500, 2000, 2001)]
               + [("signalSource", v) for v in ("2bp", "flow", "bybit", None)])
 engine_says = engine(

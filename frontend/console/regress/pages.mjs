@@ -199,7 +199,7 @@ for (const [source, words] of [["flow", "信号源 成交流"], ["2bp", "信号�
   assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `groups in order: ${order}`);
   for (const key of ["shares", "thresholdBp", "windowMs", "limitPremium", "maxAsk", "fromSec", "toSec", "openBandBp", "openLine", "tokyoRelay",
     "restAfterMissSec", "regimePause", "retryMax", "retrySameDirNoBand", "minAsk", "roundBudgetUsd", "totalBudgetUsd",
-    "dailyLossUsd", "maxRounds", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds"]) {
+    "dailyLossUsd", "maxRounds", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "regimePauseVolBp"]) {
     assert.equal(app.split(`data-field="${key}"`).length - 1, 1, `one input for ${key}`);
   }
   assert.ok(!app.includes("开前把单场预算调到"), "no stale note");

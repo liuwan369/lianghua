@@ -6,7 +6,7 @@
 // - no 300 s of history: both absent, regime_pause null;
 // - a calm 6 min, then a signal: 0 signals before, std ~0;
 // - 13 earlier signals in the 300 s: signals300 13 -> pause "signals";
-// - a 300 s of 1.5 bp swings each second: vol300Bp > 0.89 -> pause "vol";
+// - a 300 s of 3 bp swings each second: vol300Bp > the 1.3 line -> pause "vol";
 // - signals older than 300 s drop out of the count.
 // Run after `npm run build`:  node scripts/regress/regime-shadow.mjs
 import assert from "node:assert/strict";
@@ -23,7 +23,7 @@ const push = (d, ms, price) => d.push({ id: ++id, price, tradeTimeMs: ms, venue:
 // A signal at ms: a reference trade 100 ms before at `from`, then `to`.
 const jump = (d, ms, from, to) => { push(d, ms - 100, from); return push(d, ms, to); };
 const close = (a, b, m) => assert.ok(Math.abs(a - b) < 1e-9, `${m}: ${a} vs ${b}`);
-assert.equal(REGIME_PAUSE_SIGNALS, 12); assert.equal(REGIME_PAUSE_VOL_BP, 0.89);
+assert.equal(REGIME_PAUSE_SIGNALS, 12); assert.equal(REGIME_PAUSE_VOL_BP, 1.3, "the default line (regimePauseVolBp)");
 
 // --- no history: absent ---
 {
@@ -66,10 +66,10 @@ assert.equal(REGIME_PAUSE_SIGNALS, 12); assert.equal(REGIME_PAUSE_VOL_BP, 0.89);
 {
   const d = new LeadSignalDetector({ ...PARAMS, thresholdBp: 50 });   // no signals from the swings
   const t0 = (R - 400) * 1000;
-  for (let k = 0; k <= 390; k += 1) push(d, t0 + k * 1000, 100000 * Math.exp((k % 2 ? 1.5 : 0) * 1e-4));
+  for (let k = 0; k <= 390; k += 1) push(d, t0 + k * 1000, 100000 * Math.exp((k % 2 ? 3 : 0) * 1e-4));
   d.update(PARAMS);
   const s = jump(d, t0 + 390_500, 100000, 100000 * Math.exp(5e-4));
-  assert.ok(s.vol300Bp > 0.89 && s.vol300Bp < 1.6, `std of ±1.5 bp: ${s.vol300Bp}`);
+  assert.ok(s.vol300Bp > 1.3 && s.vol300Bp < 3.2, `std of ±3 bp: ${s.vol300Bp}`);
   assert.deepEqual(regimePause(s), { pause: true, reason: "vol" });
 }
 // --- the platform's lead event keeps every signal field (live 2026-11-15:
@@ -96,6 +96,13 @@ assert.equal(REGIME_PAUSE_SIGNALS, 12); assert.equal(REGIME_PAUSE_VOL_BP, 0.89);
   assert.deepEqual([f.signals300, f.vol300_bp, f.regime_pause, f.regime_reason], [20, 0.4, true, "signals"]);
   const old = leadOrderFields(round, { ...stage, signal: { ...signal, signals300: undefined, vol300Bp: undefined } }, undefined, []);
   assert.equal(old.regime_pause, null, "a signal without the measures is not judged");
+  // The round's own line (regimePauseVolBp, 2026-12-09), not the default.
+  const calmSig = { ...signal, signals300: 2, vol300Bp: 1.5 };
+  const at = (line) => leadOrderFields({ ...round, config: { ...round.config, ...(line ? { regimePauseVolBp: line } : {}) } },
+    { ...stage, signal: calmSig }, undefined, []).regime_pause;
+  assert.equal(at(2), false, "line 2: 1.5 bp is not wild");
+  assert.equal(at(1.3), true, "line 1.3: 1.5 bp is wild");
+  assert.equal(at(undefined), true, "an older round without the field: the default 1.3");
 }
 // --- the switch (user 2026-11-16): off by default, the order goes out; on, a
 // wild signal is skipped and the round keeps its attempt for a calm one ---
@@ -127,8 +134,8 @@ assert.equal(REGIME_PAUSE_SIGNALS, 12); assert.equal(REGIME_PAUSE_VOL_BP, 0.89);
   assert.equal(on.st.exportState().rounds[0].stages.length, 0, "the round keeps its attempt");
   const later = on.st.onEvent(lead(START + 40, { signals300: 3, vol300Bp: 0.4 }), ctx(START + 40.002));
   assert.equal(later.filter(a => a.kind === "submit").length, 1, "a calm signal later in the round trades");
-  const vol = run({ regimePause: true }, { signals300: 2, vol300Bp: 1.2 });
-  assert.match(vol.st.exportState().rounds[0].reason, /每秒波动 1.20 bp/);
+  const vol = run({ regimePause: true }, { signals300: 2, vol300Bp: 1.5 });
+  assert.match(vol.st.exportState().rounds[0].reason, /每秒波动 1.50 bp（> 1.3）/);
   // No measures (the first 5 min after a restart, user 2026-11-28): with the
   // pause on, a signal it cannot judge is not bought (22:45 11-27: account 3,
   // 4 min after a restart, bought a round with 383 signals in 5 min).
@@ -139,5 +146,29 @@ assert.equal(REGIME_PAUSE_SIGNALS, 12); assert.equal(REGIME_PAUSE_VOL_BP, 0.89);
   const half = run({ regimePause: true }, { signals300: 3 });
   assert.equal(half.actions.filter(a => a.kind === "submit").length, 0, "pause on, the volatility missing: skipped");
   assert.equal(run({}, {}).actions.filter(a => a.kind === "submit").length, 1, "pause off, no measures: trades as before");
+  // The volatility line is a setting (2026-12-09, user: 1.3 on both accounts;
+  // London 19 days + 40 old days, the 0.89..1.3 band still made money).
+  const at = (line, v) => run({ regimePause: true, ...(line === undefined ? {} : { regimePauseVolBp: line }) },
+    { signals300: 2, vol300Bp: v }).actions.filter(a => a.kind === "submit").length;
+  assert.equal(at(undefined, 1.2), 1, "default 1.3: a 1.2 bp signal trades");
+  assert.equal(at(undefined, 1.31), 0, "default 1.3: a 1.31 bp signal is skipped");
+  assert.equal(at(0.89, 1.2), 0, "line 0.89: the 1.2 bp signal is skipped, as before");
+  assert.equal(at(2, 1.9), 1, "line 2: a 1.9 bp signal trades");
+  assert.match(run({ regimePause: true, regimePauseVolBp: 1.5 }, { signals300: 2, vol300Bp: 1.6 }).st.exportState().rounds[0].reason,
+    /每秒波动 1.60 bp（> 1.5）/, "the reason names the round's line");
+  assert.match(run({ regimePause: true, regimePauseVolBp: 3 }, { signals300: 13, vol300Bp: 0.4 }).st.exportState().rounds[0].reason,
+    /13 个信号（> 12）/, "the signal count stays 12 whatever the line");
+}
+// The setting: default 1.3, (0, 10], and an older file without it loads with 1.3.
+{
+  assert.equal(normalizeBinanceLeadConfig({}).regimePauseVolBp, 1.3);
+  assert.equal(normalizeBinanceLeadConfig({ regimePauseVolBp: 0.89 }).regimePauseVolBp, 0.89);
+  for (const bad of [0, -1, 10.01, "1.3", null, NaN]) {
+    assert.throws(() => normalizeBinanceLeadConfig({ regimePauseVolBp: bad }), /regimePauseVolBp/, `bad ${bad}`);
+  }
+  assert.equal(normalizeBinanceLeadConfig({ shares: 5 }, { legacy: true }).regimePauseVolBp, 1.3, "an older file");
+  // The shadow regime_pause on every lead_order uses the same line.
+  assert.deepEqual(regimePause({ signals300: 2, vol300Bp: 1.2 }, 1.3), { pause: false, reason: null });
+  assert.deepEqual(regimePause({ signals300: 2, vol300Bp: 1.2 }, 0.89), { pause: true, reason: "vol" });
 }
 console.log("regime-shadow OK");

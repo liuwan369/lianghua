@@ -28,7 +28,7 @@ def default_config() -> dict:
     return {"assetId": ASSET_ID, "shares": 5, "thresholdBp": 2, "windowMs": 250, "limitPremium": 0.03,
             "fromSec": 15, "toSec": 265, "maxAsk": 0.8, "leadVenues": list(LEAD_VENUES), "tokyoRelay": True,
             "directVenues": list(LEAD_VENUES), "openBandBp": 0, "openLine": "tick", "restAfterMissSec": 5, "regimePause": False,
-            "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False,
+            "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False, "regimePauseVolBp": 1.3,
             "signalSource": "2bp", "flowLiveWindowMs": 500, "flowLiveNetBtc": 40,
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
@@ -44,7 +44,7 @@ RETRY_MAX = 3
 # engine's normalizeBinanceLeadConfig does. Any other missing field is damage.
 ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAfterMissSec", "regimePause",
                 "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
-                "retryMax", "retrySameDirNoBand", "minAsk",
+                "retryMax", "retrySameDirNoBand", "minAsk", "regimePauseVolBp",
                 "signalSource", "flowLiveWindowMs", "flowLiveNetBtc")
 # binance-lead.ts / flow-signal.ts: the flow detector's bounds.
 FLOW_MIN_NET_BTC = 15
@@ -159,6 +159,8 @@ def validate_config(config: dict) -> dict:
         raise ConfigValidationError(f"没买到后再试次数必须是 0 到 {RETRY_MAX} 的整数（0 = 不再试）")
     if not isinstance(result["retrySameDirNoBand"], bool):
         raise ConfigValidationError("再试时同方向不看开盘线必须是开或关")
+    # The pause's volatility line (2026-12-09), bp a second; the signal count stays 12.
+    within("regimePauseVolBp", "行情太乱的波动门槛", 0, 10, low_open=True)
     # The signal that places orders (2026-12-07): 2bp, or the taker flow.
     if result["signalSource"] not in ("2bp", "flow"):
         raise ConfigValidationError("信号源只能是 2bp 或成交流")

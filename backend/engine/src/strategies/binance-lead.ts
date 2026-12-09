@@ -92,6 +92,11 @@ export interface BinanceLeadConfig {
    * band; every other rule applies (user 2026-11-30, replay 23 orders, won
    * 77%, too few to trust: off by default). */
   retrySameDirNoBand: boolean;
+  /** regimePause's volatility line, bp a second over the 300 s before a
+   * signal (user 2026-12-09: 1.3 on both accounts; London 11-19..12-07 and
+   * 10-04..11-12, the 0.89..1.3 band still made money). The signal-count
+   * line stays REGIME_PAUSE_SIGNALS. (0, 10]. */
+  regimePauseVolBp: number;
   /** Which signal places orders (user 2026-12-07: "直接小额实盘"): "2bp" the
    * 2 bp rule (every account unless switched), "flow" the taker flow detector
    * below. The other one is judged by every rule and recorded only, never
@@ -225,6 +230,14 @@ export interface BinanceLeadOptions {
    * config hot-reloads and is published from the console. */
   recordOnly?: boolean;
 }
+/** Shadow regime pause (user 2026-11-15, records only): a round's order whose
+ * signal came with more than REGIME_PAUSE_SIGNALS of its venue's signals, or a
+ * 1 s return std above REGIME_PAUSE_VOL_BP, in the 300 s before it would have
+ * been skipped. Thresholds: the 90th percentile of the first 14 of 28 days
+ * (E:/pm-backup/research-1115/regime.py: +48 / +64 over 28 days, t 0.5 / 0.7). */
+export const REGIME_PAUSE_SIGNALS = 12;
+/** The default volatility line (regimePauseVolBp); 0.89 until 2026-12-09. */
+export const REGIME_PAUSE_VOL_BP = 1.3;
 /** The order a record-only run would have sent for a signal (shadowBuy). */
 export interface LeadShadowBuy {
   direction: LeadDirection; tokenId: string; price: number; shares: number; askAtSignal: number;
@@ -237,7 +250,7 @@ export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze(
   instanceId: "binance-lead", assetId: "btc", revision: "1", shares: 5, thresholdBp: 2, windowMs: 250,
   limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8, leadVenues: [...LEAD_SIGNAL_VENUES], tokyoRelay: true,
   directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, minEdge: null, minAsk: null,
-  retryMax: 0, retrySameDirNoBand: false,
+  retryMax: 0, retrySameDirNoBand: false, regimePauseVolBp: REGIME_PAUSE_VOL_BP,
   signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40,
   maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
@@ -261,18 +274,11 @@ const CANCEL_RETRY_SEC = 1;
 const UNKNOWN_CANCEL_RETRY_SEC = 30;
 const cancelDue = (stage: LeadStage, now: number) => stage.cancelRequestedAt === undefined
   || now - stage.cancelRequestedAt >= (stage.status === "UNKNOWN" ? UNKNOWN_CANCEL_RETRY_SEC : CANCEL_RETRY_SEC);
-/** Shadow regime pause (user 2026-11-15, records only): a round's order whose
- * signal came with more than REGIME_PAUSE_SIGNALS of its venue's signals, or a
- * 1 s return std above REGIME_PAUSE_VOL_BP, in the 300 s before it would have
- * been skipped. Thresholds: the 90th percentile of the first 14 of 28 days
- * (E:/pm-backup/research-1115/regime.py: +48 / +64 over 28 days, t 0.5 / 0.7). */
-export const REGIME_PAUSE_SIGNALS = 12;
-export const REGIME_PAUSE_VOL_BP = 0.89;
 /** Whether the shadow pause would have skipped this signal, and why. */
-export function regimePause(signal: Pick<LeadSignalRecord, "signals300" | "vol300Bp">):
+export function regimePause(signal: Pick<LeadSignalRecord, "signals300" | "vol300Bp">, volLineBp: number = REGIME_PAUSE_VOL_BP):
   { pause: boolean; reason: "signals" | "vol" | null } {
   if (finite(signal.signals300) && signal.signals300 > REGIME_PAUSE_SIGNALS) return { pause: true, reason: "signals" };
-  if (finite(signal.vol300Bp) && signal.vol300Bp > REGIME_PAUSE_VOL_BP) return { pause: true, reason: "vol" };
+  if (finite(signal.vol300Bp) && signal.vol300Bp > volLineBp) return { pause: true, reason: "vol" };
   return { pause: false, reason: null };
 }
 /** The close is the 60 s mean before it: the remaining variance of that mean
@@ -422,6 +428,7 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
     throw new Error(`retryMax must be an integer in [0, ${RETRY_MAX}]`);
   }
   if (typeof config.retrySameDirNoBand !== "boolean") throw new Error("retrySameDirNoBand must be true or false");
+  if (!positive(config.regimePauseVolBp) || config.regimePauseVolBp > 10) throw new Error("regimePauseVolBp must be in (0, 10]");
   if (config.signalSource !== "2bp" && config.signalSource !== "flow") throw new Error("signalSource must be 2bp or flow");
   normalizeFlowParams({ windowMs: config.flowLiveWindowMs, minNetBtc: config.flowLiveNetBtc });
   for (const key of ["roundBudgetUsd", "totalBudgetUsd"] as const) {
@@ -773,11 +780,11 @@ export class BinanceLeadStrategy implements StrategyPlugin {
       if (!finite(event.signals300) || !finite(event.vol300Bp)) {
         round.reason = "行情数据不满 5 分钟（刚启动），开着行情太乱就暂停，等下一个信号"; return undefined;
       }
-      const wild = regimePause(event);
+      const wild = regimePause(event, config.regimePauseVolBp);
       if (wild.pause) {
         round.reason = wild.reason === "signals"
           ? `行情太乱：前 5 分钟 ${event.signals300} 个信号（> ${REGIME_PAUSE_SIGNALS}），等下一个信号`
-          : `行情太乱：前 5 分钟每秒波动 ${event.vol300Bp!.toFixed(2)} bp（> ${REGIME_PAUSE_VOL_BP}），等下一个信号`;
+          : `行情太乱：前 5 分钟每秒波动 ${event.vol300Bp!.toFixed(2)} bp（> ${config.regimePauseVolBp}），等下一个信号`;
         return undefined;
       }
     }

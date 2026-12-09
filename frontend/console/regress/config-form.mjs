@@ -33,12 +33,12 @@ const S = window.PolySettings;
 
 // strategy_config.py default_config() keys.
 const SERVER_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues", "tokyoRelay",
-  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
+  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
   "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"].sort();
 const published = { assetId: "btc", shares: 5, thresholdBp: 2, windowMs: 250, limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8,
   leadVenues: ["bybit", "binance", "okx"], tokyoRelay: true, directVenues: ["bybit", "binance", "okx"], openBandBp: 5, openLine: "mean60", restAfterMissSec: 5, regimePause: false,
   minEdge: null, minAsk: null, retryMax: 0, retrySameDirNoBand: false,
-  signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, maxQuoteAgeSeconds: 2,
+  regimePauseVolBp: 1.3, signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, maxQuoteAgeSeconds: 2,
   maxQuoteSkewSeconds: 1.5, roundBudgetUsd: null, totalBudgetUsd: 200, dailyLossUsd: 50, ratchetStepUsd: null, ratchetLiftUsd: null,
   durationMinutes: 0, maxRounds: 12, mode: "live" };
 
@@ -112,6 +112,10 @@ assert.equal(S.inputsFrom(published).regimePause, false);
   assert.deepEqual([back.signalSource, back.flowLiveWindowMs, back.flowLiveNetBtc], ["2bp", "500", "40"]);
 }
 assert.equal(S.buildConfig({ ...inputs, regimePause: true }, published).config.regimePause, true);
+// The pause's volatility line (2026-12-09): a number in (0, 10]; an older config shows 1.3.
+assert.equal(S.buildConfig({ ...inputs, regimePauseVolBp: "0.89" }, published).config.regimePauseVolBp, 0.89);
+for (const bad of ["0", "-1", "10.5", ""]) assert.ok("regimePauseVolBp" in S.buildConfig({ ...inputs, regimePauseVolBp: bad }, published).errors, `line ${bad}`);
+{ const legacy = { ...published }; delete legacy.regimePauseVolBp; assert.equal(S.inputsFrom(legacy).regimePauseVolBp, "1.3"); }
 assert.equal(S.buildConfig({ ...inputs, regimePause: "yes" }, published).config.regimePause, false, "only true turns it on");
 // Size by edge and the band skip on a same-direction retry: off by default, checkboxes.
 for (const key of ["retrySameDirNoBand"]) {

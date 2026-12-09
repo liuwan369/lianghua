@@ -16,6 +16,8 @@
     ["toSec", "开盘后截止秒", "第几秒以后不再下单（≤ 300）", "1", "number"],
     ["openBandBp", "开盘线范围 ±bp", "离开盘线超过这么多就不买；0 = 不限", "0.5", "number"],
     ["minEdge", "优势下限", "优势低于这个数就不买、等下一个信号（实盘建议 −0.02）；刚启动算不出优势时也不买；空 = 不限", "0.01", "optional"],
+    // The pause's volatility line (2026-12-09); only used with 行情太乱就暂停 on.
+    ["regimePauseVolBp", "行情太乱：波动门槛（bp/秒）", "开着「行情太乱就暂停」时，信号前 5 分钟每秒波动超过这个数就不买；建议 1.3", "0.01", "number"],
   ];
   const HOW = [
     ["shares", "每场股数", "每单买多少股", "1", "number"],
@@ -47,12 +49,12 @@
   const PROJECTION_STATES = { catching_up: "在复制运行记录", waiting: "等待运行记录", idle: "没有运行记录", unavailable: "暂不可用" };
   // The switches: [key, name, what it does].
   const SWITCHES = [
-    ["regimePause", "行情太乱就暂停", "信号前 5 分钟信号数 > 12 或每秒波动 > 0.89 bp 就不下这个信号；刚启动不满 5 分钟算不出时也不下"],
+    ["regimePause", "行情太乱就暂停", "信号前 5 分钟信号数 > 12 或每秒波动超过下面的「波动门槛」就不下这个信号；刚启动不满 5 分钟算不出时也不下"],
     ["retrySameDirNoBand", "再试时同方向不看开盘线", "只对再试的单：信号和第一单同方向时，超出开盘线范围也买（卖价上限等其他规则照用）；样本少，建议先关着"],
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
-    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
+    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"];
 
   // inputs: {<field>: string, openLine, tokyoRelay: bool, leadVenues/directVenues: string[]} -> {config, errors}
@@ -92,6 +94,7 @@
     check("maxRounds", (v) => Number.isInteger(v) && v >= 0 && v <= 10000, "0–10000 的整数");
     check("restAfterMissSec", (v) => v > 0 && v <= 30, "大于 0、不超过 30 秒");
     check("retryMax", (v) => Number.isInteger(v) && v >= 0 && v <= 3, "0–3 的整数");
+    check("regimePauseVolBp", (v) => v > 0 && v <= 10, "大于 0、不超过 10");
     check("flowLiveWindowMs", (v) => v > 0 && v <= 2000, "大于 0、不超过 2000 毫秒");
     check("flowLiveNetBtc", (v) => v >= 15, "不低于 15 BTC");
     const venues = ALL_VENUES.filter((venue) => (inputs.leadVenues || []).includes(venue));
@@ -129,6 +132,8 @@
     if (inputs.flowLiveNetBtc === "") inputs.flowLiveNetBtc = "40";
     // An older config has no retryMax: retries off.
     if (inputs.retryMax === "") inputs.retryMax = "0";
+    // An older config has no pause line: the engine's default 1.3.
+    if (inputs.regimePauseVolBp === "") inputs.regimePauseVolBp = "1.3";
     return inputs;
   };
 

@@ -797,7 +797,8 @@ export function leadOrderFields(round: Readonly<LeadRound> | undefined, stage: R
   // delay) and while it rested (maker).
   const sharesBy = (maker: boolean) => filled.filter(fill => fill.isMaker === maker).reduce((total, fill) => total + fill.shares, 0);
   // Shadow regime pause: would this round's signal have been skipped as wild.
-  const regime = signal ? regimePause(signal) : { pause: false, reason: null };
+  // The round's own line; a round frozen before the field existed uses the default.
+  const regime = signal ? regimePause(signal, config?.regimePauseVolBp) : { pause: false, reason: null };
   return { stage: retry ? "retry" : "gtc", retry_n: retry && stage ? retryNumber(stage) : null, rest_mode: stage ? "gtc" : null,
     signals300: signal?.signals300 ?? null, vol300_bp: signal?.vol300Bp ?? null,
     regime_pause: signal && (Number.isFinite(signal.signals300) || Number.isFinite(signal.vol300Bp)) ? regime.pause : null,

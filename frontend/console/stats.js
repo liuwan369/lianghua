@@ -47,13 +47,13 @@
     </div><p class="note">每一单都是限价单：能成交的立即成交，剩下的挂着，到时撤单。只算每场的第一单。</p>`;
   };
   // Shadow regime pause (records only): orders whose signal came in a wild
-  // market (more than 12 signals, or a 1 s std above 0.89 bp, in 5 min).
+  // market (more than 12 signals, or a 1 s std above the account's line, in 5 min).
   const renderRegime = (g) => {
     if (!g) return html`<p class="empty">没有数据</p>`;
     if (!g.judged) return html`<p class="empty">还没有带行情记录的单（新版本部署后开始记录）</p>`;
     return html`<div class="cards">
       ${card("记录的单", `${fmt.int(g.judged)} 单`, `会暂停 ${fmt.int(g.would_pause)} 单 · 占 ${fmt.pct(g.would_pause_rate)}`)}
-      ${card("暂停原因", `信号多 ${fmt.int(g.by_signals)} · 波动大 ${fmt.int(g.by_vol)}`, "前 5 分钟信号 > 12 或每秒波动 > 0.89 bp")}
+      ${card("暂停原因", `信号多 ${fmt.int(g.by_signals)} · 波动大 ${fmt.int(g.by_vol)}`, "前 5 分钟信号 > 12 或每秒波动超过设置里的波动门槛")}
       ${card("会暂停的单", `赢 ${fmt.int(g.paused_won)} / ${fmt.int(g.paused_settled)} 场`, `胜率 ${fmt.pct(g.paused_win_rate)} · 盈亏 ${fmt.money(g.paused_pnl_usd)}`, fmt.tone(g.paused_pnl_usd))}
       ${card("留下的单", `${fmt.int(g.kept_settled)} 场`, `胜率 ${fmt.pct(g.kept_win_rate)} · 盈亏 ${fmt.money(g.kept_pnl_usd)}`, fmt.tone(g.kept_pnl_usd))}
       ${card("如果开了暂停", fmt.money(g.net_if_paused_usd), "正 = 少亏，负 = 少赚", fmt.tone(g.net_if_paused_usd))}
