@@ -264,7 +264,7 @@
         <label class="field"><span>用哪个信号下单</span><select data-field="signalSource"><option value="2bp">2bp（涨跌 2 个基点）</option><option value="flow">成交流（四路吃单量）</option></select><small data-source-note></small></label>
         ${FLOW_LIVE.map(field)}`, "下次启动生效；另一个信号源照样判、照样记，只是不下单")}
       ${group("定价方式", html`
-        <label class="field"><span>怎么决定买不买、买哪边</span><select data-field="fairMode"><option value="off">现规则（开盘线、卖价范围、优势下限）</option><option value="v1">v1（官方目标价 + 收缩公允价）</option></select><small data-fair-note></small></label>
+        <label class="field"><span>怎么决定买不买、买哪边</span><select data-field="fairMode"><option value="off">现规则（开盘线、卖价范围、优势下限）</option><option value="v1">v1（收缩公允价，两边比优势）</option></select><small data-fair-note></small></label>
         ${V1.map(field)}`, "从下一场生效；v1 下开盘线范围、行情太乱就暂停、优势下限不起作用，改用 v1 自己的优势下限")}
       ${group("信号", html`
         <div class="field"><span>信号交易所</span><div class="checks">${ALL_VENUES.map((venue) => html`<label><input type="checkbox" data-venue="${venue}"> ${VENUES[venue]}</label>`)}</div><small data-note="leadVenues">哪几家的合约成交算信号；至少一家</small></div>
@@ -341,7 +341,7 @@
   const fairNote = () => {
     const v1 = $('[data-field="fairMode"]').value === "v1";
     const node = $("[data-fair-note]");
-    node.textContent = v1 ? "v1 会用真钱下单：开盘后约 5 秒拿到官方目标价，拿不到这一场不买；最后 60 秒不买" : "现规则";
+    node.textContent = v1 ? "v1 会用真钱下单：现价比开盘前 60 秒均价，算出公允价往平台中间价收缩，哪边优势够大买哪边（第一版只买和信号同向的）；最后 60 秒不买" : "现规则";
     node.classList.toggle("bad", v1);
   };
   $('[data-field="fairMode"]').addEventListener("change", fairNote);

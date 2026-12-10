@@ -1,17 +1,19 @@
 // fairMode v1 (user 2026-12-09, account 3; lead-signal docs/V1-LIVE-PLAN.md).
-// The round's official target (a `target` event) and the venue's 60 s pre-open
-// mean give the basis b; P = Phi(d / sqrt(vol^2 (left - 40) + 1.44^2)) with
-// d = ln(price / target) 1e4 - b; F shrinks P toward the book's Up mid; the
+// P = Phi(d / sqrt(vol^2 (left - 40) + 1.44^2)) with d = ln(price / the
+// venue's 60 s pre-open mean) 1e4 (the backtest's ln(price/T) - b with
+// b = ln(mean/T): the official target T cancels); F shrinks P toward the book's Up mid; the
 // side with the larger F - ask - fee is bought when that edge >= v1MinEdge and
 // it is the signal's direction.
 // - config: off by default, v1MinEdge [0, 1], v1Shrink (0, 1]; bad values refused;
 // - the math equals the backtest's (lead-signal scripts/entry_v2.py, scipy),
 //   golden numbers computed there;
 // - same-direction edge >= minimum: one GTC at ask + premium, stage.v1 kept;
-// - opposite side favoured, edge under the minimum, no target, a target for
-//   another market, a late or non-positive target, inside the last 60 s, no
+// - opposite side favoured, edge under the minimum, inside the last 60 s, no
 //   60 s mean or no volatility: no order, the reason says why, the round keeps
-//   its attempt; only the first target counts;
+//   its attempt;
+// - the official target is a record (2026-12-10): with none, or a wrong one,
+//   the same order with the same numbers; a valid one adds target and b only;
+//   only the first, in-time, same-round one is kept;
 // - under v1 the open band, the regime pause and minEdge do not apply; maxAsk does;
 // - fairMode off: target events change nothing (same actions, same state);
 // - the round's config is frozen: a v1 round stays v1 after the live config turns off;
@@ -112,6 +114,27 @@ assert.equal(submits(down.actions)[0]?.order.tokenId, DOWN, `v1 buys Down: ${rou
 close(submits(down.actions)[0].order.price, 0.60, 1e-9, "limit = Down ask 0.52 + 0.08");
 close(round0(down.st).stages[0].v1.edgeDown, 0.1649666597017509, 1e-6, "edge down");
 
+// --- the target is a record only: no target, or a wrong one, buys the same ---
+{
+  const strip = v => { const { target: _t, b: _b, ...rest } = v; return rest; };
+  for (const [label, tgt] of [["no target", null], ["other market", target(START + 5.4, { marketId: OTHER })],
+    ["other round", target(START + 5.4, { roundId: String(START + 300) })], ["late", target(START + 20.5)],
+    ["zero", target(START + 5.4, { price: 0 })], ["NaN", target(START + 5.4, { price: Number.NaN })],
+    ["other asset", target(START + 5.4, { assetId: "eth" })]]) {
+    const r = run({ tgt });
+    assert.deepEqual(r.actions, buy.actions, `${label}: the same order`);
+    const got = round0(r.st).stages[0].v1;
+    assert.equal(got.target, undefined, `${label}: no target recorded`); assert.equal(got.b, undefined, `${label}: no b`);
+    assert.deepEqual(got, strip(v1), `${label}: the same numbers but target and b`);
+    assert.equal(round0(r.st).target, undefined, `${label}: not kept`);
+  }
+  // A wrong target (1 % off; 12-10 01:35 was 3.4 bp off) changes only the logged b.
+  const wrong = run({ tgt: target(START + 5.4, { price: 99000 }) });
+  assert.deepEqual(wrong.actions, buy.actions, "a wrong target: the same order");
+  assert.deepEqual(strip(round0(wrong.st).stages[0].v1), strip(v1), "a wrong target: the same numbers");
+  close(round0(wrong.st).stages[0].v1.b, Math.log(MEAN / 99000) * 1e4, 1e-9, "b against the target received");
+}
+
 // --- skips: the round keeps its attempt ---
 const skip = (label, result, pattern) => {
   assert.equal(submits(result.actions).length, 0, `${label}: no order`);
@@ -129,14 +152,7 @@ assert.equal(submits(run({ quote: [0.70, 0.72, 0.30], config: { ...V1, v1MinEdge
 const exact = round0(run().st).stages[0].v1.edge;
 assert.equal(submits(run({ config: { ...V1, v1MinEdge: exact } }).actions).length, 1, "edge == minimum trades");
 assert.equal(submits(run({ config: { ...V1, v1MinEdge: exact + 1e-9 } }).actions).length, 0, "edge just under trades not");
-// No target, or one that does not count.
-skip("no target", run({ tgt: null }), /官方目标价还没拿到/);
-skip("other market", run({ tgt: target(START + 5.4, { marketId: OTHER }) }), /官方目标价还没拿到/);
-skip("other round", run({ tgt: target(START + 5.4, { roundId: String(START + 300) }) }), /官方目标价还没拿到/);
-skip("late target", run({ tgt: target(START + 20.5) }), /官方目标价还没拿到/);
-skip("zero target", run({ tgt: target(START + 5.4, { price: 0 }) }), /官方目标价还没拿到/);
-skip("NaN target", run({ tgt: target(START + 5.4, { price: Number.NaN }) }), /官方目标价还没拿到/);
-skip("other asset", run({ tgt: target(START + 5.4, { assetId: "eth" }) }), /官方目标价还没拿到/);
+// A target at second 20 is still kept (the record).
 assert.equal(round0(run({ tgt: target(START + 20) }).st).target?.price, TARGET, "a target at second 20 still counts");
 // Only the first target counts.
 {
@@ -147,8 +163,6 @@ assert.equal(round0(run({ tgt: target(START + 20) }).st).target?.price, TARGET, 
   st.onEvent(target(START + 6, { price: 200000 }), ctx(START + 6));
   assert.equal(round0(st).target.price, TARGET, "a second target is ignored");
 }
-// A basis over 50 bp: the target is taken as wrong.
-skip("basis", run({ tgt: target(START + 5.4, { price: 99000 }) }), /基差 .* 异常/);
 // Inside the settle window (left <= 60).
 skip("window", run({ signal: lead(START + 240, "UP", 100250) }), /已进结算均价窗口/);
 // No 60 s mean, a mean from another round, no volatility.

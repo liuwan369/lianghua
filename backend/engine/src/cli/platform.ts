@@ -941,6 +941,8 @@ write: (fields: Record<string, unknown>, eventId: string) => void) {
  * Only for a round frozen with v1, so an account that does not run v1 sends
  * nothing; a round the strategy has not registered yet is asked again. Never
  * blocks: the reply becomes a `target` event the strategy validates itself.
+ * A record only (2026-12-10): v1 does not wait for it (it cancels out of the
+ * fair value); it gives the logged basis b, a check against Chainlink.
  * A price counts only once two answered replies in a row give the same
  * number (account 3 record-only 12-10 01:35: the first reply at 3.03 s said
  * 50527.89, the official target was 50510.57; the endpoint can show a value

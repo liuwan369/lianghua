@@ -108,10 +108,12 @@ export interface BinanceLeadConfig {
   flowLiveWindowMs: number;
   flowLiveNetBtc: number;
   /** Fair value mode (user 2026-12-09, account 3; lead-signal docs/V1-LIVE-PLAN.md):
-   * "off" today's rules; "v1" the official target, the venue's basis to it,
-   * the shrunk fair value and its edge decide which side is bought and
-   * whether (openBand, regimePause and minEdge do not apply). Frozen per round
-   * like every field. Backtest: lead-signal baselines/v1-entry-2026-12-09. */
+   * "off" today's rules; "v1" the shrunk fair value and its edge decide which
+   * side is bought and whether (openBand, regimePause and minEdge do not
+   * apply). The price is measured against the venue's own 60 s pre-open mean:
+   * the official target cancels out of d_now (ln(price/T) - ln(mean/T)), so
+   * it is not waited for; it is only logged (b) when it has arrived. Frozen
+   * per round like every field. Backtest: lead-signal baselines/v1-entry-2026-12-09. */
   fairMode: FairMode;
   /** v1: the least edge (F - ask - taker fee) bought, [0, 1]. */
   v1MinEdge: number;
@@ -143,9 +145,10 @@ export type FairMode = "off" | "v1";
 type TargetEvent = Extract<TradingEvent, { kind: "target" }>;
 /** v1: the round's official target (TargetEvent), kept from its first valid copy. */
 export interface LeadTarget { price: number; receivedAtUnix: number }
-/** v1's numbers for one signal: bp, seconds, probabilities. */
+/** v1's numbers for one signal: bp, seconds, probabilities. target and b
+ * (the 60 s mean against it) are records only, absent before it arrived. */
 export interface LeadV1Eval {
-  target: number; b: number; dNow: number; vol: number; left: number; mid: number;
+  target?: number; b?: number; dNow: number; vol: number; left: number; mid: number;
   p: number; f: number; edgeUp: number; edgeDown: number; edge: number; side: LeadDirection; same: boolean;
 }
 /** Most retries a round can be configured for. */
@@ -333,11 +336,8 @@ export const V1_TWAP_SEC = 60;
  * on London 11-19..11-26). */
 export const V1_BASIS_SD_BP = 1.44;
 /** A target counts only if it arrived within this many seconds of the open;
- * the CLI stops fetching then. */
+ * the CLI stops fetching then. It is a record: v1 does not wait for it. */
 export const V1_TARGET_BY_SEC = 20;
-/** A basis this far off means a wrong target, not a market (a guard; the
- * backtest's basis stayed within a few bp). */
-const V1_MAX_BASIS_BP = 50;
 /** P(Up) before the TWAP window (left > 60 s): mu = d_now, var = vol^2 (left -
  * 40) plus the basis error; undefined inside the window, where v1 does not buy. */
 export function v1FairUp(dNowBp: number, secondsLeft: number, volBp: number): number | undefined {
@@ -927,24 +927,23 @@ export class BinanceLeadStrategy implements StrategyPlugin {
   }
 
   /** v1's numbers for this signal (lead-signal scripts/entry_v2.py), or why
-   * they cannot be had (the round's reason). b is the venue's own 60 s
-   * pre-open mean against the official target; d_now the signal's price less
-   * b, against the target; the fair value is shrunk toward the book's Up mid. */
+   * they cannot be had (the round's reason). d_now is the signal's price
+   * against the venue's own 60 s pre-open mean (the backtest's ln(price/T) - b
+   * with b = ln(mean/T): T cancels); the fair value is shrunk toward the
+   * book's Up mid. The official target, when it has arrived, only adds b. */
   private judgeV1(round: LeadRound, event: LeadEvent, latest: LeadQuote): LeadV1Eval | string {
-    const target = round.target?.price;
-    if (!positive(target)) return `v1：本场官方目标价还没拿到（开盘后 ${V1_TARGET_BY_SEC} 秒内拿不到本场不交易），等下一个信号`;
     const left = round.endsAt - event.receivedAtUnix;
     if (!(left > V1_TWAP_SEC)) return `v1：已进结算均价窗口（剩 ${left.toFixed(1)} 秒），第一版不买`;
     // The mean must be this round's: the detector keys it by trade time.
     if (!positive(event.openMean60) || Math.floor(event.tradeTimeMs / 300_000) * 300 !== round.startsAt) {
-      return "v1：本场开盘前 60 秒均价未知，算不出基差，等下一个信号";
+      return "v1：本场开盘前 60 秒均价未知，算不出离开盘多远，等下一个信号";
     }
     if (!finite(event.vol300Bp)) return "v1：行情数据不满 5 分钟，算不出波动，等下一个信号";
     const { upBid, upAsk, downAsk } = latest;
     if (!unitPrice(upBid) || !unitPrice(upAsk) || !unitPrice(downAsk)) return "v1：涨的一边没有买价，算不出中间价，等下一个信号";
-    const b = Math.log(event.openMean60 / target) * 1e4;
-    if (!(Math.abs(b) <= V1_MAX_BASIS_BP)) return `v1：基差 ${b.toFixed(1)} bp 异常（目标价可能不对），等下一个信号`;
-    const dNow = Math.log(event.price / target) * 1e4 - b;
+    const dNow = Math.log(event.price / event.openMean60) * 1e4;
+    const target = round.target?.price;
+    const basis = positive(target) ? { target, b: Math.log(event.openMean60 / target) * 1e4 } : {};
     const p = v1FairUp(dNow, left, event.vol300Bp);
     if (p === undefined) return "v1：算不出公允价，等下一个信号";
     const mid = (upBid + upAsk) / 2;
@@ -952,14 +951,15 @@ export class BinanceLeadStrategy implements StrategyPlugin {
     const fee = (a: number) => TAKER_FEE_RATE * a * (1 - a);
     const edgeUp = f - upAsk - fee(upAsk), edgeDown = (1 - f) - downAsk - fee(downAsk);
     const side: LeadDirection = edgeUp >= edgeDown ? "UP" : "DOWN";   // backtest: eU >= eD
-    return { target, b, dNow, vol: event.vol300Bp, left, mid, p, f, edgeUp, edgeDown,
+    return { ...basis, dNow, vol: event.vol300Bp, left, mid, p, f, edgeUp, edgeDown,
       edge: Math.max(edgeUp, edgeDown), side, same: side === event.direction };
   }
 
   private static isV1Eval(value: unknown): value is LeadV1Eval {
     const r = value as Partial<LeadV1Eval> | null;
     return !!r && typeof r === "object"
-      && [r.target, r.b, r.dNow, r.vol, r.left, r.mid, r.p, r.f, r.edgeUp, r.edgeDown, r.edge].every(finite)
+      && [r.dNow, r.vol, r.left, r.mid, r.p, r.f, r.edgeUp, r.edgeDown, r.edge].every(finite)
+      && (r.target === undefined || finite(r.target)) && (r.b === undefined || finite(r.b))
       && validDirection(r.side) && typeof r.same === "boolean";
   }
 
