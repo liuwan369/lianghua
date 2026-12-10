@@ -940,7 +940,12 @@ write: (fields: Record<string, unknown>, eventId: string) => void) {
  * time, every TARGET_RETRY_MS, until it arrives or V1_TARGET_BY_SEC passes.
  * Only for a round frozen with v1, so an account that does not run v1 sends
  * nothing; a round the strategy has not registered yet is asked again. Never
- * blocks: the reply becomes a `target` event the strategy validates itself. */
+ * blocks: the reply becomes a `target` event the strategy validates itself.
+ * A price counts only once two answered replies in a row give the same
+ * number (account 3 record-only 12-10 01:35: the first reply at 3.03 s said
+ * 50527.89, the official target was 50510.57; the endpoint can show a value
+ * that is not final yet). A 429 or a timeout between them changes nothing; a
+ * different number restarts the count; an empty one clears it. */
 export const TARGET_FIRST_SEC = 3, TARGET_RETRY_MS = 1000, TARGET_TIMEOUT_MS = 1500;
 export interface LeadTargetDeps {
   now: () => number;
@@ -969,10 +974,15 @@ export function fetchLeadTarget(market: Pick<MarketInfo, "id" | "roundId" | "sta
   if (deps.done.has(market.id) || deps.timers.has(market.id) || deps.now() / 1000 > market.startsAt + V1_TARGET_BY_SEC) return;
   const url = leadTargetUrl(assetId, market);
   let tries = 0, lastError: string | null = null;
+  // The candidate price (seen once, not yet confirmed) and every distinct price seen.
+  let candidate: number | undefined;
+  const seen: number[] = [];
   const finish = (outcome: "ok" | "gave_up", price: number | null) => {
     deps.timers.delete(market.id); deps.done.add(market.id);
     deps.journal({ market_id: market.id, round_id: market.roundId, round_start: market.startsAt,
-      outcome, target: price, tries, last_error: lastError, at_ms: deps.now() });
+      outcome, target: price, tries, last_error: lastError, at_ms: deps.now(),
+      // Distinct prices in reply order; more than one means the endpoint changed its answer.
+      prices_seen: seen, unconfirmed: outcome === "gave_up" ? candidate ?? null : null });
   };
   const attempt = async (): Promise<void> => {
     deps.timers.delete(market.id);
@@ -989,19 +999,23 @@ export function fetchLeadTarget(market: Pick<MarketInfo, "id" | "roundId" | "sta
     tries += 1;
     // Only the request and its body are caught here; an ingest or journal
     // failure after a price is not a reason to ask again.
-    let price: unknown;
+    let price: unknown, empty = false;
     try {
       const response = await deps.fetch(url, { headers: { "User-Agent": PUBLIC_USER_AGENT, Accept: "application/json" },
         signal: AbortSignal.any([deps.abort, AbortSignal.timeout(TARGET_TIMEOUT_MS)]) });
       if (response.ok) {
         const body = await response.json() as { openPrice?: unknown } | null;
         price = body?.openPrice;
-        if (!(typeof price === "number" && Number.isFinite(price) && price > 0)) lastError = "open_price_null";
+        if (!(typeof price === "number" && Number.isFinite(price) && price > 0)) { lastError = "open_price_null"; empty = true; }
       } else lastError = `http_${response.status}`;
     } catch (error) {
       lastError = error instanceof Error && error.name === "TimeoutError" ? "timeout" : "fetch_failed";
     }
     if (deps.stopped()) return;
+    const valid = typeof price === "number" && Number.isFinite(price) && price > 0;
+    if (valid && !seen.includes(price as number)) seen.push(price as number);
+    if (empty) candidate = undefined;
+    if (valid && price !== candidate) { candidate = price as number; lastError = "unconfirmed"; price = undefined; }
     if (typeof price === "number" && Number.isFinite(price) && price > 0) {
       deps.done.add(market.id);
       if (!deps.ingest({ kind: "target", assetId, marketId: market.id, roundId: market.roundId, price,
