@@ -1,4 +1,4 @@
-"""Deploy the committed HEAD: the console to Ireland (pm-ire, AWS 3.254.138.119), the lead relay to Tokyo (pm-tokyo).
+"""Deploy the committed HEAD: the console to Ireland (pm-ire, AWS 54.74.238.125), the lead relay to Tokyo (pm-tokyo).
 
   python scripts/deploy.py [ireland|tokyo|all] [--dry-run] [--wait-status]
   python scripts/deploy.py setup-ireland | setup-tokyo    # print the one-time operator commands
@@ -15,7 +15,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent   # remote: __file__ is "<stdin>", ROOT unused
 E = "backend/engine/"
-SITE, IRELAND_IP, TOKYO_IP, NODE = "3-254-138-119.sslip.io", "3.254.138.119", "54.250.246.15", "v24.13.0"
+# Both changed on 2026-12-11 (AWS restarted both boxes): Ireland 3.254.138.119 -> 54.74.238.125,
+# Tokyo 54.250.246.15 -> 54.199.128.112.
+SITE, IRELAND_IP, TOKYO_IP, NODE = "54-74-238-125.sslip.io", "54.74.238.125", "54.199.128.112", "v24.13.0"
 # The Ireland box sees only its private address (AWS Lightsail NAT). The Baxet
 # Dublin box (2026-11-20/21, went dark) must never get a release again.
 IRELAND_PRIVATE = "172.26.1.100"
@@ -424,7 +426,8 @@ def apply(target, release, wait_status):
     except BlockingIOError:
         raise SystemExit("refusing: another deploy or an engine start holds " + t["lock"])
     if target == "ireland":
-        # The retired Lightsail box (3.254.138.119) must never get a release again (user 2026-11-20).
+        # Only the Ireland console box (its private address is fixed; the public one
+        # changed 12-11). The retired Baxet box must never get a release again (user 2026-11-20).
         here = sh("hostname", "-I", check=False).split() + [sh("hostname", check=False).strip()]
         if RETIRED_IRELAND_PRIVATE in here or not any(ip in (IRELAND_IP, IRELAND_PRIVATE) for ip in here):
             raise SystemExit("refusing: this is not the Ireland box %s (got %s); the Baxet box is retired" % (IRELAND_IP, " ".join(here)))
