@@ -943,6 +943,13 @@ export function createLeadLiveLog(strategy: Pick<LeadLiveStrategy, "orderFor" | 
   const fillsByOrder = new Map<string, Map<string, TradeFill>>();
   const written = new Set<string>();
   const roundsDone = new Set<string>();
+  // Orders restored final from the saved state were written by the run that
+  // made them (a restart wrote them again, labelled with this run's price source).
+  for (const round of strategy.roundList()) {
+    for (const order of round.orders) {
+      if (order.createdAt < startedAt && (order.status === "PAPER" || order.status === "ABANDONED" || LEAD_ORDER_TERMINAL.has(order.status))) written.add(order.clientOrderId);
+    }
+  }
   const emit = (clientOrderId: string) => {
     const record = pending.get(clientOrderId);
     pending.delete(clientOrderId); written.add(clientOrderId);

@@ -72,5 +72,19 @@ const LIVE = { scheme: "live", shares: 5, limitPremium: 0.04, fromSec: 15, toSec
   assert.deepEqual([order[0].fields.status, order[0].fields.run_mode, order[0].fields.filled_shares, order[0].fields.avg_fill_price],
     ["PAPER", "record_only", 5, 0.5]);
 }
+// A restart: the saved state's final orders are not written again (the new run
+// would label them with its own price source); a new order is.
+{
+  const st = createLeadLiveStrategy(LIVE, undefined, { recordOnly: true });
+  st.onEvent({ kind: "timer", ts: START - 20 }, ctx(START - 20));
+  st.onEvent(book(START + 59.5), ctx(START + 59.5));
+  st.onEvent(tick(START + 60), ctx(START + 60));
+  const again = createLeadLiveStrategy(LIVE, st.exportState(), { recordOnly: true });
+  assert.equal(again.roundList()[0].orders.length, 1, "restored");
+  const lines = [];
+  const log = createLeadLiveLog(again, (event, fields, id) => lines.push({ event, fields, id }), START + 70);
+  log.observe({ kind: "timer", ts: START + 70 }, START + 70);
+  assert.equal(lines.filter(l => l.event === "lead_live_order").length, 0, "the restored order is not written again");
+}
 assert.equal(leadLiveOrderFields(undefined, undefined, undefined, []).action, null, "no order: nulls, no throw");
 console.log("lead-live-journal OK");
