@@ -120,6 +120,17 @@ export interface BinanceLeadConfig {
   /** v1: shrink k in F = logit^-1(logit mid + k (logit P - logit mid)), (0, 1];
    * 0.45 was fitted on London 11-19..11-25 and frozen. */
   v1Shrink: number;
+  /** Which strategy runs (user 2026-12-11, read once at start): "signal" this
+   * one (a 2 bp or flow signal buys once a round); "live" the continuous
+   * pricing of strategies/lead-live.ts (buy, close by buying the other side,
+   * flip, every 100 ms). The four live fields are read only under "live". */
+  scheme: LeadScheme;
+  /** live: least edge F - ask - fee that opens or flips, [0, 1]. */
+  liveBuyEdge: number;
+  /** live: least close edge (1 - other ask) - F_held - fee that closes, [0, 1]. */
+  liveCloseEdge: number;
+  /** live: filled orders a round, 1..30. */
+  liveMaxTrades: number;
   maxQuoteAgeSeconds: number;
   maxQuoteSkewSeconds: number;
   roundBudgetUsd?: number;
@@ -142,6 +153,8 @@ export const RETIRED_CONFIG_KEYS = ["entryOrder", "restShadow", "exitOnReverse",
 export type SignalSource = "2bp" | "flow";
 /** How a signal is priced (BinanceLeadConfig.fairMode). */
 export type FairMode = "off" | "v1";
+/** Which strategy runs (BinanceLeadConfig.scheme). */
+export type LeadScheme = "signal" | "live";
 type TargetEvent = Extract<TradingEvent, { kind: "target" }>;
 /** v1: the round's official target (TargetEvent), kept from its first valid copy. */
 export interface LeadTarget { price: number; receivedAtUnix: number }
@@ -280,6 +293,7 @@ export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze(
   directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, minEdge: null, minAsk: null,
   retryMax: 0, retrySameDirNoBand: false, regimePauseVolBp: REGIME_PAUSE_VOL_BP,
   signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, fairMode: "off", v1MinEdge: 0.05, v1Shrink: 0.45,
+  scheme: "signal", liveBuyEdge: 0.02, liveCloseEdge: 0.08, liveMaxTrades: 10,
   maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
 /** Every config field; anything else in a saved config (retired settings) is dropped. */
@@ -483,6 +497,14 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
   if (config.fairMode !== "off" && config.fairMode !== "v1") throw new Error("fairMode must be off or v1");
   if (!finite(config.v1MinEdge) || config.v1MinEdge < 0 || config.v1MinEdge > 1) throw new Error("v1MinEdge must be in [0, 1]");
   if (!finite(config.v1Shrink) || !(config.v1Shrink > 0) || config.v1Shrink > 1) throw new Error("v1Shrink must be in (0, 1]");
+  if (config.scheme !== "signal" && config.scheme !== "live") throw new Error("scheme must be signal or live");
+  for (const key of ["liveBuyEdge", "liveCloseEdge"] as const) {
+    if (!finite(config[key]) || config[key] < 0 || config[key] > 1) throw new Error(`${key} must be in [0, 1]`);
+  }
+  if (!Number.isInteger(config.liveMaxTrades) || config.liveMaxTrades < 1 || config.liveMaxTrades > 30) {
+    throw new Error("liveMaxTrades must be an integer in [1, 30]");
+  }
+  if (config.scheme === "live" && !config.leadVenues.includes("bybit")) throw new Error("scheme live needs bybit in leadVenues (its price source)");
   for (const key of ["roundBudgetUsd", "totalBudgetUsd"] as const) {
     if (config[key] !== undefined && !positive(config[key])) throw new Error(`${key} must be positive when supplied`);
   }

@@ -328,7 +328,7 @@ export class TradingPlatform {
             const timing: ExecutionTiming | undefined = current.kind === "book" ? {
               triggerReceivedAtMonoMs: currentSnapshot?.receivedAtMonoMs ?? currentBook?.receivedAtMonoMs,
               decisionAtMonoMs,
-            } : current.kind === "lead" ? { triggerReceivedAtMonoMs: current.receivedAtMonoMs, decisionAtMonoMs }
+            } : current.kind === "lead" || current.kind === "price" ? { triggerReceivedAtMonoMs: current.receivedAtMonoMs, decisionAtMonoMs }
               : undefined;
             for (const action of actions) this.dispatch(strategy.id, action, timing);
           } catch (error) {

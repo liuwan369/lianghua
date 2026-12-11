@@ -148,7 +148,8 @@ ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAf
          "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
          "retryMax", "retrySameDirNoBand", "minAsk",
          "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc",
-         "fairMode", "v1MinEdge", "v1Shrink")
+         "fairMode", "v1MinEdge", "v1Shrink",
+         "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades")
 for missing in defaults:
     if missing in ADDED:
         continue                     # added after a revision was published: backfilled, below
@@ -183,6 +184,15 @@ assert validate_config({**defaults, "fairMode": "v1", "v1MinEdge": 0, "v1Shrink"
 for key, bad in (("fairMode", "on"), ("fairMode", None), ("v1MinEdge", -0.01), ("v1MinEdge", 1.01), ("v1MinEdge", "0.05"),
                  ("v1MinEdge", None), ("v1Shrink", 0), ("v1Shrink", 1.2), ("v1Shrink", True)):
     assert rejected({**defaults, key: bad}), f"{key}={bad!r}"
+# Scheme (2026-12-11): signal by default; live with its three numbers; an older file is signal.
+assert (defaults["scheme"], defaults["liveBuyEdge"], defaults["liveCloseEdge"], defaults["liveMaxTrades"]) == ("signal", 0.02, 0.08, 10)
+assert (old["scheme"], old["liveMaxTrades"]) == ("signal", 10)
+assert validate_config({**defaults, "scheme": "live", "liveBuyEdge": 0, "liveCloseEdge": 1, "liveMaxTrades": 30})["scheme"] == "live"
+for key, bad in (("scheme", "fast"), ("scheme", None), ("liveBuyEdge", -0.01), ("liveBuyEdge", 1.01), ("liveCloseEdge", "0.08"),
+                 ("liveMaxTrades", 0), ("liveMaxTrades", 31), ("liveMaxTrades", 2.5), ("liveMaxTrades", True)):
+    assert rejected({**defaults, key: bad}), f"{key}={bad!r}"
+assert rejected({**defaults, "scheme": "live", "leadVenues": ["okx"]}), "live needs bybit"
+assert validate_config({**defaults, "scheme": "signal", "leadVenues": ["okx"]})["leadVenues"] == ["okx"], "signal does not"
 # The signal source (2026-12-07): 2 bp by default; flow places with its own detector.
 assert (defaults["signalSource"], defaults["flowLiveWindowMs"], defaults["flowLiveNetBtc"]) == ("2bp", 500, 40)
 assert validate_config({**defaults, "signalSource": "flow"})["signalSource"] == "flow"
@@ -199,7 +209,10 @@ flow_cases = ([("regimePauseVolBp", v) for v in (0, 0.01, 0.89, 1.3, 10, 10.01)]
               + [("signalSource", v) for v in ("2bp", "flow", "bybit", None)]
               + [("fairMode", v) for v in ("off", "v1", "on", None)]
               + [("v1MinEdge", v) for v in (-0.01, 0, 0.05, 1, 1.01)]
-              + [("v1Shrink", v) for v in (0, 0.01, 0.45, 1, 1.01)])
+              + [("v1Shrink", v) for v in (0, 0.01, 0.45, 1, 1.01)]
+              + [("scheme", v) for v in ("signal", "live", "fast", None)]
+              + [("liveBuyEdge", v) for v in (-0.01, 0, 0.02, 1, 1.01)]
+              + [("liveMaxTrades", v) for v in (0, 1, 10, 30, 31, 2.5)])
 engine_says = engine(
     "const { normalizeBinanceLeadConfig } = await load('strategies/binance-lead.js');\n"
     "console.log(JSON.stringify(payload.map(([k, v]) => { try { normalizeBinanceLeadConfig({ [k]: v }); return true; }"

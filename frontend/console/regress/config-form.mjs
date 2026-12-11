@@ -33,12 +33,13 @@ const S = window.PolySettings;
 
 // strategy_config.py default_config() keys.
 const SERVER_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues", "tokyoRelay",
-  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
+  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
   "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"].sort();
 const published = { assetId: "btc", shares: 5, thresholdBp: 2, windowMs: 250, limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8,
   leadVenues: ["bybit", "binance", "okx"], tokyoRelay: true, directVenues: ["bybit", "binance", "okx"], openBandBp: 5, openLine: "mean60", restAfterMissSec: 5, regimePause: false,
   minEdge: null, minAsk: null, retryMax: 0, retrySameDirNoBand: false,
-  regimePauseVolBp: 1.3, signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, fairMode: "off", v1MinEdge: 0.05, v1Shrink: 0.45, maxQuoteAgeSeconds: 2,
+  regimePauseVolBp: 1.3, signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, fairMode: "off", v1MinEdge: 0.05, v1Shrink: 0.45,
+  scheme: "signal", liveBuyEdge: 0.02, liveCloseEdge: 0.08, liveMaxTrades: 10, maxQuoteAgeSeconds: 2,
   maxQuoteSkewSeconds: 1.5, roundBudgetUsd: null, totalBudgetUsd: 200, dailyLossUsd: 50, ratchetStepUsd: null, ratchetLiftUsd: null,
   durationMinutes: 0, maxRounds: 12, mode: "live" };
 
@@ -124,6 +125,19 @@ assert.equal(S.inputsFrom(published).regimePause, false);
   const back = S.inputsFrom(legacy);
   assert.deepEqual([back.fairMode, back.v1MinEdge, back.v1Shrink], ["off", "0.05", "0.45"]);
   assert.equal(S.inputsFrom({ ...published, fairMode: "v1" }).fairMode, "v1");
+}
+// Scheme (2026-12-11): signal or live; the live numbers bounded; an older config: signal, 0.02, 0.08, 10.
+{
+  const live = S.buildConfig({ ...inputs, scheme: "live", liveBuyEdge: "0", liveCloseEdge: "1", liveMaxTrades: "30" }, published);
+  assert.deepEqual({ ...live.errors }, {});
+  assert.deepEqual([live.config.scheme, live.config.liveBuyEdge, live.config.liveCloseEdge, live.config.liveMaxTrades], ["live", 0, 1, 30]);
+  assert.equal(S.buildConfig({ ...inputs, scheme: "x" }, published).config.scheme, "signal", "anything else is signal");
+  for (const bad of ["-0.01", "1.01", ""]) assert.ok("liveBuyEdge" in S.buildConfig({ ...inputs, liveBuyEdge: bad }, published).errors, `buy ${bad}`);
+  for (const bad of ["0", "31", "2.5", ""]) assert.ok("liveMaxTrades" in S.buildConfig({ ...inputs, liveMaxTrades: bad }, published).errors, `trades ${bad}`);
+  const legacy = { ...published };
+  for (const key of ["scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades"]) delete legacy[key];
+  const back = S.inputsFrom(legacy);
+  assert.deepEqual([back.scheme, back.liveBuyEdge, back.liveCloseEdge, back.liveMaxTrades], ["signal", "0.02", "0.08", "10"]);
 }
 assert.equal(S.buildConfig({ ...inputs, regimePause: true }, published).config.regimePause, true);
 // The pause's volatility line (2026-12-09): a number in (0, 10]; an older config shows 1.3.

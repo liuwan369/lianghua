@@ -446,6 +446,12 @@ export type TradingEvent =
    * openPrice, the 60 s Chainlink TWAP before the open), fetched by the CLI;
    * receivedAtUnix is our wall clock when the reply arrived. */
   | { kind: "target"; assetId: AssetId; marketId: string; roundId: string; price: number; receivedAtUnix: number }
+  /** scheme live (2026-12-11): the CLI's 100 ms price tick from the Bybit perp
+   * detector: its latest trade, the 60 s mean before the round's open and the
+   * 300 s volatility (absent until the history covers them). receivedAtUnix
+   * is the tick's wall clock; tradeTimeMs the latest trade's exchange time. */
+  | { kind: "price"; assetId: AssetId; price: number; tradeTimeMs: number; receivedAtUnix: number; receivedAtMonoMs: number;
+      openMean60?: number; vol300Bp?: number }
   | { kind: "fill"; fill: TradeFill; marketId?: string; roundId?: string; assetId?: AssetId }
   | { kind: "order"; order: OrderRecord; marketId?: string; roundId?: string; assetId?: AssetId }
   | { kind: "account"; snapshot: AccountSnapshot }

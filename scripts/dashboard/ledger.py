@@ -156,7 +156,16 @@ INSERT OR IGNORE INTO data_version VALUES(1, 0);
 # latest runtime matters (platform_runtime). 34,609 status rows were 38 MB of
 # the events table after 17 h (2026-11-14).
 EVENT_KINDS = frozenset({"quote", "fill", "taker", "cancel", "resolved", "reset", "stopped", "unresolved", "error",
-                         "order", "settlement", "lead_signal", "lead_order", "lead_exit_shadow", "lead_retry_shadow"})
+                         "order", "settlement", "lead_signal", "lead_order", "lead_exit_shadow", "lead_retry_shadow",
+                         # scheme live (2026-12-11, cli/platform.ts leadLiveOrderFields / leadLiveRoundFields).
+                         "lead_live_order", "lead_live_round"})
+LEAD_LIVE_ORDER_NUMBERS = ("round_start", "n", "limit_price", "shares", "ask_at_decision", "filled_shares", "avg_fill_price",
+                           "fee_usd", "taker_shares", "held_up", "held_down", "sec_since_open", "d_bp", "vol300_bp", "p", "f",
+                           "mid", "up_bid", "up_ask", "down_bid", "down_ask", "edge_up", "edge_down", "close_edge",
+                           "decision_ms", "post_sent_ms", "ack_ms", "ack_latency_ms", "total_ack_latency_ms",
+                           "trigger_to_post_latency_ms")
+LEAD_LIVE_ROUND_NUMBERS = ("round_start", "ticks", "max_edge", "orders", "filled", "opens", "closes", "flips",
+                           "paper_up", "paper_down", "paper_cost")
 # lead_signal (cli/platform.ts leadJournalFields): what the strategy did with one lead signal.
 # would_order (2026-12-05): a record-only run's signal that passed every rule
 # (it would have placed this order; nothing was sent).
@@ -792,6 +801,25 @@ def _projection(record):
         for field in ("exit_client_order_id", "exit_order_id"):
             result[field] = _text(record.get(field))
         result["direction"] = record.get("direction") if record.get("direction") in ("UP", "DOWN") else None
+        result["price"] = result["amount"] = result["pnl"] = None
+        return result
+    if record["event"] == "lead_live_order":
+        for field in ("market_id", "round_id", "client_order_id", "order_id", "token_id", "error", "venue_status"):
+            result[field] = _text(record.get(field))
+        for field in LEAD_LIVE_ORDER_NUMBERS:
+            result[field] = _number(record.get(field))
+        result["action"] = record.get("action") if record.get("action") in ("open", "close", "flip") else None
+        result["direction"] = record.get("direction") if record.get("direction") in ("UP", "DOWN") else None
+        result["status"] = record.get("status") if record.get("status") in LEAD_ORDER_STATUSES | {"PAPER"} else None
+        result["run_mode"] = "record_only" if record.get("run_mode") == "record_only" else "live"
+        result["price"] = result["amount"] = result["pnl"] = None
+        return result
+    if record["event"] == "lead_live_round":
+        for field in ("market_id", "round_id"):
+            result[field] = _text(record.get(field))
+        result["reason"] = _text(record.get("reason"))
+        for field in LEAD_LIVE_ROUND_NUMBERS:
+            result[field] = _number(record.get(field))
         result["price"] = result["amount"] = result["pnl"] = None
         return result
     if record["event"] == "lead_retry_shadow":

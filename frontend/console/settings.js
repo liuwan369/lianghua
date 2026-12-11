@@ -24,6 +24,12 @@
     ["v1MinEdge", "v1：优势下限", "定价方式 v1 时用：收缩后的公允价 − 卖价 − 吃单费不到这个数就不买；回测 0.05；0–1", "0.01", "number"],
     ["v1Shrink", "v1：收缩系数", "定价方式 v1 时用：公允价往平台中间价收多少；回测拟合 0.45；大于 0、不超过 1", "0.01", "number"],
   ];
+  // scheme live (2026-12-11): the continuous strategy's own numbers.
+  const LIVE = [
+    ["liveBuyEdge", "持续定价：买入门槛", "我们算的价值 − 卖价 − 吃单费 ≥ 这个数就买（开仓或反手）；回测 0.02；0–1", "0.01", "number"],
+    ["liveCloseEdge", "持续定价：平仓门槛", "手里有单时，买对面平仓的优势 ≥ 这个数就平（不卖出，买另一边，两边合起来结算时值 1）；回测 0.08；0–1", "0.01", "number"],
+    ["liveMaxTrades", "持续定价：每场最多成交", "一场里最多成交几次（开仓、平仓、反手都算）；回测 10；1–30", "1", "int"],
+  ];
   const HOW = [
     ["shares", "每场股数", "每单买多少股", "1", "number"],
     ["limitPremium", "限价加价", "限价 = 信号时卖价 + 这个数", "0.01", "number"],
@@ -46,7 +52,7 @@
     ["flowLiveWindowMs", "成交流下单：窗口（毫秒）", "成交流当信号源时用；不超过 2000", "10", "number"],
     ["flowLiveNetBtc", "成交流下单：净量（BTC）", "成交流当信号源时用；不低于 15", "1", "number"],
   ];
-  const FIELDS = [...SIGNAL, ...WHEN, ...HOW, ...RISK, ...FLOW_LIVE, ...V1];
+  const FIELDS = [...SIGNAL, ...WHEN, ...HOW, ...RISK, ...FLOW_LIVE, ...V1, ...LIVE];
   const ADVANCED = [
     ["maxQuoteAgeSeconds", "盘口最大年龄（秒）", "盘口比这个旧就不下单", "0.1", "number"],
     ["maxQuoteSkewSeconds", "两边盘口时间差（秒）", "UP/DOWN 两边盘口时间相差超过这个就不下单", "0.1", "number"],
@@ -59,7 +65,7 @@
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
-    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
+    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"];
 
   // inputs: {<field>: string, openLine, tokyoRelay: bool, leadVenues/directVenues: string[]} -> {config, errors}
@@ -104,6 +110,9 @@
     check("flowLiveNetBtc", (v) => v >= 15, "不低于 15 BTC");
     check("v1MinEdge", (v) => v >= 0 && v <= 1, "0–1 之间");
     check("v1Shrink", (v) => v > 0 && v <= 1, "大于 0、不超过 1");
+    for (const key of ["liveBuyEdge", "liveCloseEdge"]) check(key, (v) => v >= 0 && v <= 1, "0–1 之间");
+    check("liveMaxTrades", (v) => Number.isInteger(v) && v >= 1 && v <= 30, "1–30 的整数");
+    // The live scheme prices on the Bybit perp: it must be a signal venue.
     const venues = ALL_VENUES.filter((venue) => (inputs.leadVenues || []).includes(venue));
     if (!venues.length) errors.leadVenues = "至少选一家交易所";
     config.leadVenues = venues;
@@ -114,6 +123,8 @@
     config.retrySameDirNoBand = inputs.retrySameDirNoBand === true;
     config.signalSource = inputs.signalSource === "flow" ? "flow" : "2bp";
     config.fairMode = inputs.fairMode === "v1" ? "v1" : "off";
+    config.scheme = inputs.scheme === "live" ? "live" : "signal";
+    if (config.scheme === "live" && !config.leadVenues.includes("bybit")) errors.leadVenues = "持续定价用 Bybit 的价格，信号交易所要勾上 Bybit";
     const ordered = Object.fromEntries(CONFIG_KEYS.map((key) => [key, config[key]]));
     return { config: ordered, errors };
   };
@@ -146,6 +157,11 @@
     inputs.fairMode = config?.fairMode === "v1" ? "v1" : "off";
     if (inputs.v1MinEdge === "") inputs.v1MinEdge = "0.05";
     if (inputs.v1Shrink === "") inputs.v1Shrink = "0.45";
+    // An older config has no scheme: the signal scheme, the backtest's live numbers.
+    inputs.scheme = config?.scheme === "live" ? "live" : "signal";
+    if (inputs.liveBuyEdge === "") inputs.liveBuyEdge = "0.02";
+    if (inputs.liveCloseEdge === "") inputs.liveCloseEdge = "0.08";
+    if (inputs.liveMaxTrades === "") inputs.liveMaxTrades = "10";
     return inputs;
   };
 
@@ -258,14 +274,19 @@
   const root = P.mount("settings", "设置", "策略参数、账户（只读）和系统状态。", html`
     <section class="panel" data-config>
       <div class="panel-head"><h2>策略参数</h2><span class="panel-meta" data-revision></span></div>
-      <div class="group"><h3>开关<small>打勾 = 真的这样交易；不打勾也照样记录，统计页「行情太乱就暂停（模拟）」能看结果</small></h3>
+      <div class="group"><h3>方案<small>下次启动生效；只显示所选方案用到的参数，其他参数照样保存原值</small></h3><div class="form">
+        <label class="field"><span>用哪个方案</span><select data-field="scheme"><option value="signal">信号来了买一次（2bp 或成交流，拿到结算）</option><option value="live">持续定价（每 100 毫秒算价，能开仓、平仓、反手，一场多次）</option></select><small data-scheme-note></small></label></div></div>
+      <div data-scheme-only="live">${group("持续定价", html`${LIVE.map(field)}
+        <label class="field"><span>收缩系数</span><input type="number" step="0.01" data-live-shrink><small>和 v1 共用：公允价往平台中间价收多少；回测 0.45</small></label>`,
+        "从下一场生效；限价加价、每场股数、卖价上限、起止秒、风控用下面的通用设置")}</div>
+      <div data-scheme-only="signal"><div class="group"><h3>开关<small>打勾 = 真的这样交易；不打勾也照样记录，统计页「行情太乱就暂停（模拟）」能看结果</small></h3>
         <div class="switches">${SWITCHES.map(toggle)}</div></div>
       ${group("信号源", html`
         <label class="field"><span>用哪个信号下单</span><select data-field="signalSource"><option value="2bp">2bp（涨跌 2 个基点）</option><option value="flow">成交流（四路吃单量）</option></select><small data-source-note></small></label>
         ${FLOW_LIVE.map(field)}`, "下次启动生效；另一个信号源照样判、照样记，只是不下单")}
       ${group("定价方式", html`
         <label class="field"><span>怎么决定买不买、买哪边</span><select data-field="fairMode"><option value="off">现规则（开盘线、卖价范围、优势下限）</option><option value="v1">v1（收缩公允价，两边比优势）</option></select><small data-fair-note></small></label>
-        ${V1.map(field)}`, "从下一场生效；v1 下开盘线范围、行情太乱就暂停、优势下限不起作用，改用 v1 自己的优势下限")}
+        ${V1.map(field)}`, "从下一场生效；v1 下开盘线范围、行情太乱就暂停、优势下限不起作用，改用 v1 自己的优势下限")}</div>
       ${group("信号", html`
         <div class="field"><span>信号交易所</span><div class="checks">${ALL_VENUES.map((venue) => html`<label><input type="checkbox" data-venue="${venue}"> ${VENUES[venue]}</label>`)}</div><small data-note="leadVenues">哪几家的合约成交算信号；至少一家</small></div>
         <div class="field"><span>东京转发</span><div class="checks"><label><input type="checkbox" data-field="tokyoRelay"> 开启</label></div><small>同时接东京转发的成交，谁先到用谁</small></div>
@@ -298,6 +319,9 @@
     inputs.openLine = $('[data-field="openLine"]').value;
     inputs.signalSource = $('[data-field="signalSource"]').value;
     inputs.fairMode = $('[data-field="fairMode"]').value;
+    inputs.scheme = $('[data-field="scheme"]').value;
+    // The live group's shrink box writes the shared v1Shrink when live is chosen.
+    if (inputs.scheme === "live" && $("[data-live-shrink]")?.value !== undefined && $("[data-live-shrink]").value !== "") inputs.v1Shrink = $("[data-live-shrink]").value;
     inputs.tokyoRelay = $('[data-field="tokyoRelay"]').checked;
     inputs.regimePause = $('[data-field="regimePause"]').checked;
     inputs.retrySameDirNoBand = $('[data-field="retrySameDirNoBand"]').checked;
@@ -311,7 +335,9 @@
     $('[data-field="openLine"]').value = inputs.openLine;
     $('[data-field="signalSource"]').value = inputs.signalSource;
     $('[data-field="fairMode"]').value = inputs.fairMode;
-    sourceNote(); fairNote();
+    $('[data-field="scheme"]').value = inputs.scheme;
+    if ($("[data-live-shrink]")) $("[data-live-shrink]").value = inputs.v1Shrink;
+    sourceNote(); fairNote(); schemeView();
     $('[data-field="tokyoRelay"]').checked = inputs.tokyoRelay;
     $('[data-field="regimePause"]').checked = inputs.regimePause;
     $('[data-field="retrySameDirNoBand"]').checked = inputs.retrySameDirNoBand;
@@ -345,6 +371,19 @@
     node.classList.toggle("bad", v1);
   };
   $('[data-field="fairMode"]').addEventListener("change", fairNote);
+  const SIGNAL_ONLY_FIELDS = ["openBandBp", "minEdge", "regimePauseVolBp", "openLine", "minAsk", "restAfterMissSec", "retryMax",
+    "thresholdBp", "windowMs"];
+  // The scheme: only its own groups show (the others keep their values); red while live.
+  const schemeView = () => {
+    const scheme = $('[data-field="scheme"]').value;
+    for (const node of root.querySelectorAll("[data-scheme-only]")) node.hidden = node.dataset.schemeOnly !== scheme;
+    // Fields of shared groups that only the signal scheme reads.
+    for (const key of SIGNAL_ONLY_FIELDS) $(`[data-field="${key}"]`)?.closest?.(".field")?.toggleAttribute?.("hidden", scheme === "live");
+    const note = $("[data-scheme-note]");
+    note.textContent = scheme === "live" ? "持续定价会用真钱下单，下次启动生效；平仓用买对面（不卖出），单子都是立即成交、剩下的撤" : "现在的方案";
+    note.classList.toggle("bad", scheme === "live");
+  };
+  $('[data-field="scheme"]').addEventListener("change", schemeView);
   const NOTES = Object.fromEntries([...FIELDS, ...ADVANCED].map(([key, , note]) => [key, note]));
   NOTES.leadVenues = "哪几家的合约成交算信号；至少一家";
   const showErrors = (errors) => {

@@ -15,7 +15,10 @@ import { PlatformStore } from "../platform/store.js";
 import { createStrategy, normalizeBinanceLeadConfig, presignPrices, regimePause, retryNumber, V1_TARGET_BY_SEC, type BinanceLeadConfig, type BinanceLeadState,
   type BinanceLeadStrategy, type LeadRound, type LeadShadowBuy, type LeadStage, type LeadV1Eval } from "../strategies/binance-lead.js";
 import { PUBLIC_USER_AGENT } from "../live/account-data.js";
+import { createLeadLiveStrategy, LIVE_STATE_SCHEME, type LeadLiveState, type LeadLiveStrategy, type LiveOrder, type LiveRound } from "../strategies/lead-live.js";
 
+/** scheme live: how often the price tick re-prices the round (the backtest's 100 ms grid). */
+export const LIVE_PRICE_TICK_MS = 100;
 /** The only built-in strategy; also its key in CoreState.strategyStates. */
 export const STRATEGY_ID = "binance-lead";
 const MARKET_WINDOW_SEC = 300;
@@ -106,6 +109,22 @@ export function summaryView<R extends { marketId: string }, M extends { id: stri
 export const STATUS_BOOK_LEVELS = 5;
 
 type StrategyStatus = ReturnType<BinanceLeadStrategy["getStatus"]>;
+/** scheme live: its status in binance-lead's shape for the status line (the
+ * console and ledger parse that one shape): rounds carry no stages; their
+ * orders ride in `liveOrders` (the last 10), their position in the outcome
+ * columns statusRuntime adds from the account. */
+export function liveStatus(live: Pick<LeadLiveStrategy, "getStatus"> | undefined): StrategyStatus | undefined {
+  if (!live) return undefined;
+  const st = live.getStatus();
+  const round = (r: (typeof st.rounds)[number]) => ({ assetId: r.assetId, marketId: r.marketId, roundId: r.roundId, name: r.name,
+    startsAt: r.startsAt, endsAt: r.endsAt, upTokenId: r.upTokenId, downTokenId: r.downTokenId, config: r.config, status: r.status,
+    reason: r.reason, stages: [], configRevision: r.configRevision, isRunning: r.isRunning, attempted: r.attempted,
+    scheme: "live" as const, liveOrders: r.orders.slice(-10).map(o => ({ n: o.n, action: o.action, side: o.side, status: o.status,
+      price: o.price, shares: o.shares, filledShares: o.filledShares, s: o.eval.s, f: o.eval.f })) });
+  return { schemaVersion: 1, strategyId: st.strategyId, instanceId: st.instanceId, config: st.config, paused: st.paused,
+    savedRevision: st.savedRevision, rounds: st.rounds.map(round),
+    currentRound: st.currentRound ? round(st.currentRound) : null } as unknown as StrategyStatus;
+}
 type StatusRound = StrategyStatus["rounds"][number];
 
 /** The runtime object of one platform_status line: only what the console reads
@@ -880,6 +899,102 @@ export function createLeadRetryShadowLog(rounds: () => readonly Readonly<LeadRou
     },
   };
 }
+/** scheme live: one `lead_live_order` line per order (key lead_live_order:<clientOrderId>),
+ * when it is final (or at once for a record-only paper order): the decision's
+ * numbers, the size and price, the position before, the fill and the core's
+ * latency fields. */
+export function leadLiveOrderFields(round: Readonly<LiveRound> | undefined, order: Readonly<LiveOrder> | undefined,
+  record: Readonly<OrderRecord> | undefined, fills: readonly TradeFill[]): Record<string, unknown> {
+  const filled = fills.filter(fill => fill.status !== "FAILED" && fill.shares > 0);
+  const shares = filled.reduce((t, f) => t + f.shares, 0);
+  const avg = shares > 0 ? filled.reduce((t, f) => t + f.price * f.shares, 0) / shares : order?.avgPrice ?? null;
+  const e = order?.eval;
+  return { market_id: round?.marketId ?? record?.marketId ?? null, round_id: round?.roundId ?? null, round_start: round?.startsAt ?? null,
+    client_order_id: order?.clientOrderId ?? record?.clientOrderId ?? null, order_id: record?.orderId ?? order?.orderId ?? null,
+    n: order?.n ?? null, action: order?.action ?? null, direction: order?.side ?? null, token_id: order?.tokenId ?? null,
+    status: order?.status === "PAPER" ? "PAPER" : record?.status ?? order?.status ?? null, error: safeErrorMessage(record?.error ?? order?.error) ?? null,
+    limit_price: order?.price ?? null, shares: order?.shares ?? null, ask_at_decision: order?.askAtDecision ?? null,
+    filled_shares: order?.status === "PAPER" ? order.filledShares : shares, avg_fill_price: avg,
+    fee_usd: filled.reduce((t, f) => t + f.feeUsd, 0), taker_shares: filled.filter(f => !f.isMaker).reduce((t, f) => t + f.shares, 0),
+    held_up: order?.heldUp ?? null, held_down: order?.heldDown ?? null,
+    sec_since_open: e?.s ?? null, d_bp: e?.d ?? null, vol300_bp: e?.vol ?? null, p: e?.p ?? null, f: e?.f ?? null, mid: e?.mid ?? null,
+    up_bid: e?.upBid ?? null, up_ask: e?.upAsk ?? null, down_bid: e?.downBid ?? null, down_ask: e?.downAsk ?? null,
+    edge_up: e?.edgeUp ?? null, edge_down: e?.edgeDown ?? null, close_edge: e?.closeEdge ?? null,
+    decision_ms: order ? msOf(order.createdAt) : null, post_sent_ms: msOf(record?.postSentAt),
+    ack_ms: msOf(record?.httpAckAt ?? record?.venueReplyAt), ack_latency_ms: record?.ackLatencyMs ?? null,
+    total_ack_latency_ms: record?.totalLatencyMs ?? null, trigger_to_post_latency_ms: record?.triggerToPostLatencyMs ?? null,
+    venue_status: record?.venueStatus ?? null, run_mode: order?.status === "PAPER" ? "record_only" : "live" };
+}
+/** scheme live: one `lead_live_round` line per round at its end. */
+export function leadLiveRoundFields(round: Readonly<LiveRound>): Record<string, unknown> {
+  const filled = round.orders.filter(o => o.filledShares > 0);
+  return { market_id: round.marketId, round_id: round.roundId, round_start: round.startsAt, ticks: round.ticks,
+    max_edge: round.maxEdge > -1 ? round.maxEdge : null, orders: round.orders.length, filled: filled.length,
+    opens: filled.filter(o => o.action === "open").length, closes: filled.filter(o => o.action === "close").length,
+    flips: filled.filter(o => o.action === "flip").length, paper_up: round.paperUp, paper_down: round.paperDown,
+    paper_cost: round.paperCost, reason: round.reason };
+}
+/** Writes each lead_live_order once its order is final (and each round's
+ * lead_live_round once it ended), like createLeadOrderLog. */
+export function createLeadLiveLog(strategy: Pick<LeadLiveStrategy, "orderFor" | "roundList">,
+  write: (event: string, fields: Record<string, unknown>, eventId: string) => void, startedAt: number) {
+  const pending = new Map<string, OrderRecord>();
+  const fillsByOrder = new Map<string, Map<string, TradeFill>>();
+  const written = new Set<string>();
+  const roundsDone = new Set<string>();
+  const emit = (clientOrderId: string) => {
+    const record = pending.get(clientOrderId);
+    pending.delete(clientOrderId); written.add(clientOrderId);
+    const fills = record?.orderId ? [...fillsByOrder.get(record.orderId)?.values() ?? []] : [];
+    if (record?.orderId) fillsByOrder.delete(record.orderId);
+    const hit = strategy.orderFor(clientOrderId);
+    write("lead_live_order", leadLiveOrderFields(hit?.round, hit?.order, record, fills), `lead_live_order:${clientOrderId}`);
+  };
+  return {
+    observe(event: TradingEvent, now: number): void {
+      if (event.kind === "order") {
+        if (event.order.strategyId === STRATEGY_ID && !written.has(event.order.clientOrderId)) pending.set(event.order.clientOrderId, event.order);
+      } else if (event.kind === "fill") {
+        // A fill can arrive before its order's record (a FAK's trades beat its
+        // HTTP reply): keep it by order id; an order written or never ours is dropped below.
+        const fill = event.fill;
+        const fills = fillsByOrder.get(fill.orderId) ?? new Map<string, TradeFill>();
+        fills.set(fill.tradeId, fill); fillsByOrder.set(fill.orderId, fills);
+      }
+      // Fills of orders no round of ours can still write are let go (bounded memory).
+      if (fillsByOrder.size > 200) {
+        const live = new Set([...pending.values()].map(order => order.orderId));
+        for (const id of [...fillsByOrder.keys()]) if (!live.has(id)) fillsByOrder.delete(id);
+      }
+      for (const round of strategy.roundList()) {
+        for (const order of round.orders) {
+          if (written.has(order.clientOrderId)) continue;
+          if (order.status === "PAPER" || order.status === "ABANDONED") { emit(order.clientOrderId); continue; }
+          if (order.status === "REJECTED" && !pending.has(order.clientOrderId)) emit(order.clientOrderId);
+        }
+        if (!roundsDone.has(round.marketId) && round.endsAt > startedAt && now >= round.endsAt) {
+          roundsDone.add(round.marketId);
+          write("lead_live_round", leadLiveRoundFields(round), `lead_live_round:${round.marketId}`);
+        }
+      }
+      for (const [clientOrderId, order] of pending) {
+        const hit = strategy.orderFor(clientOrderId);
+        const submitDone = order.status === "REJECTED" || order.httpAckAt !== undefined || order.totalLatencyMs !== undefined;
+        if ((LEAD_ORDER_TERMINAL.has(order.status) && submitDone) || (hit && now >= hit.round.endsAt + 5)) emit(clientOrderId);
+      }
+    },
+    flush(): void {
+      for (const clientOrderId of [...pending.keys()]) emit(clientOrderId);
+      // A round this run traded in that had not ended at shutdown: its line as it stands.
+      for (const round of strategy.roundList()) {
+        if (roundsDone.has(round.marketId) || round.endsAt <= startedAt || !round.orders.length) continue;
+        roundsDone.add(round.marketId);
+        write("lead_live_round", leadLiveRoundFields(round), `lead_live_round:${round.marketId}`);
+      }
+    },
+  };
+}
+
 const LEAD_ORDER_TERMINAL = new Set(["FILLED", "CANCELLED", "REJECTED"]);
 /** Writes `lead_order` once per binance-lead order (key lead_order:<clientOrderId>):
  * when its order reaches FILLED/CANCELLED/REJECTED (after its submit returned)
@@ -1039,8 +1154,22 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
   const operatorLimits: Readonly<HardLimits> = { ...options.limits };
   const explicitMarkets = options.marketsFile ? readMarkets(options.marketsFile, options.assetId) : undefined;
   let strategy: BinanceLeadStrategy | undefined;
+  /** scheme live (2026-12-11): the continuous strategy instead of `strategy`; at most one of the two is set. */
+  let liveStrategy: LeadLiveStrategy | undefined;
+  /** The attached plugin, whichever scheme. */
+  const plugin = () => strategy ?? liveStrategy;
+  /** Rounds that traded (a filled share), whichever scheme: settlement and its drain. */
+  const tradedRounds = () => strategy
+    ? strategy.getStatus().rounds.filter(round => round.stages.some(stage => Number(stage.filledShares) > 0
+      || ["PARTIAL", "FILLED"].includes(String(stage.status))))
+    : (liveStrategy?.getStatus().rounds ?? []).filter(round => round.orders.some(order => order.filledShares > 0));
+  const attemptedMarket = (marketId: string) => strategy
+    ? strategy.getStatus().rounds.some(round => round.marketId === marketId && round.stages.length > 0)
+    : (liveStrategy?.getStatus().rounds ?? []).some(round => round.marketId === marketId && round.orders.length > 0);
   let leadFeed: ReturnType<typeof leadFeedFor> | undefined;
   let leadOrders: ReturnType<typeof createLeadOrderLog> | undefined;
+  let liveOrders: ReturnType<typeof createLeadLiveLog> | undefined;
+  let priceTimer: ReturnType<typeof setInterval> | undefined;
   let syncDetector: ((config: Readonly<BinanceLeadConfig>) => void) | undefined;
   let strategyConfig = options.strategyConfigFile ? readStrategyConfig(options.strategyConfigFile) : undefined;
   // fairMode v1 needs each round's official target, fetched only while markets
@@ -1136,8 +1265,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       // rounds are five minutes wide, so any minute count risks cutting off mid
       // round, buying into a round that then gets abandoned. Counting closed
       // rounds also stops on a boundary, which is when the drain can finish.
-      const parked = strategy?.getStatus().rounds
-        .find(round => round.marketId === market.id)?.status === "waiting_next_round";
+      const parked = (strategy?.getStatus().rounds ?? liveStrategy?.getStatus().rounds)
+        ?.find(round => round.marketId === market.id)?.status === "waiting_next_round";
       if (countsTowardRoundLimit(market, startedAt, parked)) roundsCounted += 1;
       if (options.maxRounds > 0 && roundsCounted >= options.maxRounds) {
         requestStop("round_limit_reached");
@@ -1291,8 +1420,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       }
     }
     for (const id of settlementRecoveryMarketIds) workMarkets.add(id);
-    const runtime = statusRuntime({ status, mode: options.mode, startedAt, strategyId: strategy?.id ?? null,
-      state, strategyStatus: strategy?.getStatus(), markets: allMarkets, snapshots: platform?.market.snapshots() ?? [],
+    const runtime = statusRuntime({ status, mode: options.mode, startedAt, strategyId: plugin()?.id ?? null,
+      state, strategyStatus: strategy?.getStatus() ?? liveStatus(liveStrategy), markets: allMarkets, snapshots: platform?.market.snapshots() ?? [],
       now, needsWork: marketId => workMarkets.has(marketId),
       leadFeedHealthy: connection?.leadFeedHealthy() ?? null,
       leadVenues: leadFeed ? Object.keys(leadFeed.detectors) : null,
@@ -1305,7 +1434,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
     if (!statusStdoutDue(lastStdoutStatus, status, reason, printedAtMs)) return;
     lastStdoutStatus = { status, reason, atMs: printedAtMs };
     console.log(JSON.stringify({ kind: "platform_status", status, mode: options.mode,
-      strategy: strategy?.id ?? null, markets: runtime.markets.map(market => market.id),
+      strategy: plugin()?.id ?? null, markets: runtime.markets.map(market => market.id),
       cashUsd: runtime.cash_usd, positions: runtime.positions_count, orders: runtime.orders_count,
       activeOrders: runtime.active_orders, fills: runtime.fills_count, risk: runtime.risk,
       currentMarket: currentMarket ? {
@@ -1340,10 +1469,66 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         { mode: 0o600 });
       renameSync(`${settlementStateFile}.tmp`, settlementStateFile);
     }
-    if (strategyConfig) {
+    if (strategyConfig && strategyConfig.config.scheme === "live") {
+      // scheme live (2026-12-11): the continuous strategy. It keeps its own
+      // state under the same key; a signal-scheme state there is dropped, so a
+      // working order the account still has on a market would be orphaned:
+      // refuse to start then (stop and settle, or run the signal scheme).
+      const restoredState = restored?.strategyStates?.[STRATEGY_ID] as { scheme?: unknown } | undefined;
+      if (restoredState && restoredState.scheme !== LIVE_STATE_SCHEME && restored?.orders.some(order =>
+        order.strategyId === STRATEGY_ID && (["SUBMITTING", "OPEN", "PARTIAL", "UNKNOWN"].includes(order.status) || order.reconciliationPending))) {
+        throw new CliInputError("scheme live cannot start while a signal-scheme order is still working; settle it first");
+      }
+      const live = liveStrategy = createLeadLiveStrategy(strategyConfig.config, restoredState as LeadLiveState | undefined,
+        { persist: state => connection?.platform.core.setStrategyState(STRATEGY_ID, state), recordOnly: options.recordOnly,
+          maxOrderUsd: resolveStrategyLimits(operatorLimits, strategyConfig.config).maxOrderUsd });
+      const roundConfig = (now: number) => live.activeRoundConfig(now) ?? strategyConfig!.config;
+      // The Bybit perp detector is the price source; the 2 bp signals it would
+      // send are not used by this scheme (the strategy ignores lead events).
+      const feed = leadFeed = leadFeedFor(strategyConfig.config, leadSignalParams(strategyConfig.config), options.assetId, relayListenerFromEnv());
+      if (!feed.detectors.bybit) throw new CliInputError("scheme live needs bybit among leadVenues (its price source)");
+      syncDetector = () => {};
+      const liveLog = createLeadLiveLog(live, (event, fields, eventId) => journal?.write(event, { ...fields, engine_ts: Date.now() / 1000 }, eventId),
+        Date.now() / 1000);
+      liveOrders = liveLog;
+      const onEvent = live.onEvent.bind(live);
+      live.onEvent = (event, context) => {
+        if (signalReason || primaryFailure) {
+          if (["order", "fill", "settlement"].includes(event.kind)) onEvent(event, context);
+          return [];
+        }
+        const actions = onEvent(event, context);
+        try { liveLog.observe(event, context.now); } catch { /* Observability is outside execution. */ }
+        const config = roundConfig(context.now);
+        const limits = resolveStrategyLimits(operatorLimits, config);
+        if (connection && (options.limits.dailyLossUsd !== limits.dailyLossUsd || options.limits.capitalUsd !== limits.capitalUsd
+          || options.limits.maxOrderUsd !== limits.maxOrderUsd || options.limits.ratchetStepUsd !== limits.ratchetStepUsd
+          || options.limits.ratchetLiftUsd !== limits.ratchetLiftUsd)) {
+          connection.platform.core.updateLimits(limits);
+          Object.assign(options.limits, limits);
+        }
+        const guarded = suppressOrderActions(actions, options.recordOnly);
+        if (guarded.dropped.length) {
+          journal?.write("platform_error", { phase: "record_only", code: "order_action_suppressed", client_order_ids: guarded.dropped });
+        }
+        return guarded.kept;
+      };
+      if (options.controlFile && existsSync(options.controlFile)) {
+        const control = JSON.parse(readFileSync(options.controlFile, "utf8"));
+        if (typeof control.paused !== "boolean") throw new CliInputError("invalid pause control");
+        live.setPaused(control.paused);
+      }
+    } else if (strategyConfig) {
+      // A live-scheme state is not this strategy's: start fresh, but not over a working live order.
+      const saved = restored?.strategyStates?.[STRATEGY_ID] as { scheme?: unknown } | undefined;
+      const fromLive = saved?.scheme === LIVE_STATE_SCHEME;
+      if (fromLive && restored?.orders.some(order => order.strategyId === STRATEGY_ID
+        && (["SUBMITTING", "OPEN", "PARTIAL", "UNKNOWN"].includes(order.status) || order.reconciliationPending))) {
+        throw new CliInputError("the signal scheme cannot start while a live-scheme order is still working; settle it first");
+      }
       // Only this strategy's key is read; an older file's btc-reversal key is ignored.
       const lead = strategy = createStrategy(strategyConfig.config,
-        restored?.strategyStates?.[STRATEGY_ID] as BinanceLeadState | undefined,
+        (fromLive ? undefined : restored?.strategyStates?.[STRATEGY_ID]) as BinanceLeadState | undefined,
         { persist: state => connection?.platform.core.setStrategyState(STRATEGY_ID, state), recordOnly: options.recordOnly });
       const roundConfig = (now: number) => lead.activeRoundConfig(now) ?? strategyConfig!.config;
       let detectorParams = leadSignalParams(roundConfig(Date.now() / 1000));
@@ -1434,7 +1619,10 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       const settlementState = existsSync(settlementStateFile)
         ? JSON.parse(readFileSync(settlementStateFile, "utf8")) as unknown : undefined;
       const settlementCandidates = strategy
-        ? settlementRecoveryCandidates(strategy.exportState(), settlementState, Date.now() / 1000) : [];
+        ? settlementRecoveryCandidates(strategy.exportState(), settlementState, Date.now() / 1000)
+        : liveStrategy ? settlementRecoveryCandidates({ rounds: liveStrategy.exportState().rounds.map(round => ({ ...round,
+          stages: round.orders.filter(order => order.filledShares > 0).map(order => ({ filledShares: order.filledShares })) })) },
+        settlementState, Date.now() / 1000) : [];
       const unsettledTokens = new Set([
         ...restored.orders.filter(order => ["SUBMITTING", "OPEN", "PARTIAL", "UNKNOWN"].includes(order.status)
           || order.reconciliationPending).map(order => order.tokenId),
@@ -1466,7 +1654,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         journal?.write("platform_error", { phase: "record_only", code: "settlement_recovery_skipped", market_ids: marketIds });
         console.error(JSON.stringify({ kind: "platform_error", phase: "record_only", code: "settlement_recovery_skipped", marketIds }));
       }
-      const settle = options.mode === "live" && strategy && !options.recordOnly
+      const settle = options.mode === "live" && plugin() && !options.recordOnly
         ? await (await import("../platform/live-settlement.js")).createLiveSettlementAdapter({ stateFile: `${options.stateFile}.settlements.json` })
         : undefined;
       connection = await connectPolymarketPlatform({ mode: options.mode, markets, limits: options.limits,
@@ -1478,22 +1666,22 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         // afterwards the subscription includes publish-only plugin/settlement events.
         record: event => { if (!connection) record(event); },
         durationSec: options.durationSec === 0 ? Infinity : options.durationSec,
-        assetId: options.assetId, strategyId: strategy?.id, leadFeed: leadFeed?.feed,
+        assetId: options.assetId, strategyId: plugin()?.id, leadFeed: leadFeed?.feed,
         recordOnly: options.recordOnly,
         // The saved config's limits; a round frozen with other values signs on the spot.
         // A record-only run signs nothing.
-        presignPlan: strategyConfig && !options.recordOnly ? market => market.instruments.map(instrument => {
+        presignPlan: strategyConfig && !options.recordOnly && !liveStrategy ? market => market.instruments.map(instrument => {
           const plan = presignPrices(strategyConfig!.config, instrument.tickSize);
           const sizes = new Map(plan.map(item => [item.price, item.sizes]));
           return { tokenId: instrument.tokenId, tickSize: instrument.tickSize, prices: plan.map(item => item.price),
             size: (price: number) => sizes.get(price) ?? [strategyConfig!.config.shares] };
         }) : undefined });
       unsubscribe = connection.platform.subscribe(record);
-      if (strategy) connection.platform.core.setStrategyState(STRATEGY_ID, strategy.exportState());
+      if (plugin()) connection.platform.core.setStrategyState(STRATEGY_ID, plugin()!.exportState());
     }
     if (connection && !signalReason) {
-      if (strategy) {
-        connection.platform.attach(strategy);
+      if (plugin()) {
+        connection.platform.attach(plugin()!);
       }
       phase = "feed_start";
       await connection.start();
@@ -1557,8 +1745,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         };
         void discover(); discoveryTimer = setInterval(() => { void discover(); }, 15_000); scheduleBoundaryDiscovery();
       }
-      if (strategy) {
-        const lead = strategy;
+      if (plugin()) {
+        const lead = plugin()!;
         let lastConfig = JSON.stringify(strategyConfig);
         let lastPaused = lead.exportState().paused;
         controlTimer = setInterval(() => {
@@ -1590,12 +1778,10 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
           // shutdown drain alive. A round that starts shortly before this run
           // is included because startup can happen after its five-minute
           // window has already opened.
-          const currentRunMarketIds = () => new Set(lead.getStatus().rounds
+          const currentRunMarketIds = () => new Set(tradedRounds()
             .filter(round => Number.isFinite(round.startsAt)
               && round.startsAt >= startedAt - MARKET_WINDOW_SEC
-              && round.startsAt <= Date.now() / 1000
-              && round.stages.some(stage => Number(stage.filledShares) > 0
-                || ["PARTIAL", "FILLED"].includes(String(stage.status))))
+              && round.startsAt <= Date.now() / 1000)
             .map(round => round.marketId));
           const settledOrTerminal = { has: (marketId: string) =>
             terminalSettlements.has(marketId) || confirmedSettlements.has(marketId) };
@@ -1615,7 +1801,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
               // but shutdown only waits for markets traded by this run.
               if (draining && !runMarketIds.has(market.id)) continue;
               const tokenIds = market.instruments.map(instrument => instrument.tokenId);
-              const hasStrategyRound = lead.getStatus().rounds.some(round => round.marketId === market.id && round.stages.length > 0);
+              const hasStrategyRound = attemptedMarket(market.id);
               if (!hasStrategyRound && !settlementRecoveryMarketIds.has(market.id)
                 && !state.positions.some(position => tokenIds.includes(position.tokenId) && position.shares > 0)) continue;
               if (state.orders.some(order => tokenIds.includes(order.tokenId)
@@ -1731,6 +1917,22 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         try { connection!.platform.ingest({ kind: "timer", ts: Date.now() / 1000 }); }
         catch (error) { primaryFailure ??= error; requestStop("timer_event_failed"); }
       }, options.timerMs);
+      // scheme live: every 100 ms the Bybit perp detector's latest trade and
+      // measures become a `price` event; nothing when no trade arrived yet.
+      const bybit = liveStrategy ? leadFeed?.detectors.bybit : undefined;
+      if (bybit) {
+        priceTimer = setInterval(() => {
+          if (signalReason || primaryFailure) return;
+          const nowMs = Date.now();
+          const m = bybit.measures(nowMs);
+          if (m.lastPrice === undefined || m.lastTradeMs === undefined) return;
+          try {
+            connection!.platform.ingest({ kind: "price", assetId: options.assetId, price: m.lastPrice, tradeTimeMs: m.lastTradeMs,
+              receivedAtUnix: nowMs / 1000, receivedAtMonoMs: performance.now(),
+              ...(m.openMean60 !== undefined ? { openMean60: m.openMean60 } : {}), ...(m.vol300Bp !== undefined ? { vol300Bp: m.vol300Bp } : {}) });
+          } catch (error) { primaryFailure ??= error; requestStop("price_event_failed"); }
+        }, LIVE_PRICE_TICK_MS);
+      }
       statusTimer = setInterval(() => {
         try { summary("running"); }
         catch (error) { primaryFailure ??= error; requestStop("status_failed"); }
@@ -1749,7 +1951,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
   } finally {
     discoveryAbort.abort();
     clearInterval(timer); clearInterval(statusTimer); clearInterval(stopFileTimer);
-    clearInterval(discoveryTimer); clearInterval(controlTimer); clearInterval(settlementTimer);
+    clearInterval(discoveryTimer); clearInterval(controlTimer); clearInterval(settlementTimer); clearInterval(priceTimer);
     clearTimeout(discoveryPrewarmStartTimer); clearTimeout(discoveryBoundaryTimer);
     clearInterval(discoveryPrewarmTimer); clearTimeout(discoveryPrewarmStopTimer);
     clearTimeout(durationTimer); clearTimeout(marketTimer);
@@ -1770,8 +1972,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         message: safeEventMessage(error instanceof Error ? error.message : undefined),
       });
     }
-    if (strategy) {
-      strategy.setPaused(true);
+    if (plugin()) {
+      plugin()!.setPaused(true);
       // Each stage gets its own guard. Chained in one try, a slow cancel_all
       // skipped both the order drain and the account re-read, so the settlement
       // pass then ran against stale order state and refused to redeem anything
@@ -1830,6 +2032,7 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       reportError("state_close", "platform_state_close_failed");
     }
     try { leadOrders?.flush(); } catch { /* Observability is outside execution. */ }
+    try { liveOrders?.flush(); } catch { /* Observability is outside execution. */ }
     // Rounds still waiting for their official result are written without it
     // (winner null), so a stop never loses the last rounds' flow rows.
     try {

@@ -31,6 +31,7 @@ def default_config() -> dict:
             "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False, "regimePauseVolBp": 1.3,
             "signalSource": "2bp", "flowLiveWindowMs": 500, "flowLiveNetBtc": 40,
             "fairMode": "off", "v1MinEdge": 0.05, "v1Shrink": 0.45,
+            "scheme": "signal", "liveBuyEdge": 0.02, "liveCloseEdge": 0.08, "liveMaxTrades": 10,
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
             "ratchetStepUsd": None, "ratchetLiftUsd": None,
@@ -47,7 +48,8 @@ ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", 
                 "directVenues", "minEdge", "ratchetStepUsd", "ratchetLiftUsd",
                 "retryMax", "retrySameDirNoBand", "minAsk", "regimePauseVolBp",
                 "signalSource", "flowLiveWindowMs", "flowLiveNetBtc",
-                "fairMode", "v1MinEdge", "v1Shrink")
+                "fairMode", "v1MinEdge", "v1Shrink",
+                "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades")
 # binance-lead.ts / flow-signal.ts: the flow detector's bounds.
 FLOW_MIN_NET_BTC = 15
 FLOW_MAX_WINDOW_MS = 2000
@@ -174,6 +176,16 @@ def validate_config(config: dict) -> dict:
         raise ConfigValidationError("定价方式只能是 off 或 v1")
     within("v1MinEdge", "v1 优势下限", 0, 1, low_open=False)
     within("v1Shrink", "v1 收缩系数", 0, 1, low_open=True)
+    # Which strategy runs (2026-12-11, read once at start): the signal scheme, or the continuous one.
+    if result["scheme"] not in ("signal", "live"):
+        raise ConfigValidationError("方案只能是 signal（信号来了买一次）或 live（持续定价）")
+    within("liveBuyEdge", "持续定价的买入门槛", 0, 1, low_open=False)
+    within("liveCloseEdge", "持续定价的平仓门槛", 0, 1, low_open=False)
+    trades = result["liveMaxTrades"]
+    if type(trades) is not int or not 1 <= trades <= 30:
+        raise ConfigValidationError("持续定价每场最多成交次数必须是 1 到 30 的整数")
+    if result["scheme"] == "live" and "bybit" not in result["leadVenues"]:
+        raise ConfigValidationError("持续定价用 Bybit 的价格，信号交易所必须包含 bybit")
     for key, label in (("maxQuoteAgeSeconds", "盘口最大年龄"), ("maxQuoteSkewSeconds", "盘口两边时间差")):
         if number(key, label) <= 0:
             raise ConfigValidationError(f"{label}必须是正数")
