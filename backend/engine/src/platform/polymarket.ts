@@ -270,6 +270,15 @@ export function abandonsMissingFak(
     && evidence.accountAt + 1e-8 >= order.httpAckAt && nowSec - evidence.accountAt <= UNKNOWN_ACCOUNT_MAX_AGE_SEC;
 }
 
+/** Whether account recovery may try to end an UNKNOWN on its trades alone
+ * (TradingCore.closeSettled checks the legs): not open, a fresh account read
+ * taken at or after the order. Same freshness as abandoning. */
+export function closesSettled(order: Pick<OrderRecord, "status" | "createdAt">,
+  evidence: { open: boolean; accountAt: number }, nowSec: number): boolean {
+  return order.status === "UNKNOWN" && !evidence.open && evidence.accountAt + 1e-8 >= order.createdAt
+    && nowSec - evidence.accountAt <= UNKNOWN_ACCOUNT_MAX_AGE_SEC;
+}
+
 export async function connectPolymarketPlatform(options: ConnectOptions) {
   if (options.mode !== "live") throw new Error("the platform connector only supports live execution");
   // A record-only run signs nothing and touches no chain: a caller that still
@@ -892,6 +901,22 @@ export async function connectPolymarketPlatform(options: ConnectOptions) {
         // Matched, not open, budget spent and every fill settled: filled,
         // whatever the detail lookup answered (it may keep failing).
         if (platform.core.closeSpent(order.orderId!)) continue;
+        // A real fill rules out abandoning, and the detail closeMatched needs
+        // may never come (2026-12-11: one CONFIRMED and one FAILED leg, the
+        // detail "unavailable" for hours). Every leg terminal, a complete trade
+        // scan and this open-order read without it: end it at its confirmed
+        // size. Here, before the quarantine skip below: once quarantined, an
+        // order with a venue status never reaches the abandon loop again.
+        // Only where the detail is no help (unavailable, or already quarantined):
+        // an order the venue still describes is handled by its status below.
+        if ((quarantined || unavailable || !detail)
+          && closesSettled(effectiveOrder, { open: false, accountAt: account.at }, Date.now() / 1000)) {
+          if (!platform.core.isOrderQuarantined(order.orderId!)) {
+            platform.core.quarantineUnknown(order.orderId!, "order detail unavailable; venue outcome pending");
+          }
+          if (platform.core.closeSettled(order.orderId!, { tradeScanComplete: tradeScanComplete.has(order.orderId!), open: false,
+            accountAt: account.at, now: Date.now() / 1000 }, UNKNOWN_ABANDON_AFTER_SEC)) continue;
+        }
         const missing = !!detail && (detail.status === "NOT_FOUND" || numeric(detail.status) === 404
           || /order.*not found|not found.*order/i.test(String(detail.error ?? "")));
         if (missing) notFoundIds.add(order.orderId!);

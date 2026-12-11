@@ -550,6 +550,41 @@ export class TradingCore {
     this.notify(order, true);
     return true;
   }
+  /**
+   * End a quarantined UNKNOWN on trade evidence alone, when the venue's order
+   * detail keeps failing (2026-12-11 07:35, account 2: a BUY 5 matched 1.354167
+   * CONFIRMED and 3.64 FAILED; the cancel was never confirmed and the detail
+   * lookup answered "unavailable" for hours, so neither closeMatched nor
+   * closeSpent nor abandonUnknown could end it and its market stayed blocked).
+   * Only with a complete trade scan for the order, a complete open-order read
+   * (at or after the order) that does not list it, every leg terminal
+   * (CONFIRMED or FAILED), at least one CONFIRMED leg, and the order older
+   * than `minAgeSec`: the confirmed part is filled, the rest void. An order
+   * without a real fill is left to abandonUnknown, which also checks the
+   * position. The caller supplies the evidence.
+   */
+  closeSettled(id: string, evidence: { tradeScanComplete: boolean; open: boolean; accountAt: number; now?: number },
+    minAgeSec = 5 * 60): boolean {
+    const order = this.find(id);
+    if (!order?.orderId || order.status !== "UNKNOWN" || !this.isOrderQuarantined(order.orderId)) return false;
+    const now = evidence.now ?? this.clock();
+    if (!evidence.tradeScanComplete || evidence.open || !(evidence.accountAt + 1e-8 >= order.createdAt)
+      || now - order.createdAt < minAgeSec) return false;
+    const legs = this.state.fills.filter(fill => fill.orderId === order.orderId && fill.shares > EPS);
+    if (legs.some(fill => fill.status !== undefined && fill.status !== "CONFIRMED" && fill.status !== "FAILED")) return false;
+    const confirmed = legs.filter(fill => fill.status !== "FAILED").reduce((sum, fill) => sum + fill.shares, 0);
+    if (!(confirmed > EPS) || Math.abs(confirmed - order.filledShares) > EPS) return false;
+    order.status = order.filledShares >= order.shares - EPS ? "FILLED" : "CANCELLED";
+    order.reconciliationPending = false;
+    order.reservedUsd = 0; order.reservedShares = 0;
+    order.error = "every trade settled (confirmed or failed) and not open; unfilled rest is void";
+    order.updatedAt = Math.max(order.updatedAt, this.clock());
+    this.state.quarantinedOrderIds = (this.state.quarantinedOrderIds ?? []).filter(item => item !== order.orderId);
+    this.refreshReconciliationRisk();
+    this.updateRisk();
+    this.notify(order, true);
+    return true;
+  }
   /** A BUY signs a USD budget (shares x limit). Spent to under one share step
    * at the limit, nothing it has left can trade: it is filled (2026-11-14
    * 19:05: a rest order matched 4.99753 of 5 at 0.23, the venue reported it
