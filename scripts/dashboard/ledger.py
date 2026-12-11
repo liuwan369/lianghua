@@ -812,12 +812,14 @@ def _projection(record):
         result["direction"] = record.get("direction") if record.get("direction") in ("UP", "DOWN") else None
         result["status"] = record.get("status") if record.get("status") in LEAD_ORDER_STATUSES | {"PAPER"} else None
         result["run_mode"] = "record_only" if record.get("run_mode") == "record_only" else "live"
+        result["price_source"] = record.get("price_source") if record.get("price_source") in ("bybit", "composite") else None
         result["price"] = result["amount"] = result["pnl"] = None
         return result
     if record["event"] == "lead_live_round":
         for field in ("market_id", "round_id"):
             result[field] = _text(record.get(field))
         result["reason"] = _text(record.get("reason"))
+        result["price_source"] = record.get("price_source") if record.get("price_source") in ("bybit", "composite") else None
         for field in LEAD_LIVE_ROUND_NUMBERS:
             result[field] = _number(record.get(field))
         result["price"] = result["amount"] = result["pnl"] = None

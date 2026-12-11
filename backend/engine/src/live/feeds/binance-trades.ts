@@ -241,6 +241,10 @@ export class LeadSignalDetector {
     }
   }
 
+  /** The last trade at or before whole second g (unix s), or undefined outside
+   * the history (scheme live's composite price reads every perp this way). */
+  priceAt(g: number): number | undefined { return this.secondPrice(g); }
+
   /** The last trade at or before second g, or undefined outside the history. */
   private secondPrice(g: number): number | undefined {
     if (this.historyStartSec === undefined || this.lastTradeMs === undefined || g < this.historyStartSec) return undefined;

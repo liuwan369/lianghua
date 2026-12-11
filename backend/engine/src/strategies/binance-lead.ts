@@ -131,6 +131,10 @@ export interface BinanceLeadConfig {
   liveCloseEdge: number;
   /** live: filled orders a round, 1..30. */
   liveMaxTrades: number;
+  /** live: the price the CLI ticks (read once at start): "bybit" the Bybit perp
+   * alone; "composite" the three perps (live/feeds/composite-price.ts), which
+   * needs all three in leadVenues. */
+  livePrice: LivePrice;
   maxQuoteAgeSeconds: number;
   maxQuoteSkewSeconds: number;
   roundBudgetUsd?: number;
@@ -155,6 +159,8 @@ export type SignalSource = "2bp" | "flow";
 export type FairMode = "off" | "v1";
 /** Which strategy runs (BinanceLeadConfig.scheme). */
 export type LeadScheme = "signal" | "live";
+/** scheme live's price source (BinanceLeadConfig.livePrice). */
+export type LivePrice = "bybit" | "composite";
 type TargetEvent = Extract<TradingEvent, { kind: "target" }>;
 /** v1: the round's official target (TargetEvent), kept from its first valid copy. */
 export interface LeadTarget { price: number; receivedAtUnix: number }
@@ -293,7 +299,7 @@ export const BINANCE_LEAD_DEFAULTS: Readonly<BinanceLeadConfig> = Object.freeze(
   directVenues: [...LEAD_SIGNAL_VENUES], openBandBp: 0, openLine: "tick", restAfterMissSec: 5, regimePause: false, minEdge: null, minAsk: null,
   retryMax: 0, retrySameDirNoBand: false, regimePauseVolBp: REGIME_PAUSE_VOL_BP,
   signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, fairMode: "off", v1MinEdge: 0.05, v1Shrink: 0.45,
-  scheme: "signal", liveBuyEdge: 0.02, liveCloseEdge: 0.08, liveMaxTrades: 10,
+  scheme: "signal", liveBuyEdge: 0.02, liveCloseEdge: 0.08, liveMaxTrades: 10, livePrice: "bybit",
   maxQuoteAgeSeconds: 2, maxQuoteSkewSeconds: 1.5,
 });
 /** Every config field; anything else in a saved config (retired settings) is dropped. */
@@ -505,6 +511,10 @@ export function normalizeBinanceLeadConfig(input: Partial<BinanceLeadConfig> = {
     throw new Error("liveMaxTrades must be an integer in [1, 30]");
   }
   if (config.scheme === "live" && !config.leadVenues.includes("bybit")) throw new Error("scheme live needs bybit in leadVenues (its price source)");
+  if (config.livePrice !== "bybit" && config.livePrice !== "composite") throw new Error("livePrice must be bybit or composite");
+  if (config.scheme === "live" && config.livePrice === "composite" && LEAD_SIGNAL_VENUES.some(venue => !config.leadVenues.includes(venue))) {
+    throw new Error("livePrice composite needs bybit, binance and okx in leadVenues");
+  }
   for (const key of ["roundBudgetUsd", "totalBudgetUsd"] as const) {
     if (config[key] !== undefined && !positive(config[key])) throw new Error(`${key} must be positive when supplied`);
   }

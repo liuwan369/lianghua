@@ -149,7 +149,7 @@ ADDED = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", "restAf
          "retryMax", "retrySameDirNoBand", "minAsk",
          "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc",
          "fairMode", "v1MinEdge", "v1Shrink",
-         "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades")
+         "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades", "livePrice")
 for missing in defaults:
     if missing in ADDED:
         continue                     # added after a revision was published: backfilled, below
@@ -192,6 +192,12 @@ for key, bad in (("scheme", "fast"), ("scheme", None), ("liveBuyEdge", -0.01), (
                  ("liveMaxTrades", 0), ("liveMaxTrades", 31), ("liveMaxTrades", 2.5), ("liveMaxTrades", True)):
     assert rejected({**defaults, key: bad}), f"{key}={bad!r}"
 assert rejected({**defaults, "scheme": "live", "leadVenues": ["okx"]}), "live needs bybit"
+# livePrice (2026-12-11): bybit by default; composite needs all three perps under live.
+assert defaults["livePrice"] == "bybit" and old["livePrice"] == "bybit"
+assert validate_config({**defaults, "scheme": "live", "livePrice": "composite"})["livePrice"] == "composite"
+assert rejected({**defaults, "livePrice": "binance"})
+assert rejected({**defaults, "scheme": "live", "livePrice": "composite", "leadVenues": ["bybit", "okx"]}), "composite needs all three"
+assert validate_config({**defaults, "scheme": "signal", "livePrice": "composite", "leadVenues": ["bybit"]})["livePrice"] == "composite"
 assert validate_config({**defaults, "scheme": "signal", "leadVenues": ["okx"]})["leadVenues"] == ["okx"], "signal does not"
 # The signal source (2026-12-07): 2 bp by default; flow places with its own detector.
 assert (defaults["signalSource"], defaults["flowLiveWindowMs"], defaults["flowLiveNetBtc"]) == ("2bp", 500, 40)
@@ -212,7 +218,8 @@ flow_cases = ([("regimePauseVolBp", v) for v in (0, 0.01, 0.89, 1.3, 10, 10.01)]
               + [("v1Shrink", v) for v in (0, 0.01, 0.45, 1, 1.01)]
               + [("scheme", v) for v in ("signal", "live", "fast", None)]
               + [("liveBuyEdge", v) for v in (-0.01, 0, 0.02, 1, 1.01)]
-              + [("liveMaxTrades", v) for v in (0, 1, 10, 30, 31, 2.5)])
+              + [("liveMaxTrades", v) for v in (0, 1, 10, 30, 31, 2.5)]
+              + [("livePrice", v) for v in ("bybit", "composite", "binance", None)])
 engine_says = engine(
     "const { normalizeBinanceLeadConfig } = await load('strategies/binance-lead.js');\n"
     "console.log(JSON.stringify(payload.map(([k, v]) => { try { normalizeBinanceLeadConfig({ [k]: v }); return true; }"

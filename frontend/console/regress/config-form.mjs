@@ -33,13 +33,13 @@ const S = window.PolySettings;
 
 // strategy_config.py default_config() keys.
 const SERVER_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues", "tokyoRelay",
-  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
+  "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades", "livePrice", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd", "dailyLossUsd",
   "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"].sort();
 const published = { assetId: "btc", shares: 5, thresholdBp: 2, windowMs: 250, limitPremium: 0.03, fromSec: 15, toSec: 265, maxAsk: 0.8,
   leadVenues: ["bybit", "binance", "okx"], tokyoRelay: true, directVenues: ["bybit", "binance", "okx"], openBandBp: 5, openLine: "mean60", restAfterMissSec: 5, regimePause: false,
   minEdge: null, minAsk: null, retryMax: 0, retrySameDirNoBand: false,
   regimePauseVolBp: 1.3, signalSource: "2bp", flowLiveWindowMs: 500, flowLiveNetBtc: 40, fairMode: "off", v1MinEdge: 0.05, v1Shrink: 0.45,
-  scheme: "signal", liveBuyEdge: 0.02, liveCloseEdge: 0.08, liveMaxTrades: 10, maxQuoteAgeSeconds: 2,
+  scheme: "signal", liveBuyEdge: 0.02, liveCloseEdge: 0.08, liveMaxTrades: 10, livePrice: "bybit", maxQuoteAgeSeconds: 2,
   maxQuoteSkewSeconds: 1.5, roundBudgetUsd: null, totalBudgetUsd: 200, dailyLossUsd: 50, ratchetStepUsd: null, ratchetLiftUsd: null,
   durationMinutes: 0, maxRounds: 12, mode: "live" };
 
@@ -138,6 +138,18 @@ assert.equal(S.inputsFrom(published).regimePause, false);
   for (const key of ["scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades"]) delete legacy[key];
   const back = S.inputsFrom(legacy);
   assert.deepEqual([back.scheme, back.liveBuyEdge, back.liveCloseEdge, back.liveMaxTrades], ["signal", "0.02", "0.08", "10"]);
+  assert.equal(back.livePrice, "bybit", "an older config: Bybit");
+  const comp = S.buildConfig({ ...inputs, scheme: "live", livePrice: "composite" }, published);
+  assert.deepEqual({ ...comp.errors }, {}); assert.equal(comp.config.livePrice, "composite");
+  assert.ok("leadVenues" in S.buildConfig({ ...inputs, scheme: "live", livePrice: "composite", leadVenues: ["bybit", "okx"] }, published).errors);
+  // The source's shrink follows only on a stopped engine (review N1).
+  assert.deepEqual({ ...S.shrinkForSource("composite", "0.45", false) }, { shrink: "0.30", moved: true });
+  assert.deepEqual({ ...S.shrinkForSource("bybit", "0.30", false) }, { shrink: "0.45", moved: true });
+  assert.equal(S.shrinkForSource("composite", "0.45", true).moved, false, "running: not moved");
+  assert.equal(S.shrinkForSource("composite", "0.45", null).moved, false, "unknown: not moved");
+  assert.equal(S.shrinkForSource("composite", "0.40", false).shrink, "0.40", "a shrink of your own stays");
+  const saved = S.inputsFrom({ ...published, v1Shrink: 0.3 }).v1Shrink;
+  assert.equal(S.shrinkForSource("bybit", saved, false).shrink, "0.45", `a saved 0.3 (${saved}) moves back`);
 }
 assert.equal(S.buildConfig({ ...inputs, regimePause: true }, published).config.regimePause, true);
 // The pause's volatility line (2026-12-09): a number in (0, 10]; an older config shows 1.3.

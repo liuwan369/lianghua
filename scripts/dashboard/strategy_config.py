@@ -31,7 +31,7 @@ def default_config() -> dict:
             "minEdge": None, "minAsk": None, "retryMax": 0, "retrySameDirNoBand": False, "regimePauseVolBp": 1.3,
             "signalSource": "2bp", "flowLiveWindowMs": 500, "flowLiveNetBtc": 40,
             "fairMode": "off", "v1MinEdge": 0.05, "v1Shrink": 0.45,
-            "scheme": "signal", "liveBuyEdge": 0.02, "liveCloseEdge": 0.08, "liveMaxTrades": 10,
+            "scheme": "signal", "liveBuyEdge": 0.02, "liveCloseEdge": 0.08, "liveMaxTrades": 10, "livePrice": "bybit",
             "maxQuoteAgeSeconds": 2, "maxQuoteSkewSeconds": 1.5,
             "roundBudgetUsd": None, "totalBudgetUsd": None, "dailyLossUsd": None,
             "ratchetStepUsd": None, "ratchetLiftUsd": None,
@@ -49,7 +49,7 @@ ADDED_FIELDS = ("maxAsk", "openBandBp", "openLine", "leadVenues", "tokyoRelay", 
                 "retryMax", "retrySameDirNoBand", "minAsk", "regimePauseVolBp",
                 "signalSource", "flowLiveWindowMs", "flowLiveNetBtc",
                 "fairMode", "v1MinEdge", "v1Shrink",
-                "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades")
+                "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades", "livePrice")
 # binance-lead.ts / flow-signal.ts: the flow detector's bounds.
 FLOW_MIN_NET_BTC = 15
 FLOW_MAX_WINDOW_MS = 2000
@@ -186,6 +186,10 @@ def validate_config(config: dict) -> dict:
         raise ConfigValidationError("持续定价每场最多成交次数必须是 1 到 30 的整数")
     if result["scheme"] == "live" and "bybit" not in result["leadVenues"]:
         raise ConfigValidationError("持续定价用 Bybit 的价格，信号交易所必须包含 bybit")
+    if result["livePrice"] not in ("bybit", "composite"):
+        raise ConfigValidationError("持续定价的价格来源只能是 bybit 或 composite（三家合成）")
+    if result["scheme"] == "live" and result["livePrice"] == "composite" and any(v not in result["leadVenues"] for v in LEAD_VENUES):
+        raise ConfigValidationError("三家合成要求信号交易所勾上 bybit、binance、okx 三家")
     for key, label in (("maxQuoteAgeSeconds", "盘口最大年龄"), ("maxQuoteSkewSeconds", "盘口两边时间差")):
         if number(key, label) <= 0:
             raise ConfigValidationError(f"{label}必须是正数")

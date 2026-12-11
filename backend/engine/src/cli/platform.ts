@@ -13,8 +13,9 @@ import { PlatformJournal } from "../platform/journal.js";
 import { connectPolymarketPlatform, discoverMarket } from "../platform/polymarket.js";
 import { PlatformStore } from "../platform/store.js";
 import { createStrategy, normalizeBinanceLeadConfig, presignPrices, regimePause, retryNumber, V1_TARGET_BY_SEC, type BinanceLeadConfig, type BinanceLeadState,
-  type BinanceLeadStrategy, type LeadRound, type LeadShadowBuy, type LeadStage, type LeadV1Eval } from "../strategies/binance-lead.js";
+  type BinanceLeadStrategy, type LeadRound, type LeadShadowBuy, type LeadStage, type LeadV1Eval, type LivePrice } from "../strategies/binance-lead.js";
 import { PUBLIC_USER_AGENT } from "../live/account-data.js";
+import { compositeTick } from "../live/feeds/composite-price.js";
 import { createLeadLiveStrategy, LIVE_STATE_SCHEME, type LeadLiveState, type LeadLiveStrategy, type LiveOrder, type LiveRound } from "../strategies/lead-live.js";
 
 /** scheme live: how often the price tick re-prices the round (the backtest's 100 ms grid). */
@@ -1156,6 +1157,8 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
   let strategy: BinanceLeadStrategy | undefined;
   /** scheme live (2026-12-11): the continuous strategy instead of `strategy`; at most one of the two is set. */
   let liveStrategy: LeadLiveStrategy | undefined;
+  /** scheme live: the price source in use, fixed at start (config livePrice). */
+  let livePriceSource: LivePrice | undefined;
   /** The attached plugin, whichever scheme. */
   const plugin = () => strategy ?? liveStrategy;
   /** Rounds that traded (a filled share), whichever scheme: settlement and its drain. */
@@ -1487,9 +1490,15 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
       // send are not used by this scheme (the strategy ignores lead events).
       const feed = leadFeed = leadFeedFor(strategyConfig.config, leadSignalParams(strategyConfig.config), options.assetId, relayListenerFromEnv());
       if (!feed.detectors.bybit) throw new CliInputError("scheme live needs bybit among leadVenues (its price source)");
+      if (strategyConfig.config.livePrice === "composite" && !(feed.detectors.binance && feed.detectors.okx)) {
+        throw new CliInputError("livePrice composite needs bybit, binance and okx among leadVenues");
+      }
       syncDetector = () => {};
-      const liveLog = createLeadLiveLog(live, (event, fields, eventId) => journal?.write(event, { ...fields, engine_ts: Date.now() / 1000 }, eventId),
-        Date.now() / 1000);
+      // The price source is fixed at start (the timer below); a livePrice saved
+      // while running applies at the next start, so each line records the one in use.
+      const priceSource = livePriceSource = strategyConfig.config.livePrice;
+      const liveLog = createLeadLiveLog(live, (event, fields, eventId) =>
+        journal?.write(event, { ...fields, price_source: priceSource, engine_ts: Date.now() / 1000 }, eventId), Date.now() / 1000);
       liveOrders = liveLog;
       const onEvent = live.onEvent.bind(live);
       live.onEvent = (event, context) => {
@@ -1917,20 +1926,33 @@ export async function runPlatformCli(argv: string[]): Promise<void> {
         try { connection!.platform.ingest({ kind: "timer", ts: Date.now() / 1000 }); }
         catch (error) { primaryFailure ??= error; requestStop("timer_event_failed"); }
       }, options.timerMs);
-      // scheme live: every 100 ms the Bybit perp detector's latest trade and
-      // measures become a `price` event; nothing when no trade arrived yet.
+      // scheme live: every 100 ms a `price` event. livePrice "bybit": the Bybit
+      // perp detector's latest trade and measures; "composite": the three perps
+      // (live/feeds/composite-price.ts), its d carried as price against openMean60.
+      // Nothing when no trade arrived yet (or no venue is fresh).
       const bybit = liveStrategy ? leadFeed?.detectors.bybit : undefined;
+      const composite = liveStrategy && livePriceSource === "composite" && leadFeed
+        ? { bybit: leadFeed.detectors.bybit!, binance: leadFeed.detectors.binance!, okx: leadFeed.detectors.okx! } : undefined;
       if (bybit) {
         priceTimer = setInterval(() => {
           if (signalReason || primaryFailure) return;
           const nowMs = Date.now();
-          const m = bybit.measures(nowMs);
-          if (m.lastPrice === undefined || m.lastTradeMs === undefined) return;
-          try {
-            connection!.platform.ingest({ kind: "price", assetId: options.assetId, price: m.lastPrice, tradeTimeMs: m.lastTradeMs,
+          let event: Extract<TradingEvent, { kind: "price" }> | undefined;
+          if (composite) {
+            const c = compositeTick(composite, nowMs);
+            if (!c) return;
+            event = { kind: "price", assetId: options.assetId, price: c.price, tradeTimeMs: c.tradeTimeMs,
+              receivedAtUnix: nowMs / 1000, receivedAtMonoMs: performance.now(), openMean60: c.openMean60,
+              ...(c.vol300Bp !== undefined ? { vol300Bp: c.vol300Bp } : {}) };
+          } else {
+            const m = bybit.measures(nowMs);
+            if (m.lastPrice === undefined || m.lastTradeMs === undefined) return;
+            event = { kind: "price", assetId: options.assetId, price: m.lastPrice, tradeTimeMs: m.lastTradeMs,
               receivedAtUnix: nowMs / 1000, receivedAtMonoMs: performance.now(),
-              ...(m.openMean60 !== undefined ? { openMean60: m.openMean60 } : {}), ...(m.vol300Bp !== undefined ? { vol300Bp: m.vol300Bp } : {}) });
-          } catch (error) { primaryFailure ??= error; requestStop("price_event_failed"); }
+              ...(m.openMean60 !== undefined ? { openMean60: m.openMean60 } : {}), ...(m.vol300Bp !== undefined ? { vol300Bp: m.vol300Bp } : {}) };
+          }
+          try { connection!.platform.ingest(event); }
+          catch (error) { primaryFailure ??= error; requestStop("price_event_failed"); }
         }, LIVE_PRICE_TICK_MS);
       }
       statusTimer = setInterval(() => {

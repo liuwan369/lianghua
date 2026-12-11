@@ -65,7 +65,7 @@
   ];
   // The config is exactly these keys (scripts/dashboard/strategy_config.py default_config).
   const CONFIG_KEYS = ["assetId", "shares", "thresholdBp", "windowMs", "limitPremium", "fromSec", "toSec", "maxAsk", "leadVenues",
-    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
+    "tokyoRelay", "directVenues", "openBandBp", "openLine", "restAfterMissSec", "regimePause", "minEdge", "minAsk", "retryMax", "retrySameDirNoBand", "regimePauseVolBp", "signalSource", "flowLiveWindowMs", "flowLiveNetBtc", "fairMode", "v1MinEdge", "v1Shrink", "scheme", "liveBuyEdge", "liveCloseEdge", "liveMaxTrades", "livePrice", "maxQuoteAgeSeconds", "maxQuoteSkewSeconds", "roundBudgetUsd", "totalBudgetUsd",
     "dailyLossUsd", "ratchetStepUsd", "ratchetLiftUsd", "durationMinutes", "maxRounds", "mode"];
 
   // inputs: {<field>: string, openLine, tokyoRelay: bool, leadVenues/directVenues: string[]} -> {config, errors}
@@ -124,6 +124,10 @@
     config.signalSource = inputs.signalSource === "flow" ? "flow" : "2bp";
     config.fairMode = inputs.fairMode === "v1" ? "v1" : "off";
     config.scheme = inputs.scheme === "live" ? "live" : "signal";
+    config.livePrice = inputs.livePrice === "composite" ? "composite" : "bybit";
+    if (config.scheme === "live" && config.livePrice === "composite" && ALL_VENUES.some((v) => !config.leadVenues.includes(v))) {
+      errors.leadVenues = "三家合成要勾上 Bybit、币安、OKX 三家";
+    }
     if (config.scheme === "live" && !config.leadVenues.includes("bybit")) errors.leadVenues = "持续定价用 Bybit 的价格，信号交易所要勾上 Bybit";
     const ordered = Object.fromEntries(CONFIG_KEYS.map((key) => [key, config[key]]));
     return { config: ordered, errors };
@@ -159,6 +163,7 @@
     if (inputs.v1Shrink === "") inputs.v1Shrink = "0.45";
     // An older config has no scheme: the signal scheme, the backtest's live numbers.
     inputs.scheme = config?.scheme === "live" ? "live" : "signal";
+    inputs.livePrice = config?.livePrice === "composite" ? "composite" : "bybit";
     if (inputs.liveBuyEdge === "") inputs.liveBuyEdge = "0.02";
     if (inputs.liveCloseEdge === "") inputs.liveCloseEdge = "0.08";
     if (inputs.liveMaxTrades === "") inputs.liveMaxTrades = "10";
@@ -266,7 +271,17 @@
       return html`<li><time>${fmt.dateTime(item.time)}</time><span class="${tier}">${name}</span><span class="${tier}">${text}${item.code ? html` <small class="muted">${item.code}</small>` : ""}</span></li>`;
     })}`;
   };
-  window.PolySettings = Object.freeze({ buildConfig, draftPayload, save, inputsFrom, renderAccount, renderHealth, renderEvents, CONFIG_KEYS });
+  // The price source's backtested shrink (lead-signal sim-venues: Bybit 0.45,
+  // composite 0.30 as the engine computes it, sim_keying.py): choosing a source moves the shrink to its value while it
+  // still holds the other source's, only while the engine is stopped (it is
+  // known to be): the shrink applies from the next round, the source only at
+  // the next start (review N1). Returns the shrink to show and whether it moved.
+  const shrinkForSource = (source, shrink, engineRunning) => {
+    const comp = source === "composite";
+    if (engineRunning !== false || Number(shrink) !== (comp ? 0.45 : 0.3)) return { shrink, moved: false };
+    return { shrink: comp ? "0.30" : "0.45", moved: true };
+  };
+  window.PolySettings = Object.freeze({ buildConfig, draftPayload, save, inputsFrom, renderAccount, renderHealth, renderEvents, shrinkForSource, CONFIG_KEYS });
 
   const field = ([key, labelText, note, step, kind]) => html`<label class="field"><span>${labelText}</span><input type="number" step="${step}" data-field="${key}"${kind === "optional" ? html` placeholder="不限"` : ""}><small data-note="${key}">${note}</small></label>`;
   const group = (title, body, hint = "") => html`<div class="group"><h3>${title}${hint ? html`<small>${hint}</small>` : ""}</h3><div class="form">${body}</div></div>`;
@@ -277,7 +292,8 @@
       <div class="group"><h3>方案<small>下次启动生效；只显示所选方案用到的参数，其他参数照样保存原值</small></h3><div class="form">
         <label class="field"><span>用哪个方案</span><select data-field="scheme"><option value="signal">信号来了买一次（2bp 或成交流，拿到结算）</option><option value="live">持续定价（每 100 毫秒算价，能开仓、平仓、反手，一场多次）</option></select><small data-scheme-note></small></label></div></div>
       <div data-scheme-only="live">${group("持续定价", html`${LIVE.map(field)}
-        <label class="field"><span>收缩系数</span><input type="number" step="0.01" data-live-shrink><small>和 v1 共用：公允价往平台中间价收多少；回测 0.45</small></label>`,
+        <label class="field"><span>收缩系数</span><input type="number" step="0.01" data-live-shrink><small>和 v1 共用：公允价往平台中间价收多少；只用 Bybit 回测 0.45，三家合成回测 0.30</small></label>
+        <label class="field"><span>价格来源</span><select data-field="livePrice"><option value="bybit">只用 Bybit</option><option value="composite">三家合约合成（Bybit、币安、OKX）</option></select><small data-live-price-note>下次启动生效；三家合成时一家 1.5 秒没成交就先不算它</small></label>`,
         "从下一场生效；限价加价、每场股数、卖价上限、起止秒、风控用下面的通用设置")}</div>
       <div data-scheme-only="signal"><div class="group"><h3>开关<small>打勾 = 真的这样交易；不打勾也照样记录，统计页「行情太乱就暂停（模拟）」能看结果</small></h3>
         <div class="switches">${SWITCHES.map(toggle)}</div></div>
@@ -312,13 +328,14 @@
     </section>`);
   if (!root) return;
   const $ = (selector) => root.querySelector(selector);
-  const state = { config: null, dirty: false, events: [], status: null, snapshot: null };
+  const state = { config: null, dirty: false, events: [], status: null, snapshot: null, engineRunning: null };
   const read = () => {
     const inputs = {};
     for (const [key] of [...FIELDS, ...ADVANCED]) inputs[key] = $(`[data-field="${key}"]`).value;
     inputs.openLine = $('[data-field="openLine"]').value;
     inputs.signalSource = $('[data-field="signalSource"]').value;
     inputs.fairMode = $('[data-field="fairMode"]').value;
+    inputs.livePrice = $('[data-field="livePrice"]').value;
     inputs.scheme = $('[data-field="scheme"]').value;
     // The live group's shrink box writes the shared v1Shrink when live is chosen.
     if (inputs.scheme === "live" && $("[data-live-shrink]")?.value !== undefined && $("[data-live-shrink]").value !== "") inputs.v1Shrink = $("[data-live-shrink]").value;
@@ -336,6 +353,7 @@
     $('[data-field="signalSource"]').value = inputs.signalSource;
     $('[data-field="fairMode"]').value = inputs.fairMode;
     $('[data-field="scheme"]').value = inputs.scheme;
+    $('[data-field="livePrice"]').value = inputs.livePrice;
     if ($("[data-live-shrink]")) $("[data-live-shrink]").value = inputs.v1Shrink;
     sourceNote(); fairNote(); schemeView();
     $('[data-field="tokyoRelay"]').checked = inputs.tokyoRelay;
@@ -384,6 +402,15 @@
     note.classList.toggle("bad", scheme === "live");
   };
   $('[data-field="scheme"]').addEventListener("change", schemeView);
+  $('[data-field="livePrice"]')?.addEventListener?.("change", () => {
+    const box = $("[data-live-shrink]");
+    if (!box) return;
+    box.value = shrinkForSource($('[data-field="livePrice"]').value, box.value, state.engineRunning).shrink;
+    const note = $("[data-live-price-note]");
+    if (note) note.textContent = state.engineRunning !== false
+      ? "引擎在运行（或状态未知）：价格来源下次启动才换，收缩系数没有自动改（Bybit 用 0.45，三家合成用 0.30，收缩系数下一场就生效）"
+      : "下次启动生效；三家合成时一家 1.5 秒没成交就先不算它";
+  });
   const NOTES = Object.fromEntries([...FIELDS, ...ADVANCED].map(([key, , note]) => [key, note]));
   NOTES.leadVenues = "哪几家的合约成交算信号；至少一家";
   const showErrors = (errors) => {
@@ -450,7 +477,11 @@
     P.put($("[data-account]"), renderAccount(status, snapshot));
   });
   P.every(5000, async () => {
-    try { P.put($("[data-health]"), renderHealth(await P.api.diagnostics())); } catch (error) { P.put($("[data-health]"), html`<p class="error-line">读取失败：${error.message}</p>`); }
+    try {
+      const h = await P.api.diagnostics();
+      state.engineRunning = h?.services?.engine?.running ?? null;
+      P.put($("[data-health]"), renderHealth(h));
+    } catch (error) { state.engineRunning = null; P.put($("[data-health]"), html`<p class="error-line">读取失败：${error.message}</p>`); }
   });
   P.every(5000, async () => {
     const data = await P.api.events(200);
